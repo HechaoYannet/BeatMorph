@@ -1296,6 +1296,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     #: `val/ratio` 的最优（**模型选择判据**，A8）；None = 尚未测过或没有 val。
     best_ratio: float | None = None
     best_ratio_step = 0
+    #: 因非有限损失/梯度被**跳过**的步数（plan 07 §9-83；不改 lr、不改配置，故不进续训指纹）。
+    skipped_nonfinite = 0
     log_every = max(1, int(cfg.run.log_every))
     writer = open_scalar_writer(artifacts.logs)
     pending: list[dict[str, float]] = []
@@ -1319,6 +1321,24 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 grad_norm = float(
                     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip_norm)
                 )
+            # 非有限保护（plan 07 §9-83）：**在权重被污染之前**拦下这一步。
+            # 实测 motiv：T=768 的长跑在第 62 000 步的段末崩在
+            # `assert_lambda_valid: lambda 出现 NaN` —— 那时 NaN 早已写进权重，
+            # 只能整段丢弃。bf16 前向在极少数大 K 窗口上会溢出，梯度先变非有限；
+            # 这里检测到就 `zero_grad` + **跳过本步**（不改 lr、不改任何配置字段，
+            # 因此不进续训指纹），并如实记数。
+            if not math.isfinite(float(loss.detach())) or not math.isfinite(grad_norm):
+                skipped_nonfinite += 1
+                optimizer.zero_grad(set_to_none=True)
+                logger.warning(
+                    "第 %d 步出现非有限损失/梯度（loss=%s grad_norm=%s）⇒ 跳过本步（累计 %d 次）",
+                    step,
+                    float(loss.detach()),
+                    grad_norm,
+                    skipped_nonfinite,
+                )
+                del output, loss
+                continue
             optimizer.step()
             # 显存卫生（plan 07 §9-57）：backward 之后本步激活已释放回缓存，若保留量远超
             # 真实需求就还给驱动，避免「峰值保留量长期占位 ⇒ 下一次大分配滑进共享显存」。

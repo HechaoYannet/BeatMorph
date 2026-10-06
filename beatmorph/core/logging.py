@@ -8,9 +8,28 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Any
 
 _CONFIGURED = False
+
+
+def make_console_utf8_safe() -> None:
+    """把进程的 stdout/stderr 切成 UTF-8，**别让字符编码成为失败源**。
+
+    实测（`beatmorph-export-phira`，Windows 默认 GBK 控制台）：警告行里的 `⚠️` 让 `print`
+    抛 `UnicodeEncodeError` —— 而它发生在**包已经写完**之后，于是导出其实成功、进程却带着
+    退出码 1 结束，用户看到的是一段 traceback。诊断面（日志/CLI 摘要）里的字符集不该决定
+    命令的成败；编码不了的字符降级成替换符即可。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):  # 已关闭 / 被重定向且不可重配的流
+            continue
 
 
 def setup_logging(level: str = "INFO", json_output: bool = False) -> None:
@@ -21,6 +40,7 @@ def setup_logging(level: str = "INFO", json_output: bool = False) -> None:
         json_output: 若 True，输出结构化 JSON 日志（便于容器化/ELK 采集）。
     """
     global _CONFIGURED
+    make_console_utf8_safe()
     if _CONFIGURED:
         return
     handler = logging.StreamHandler()

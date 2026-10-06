@@ -3793,6 +3793,157 @@ backward + clip 之后、`optimizer.step()` 之前判 `loss` / `grad_norm` 是�
 **待观察**：`skipped_nonfinite` 的频次 —— 若频繁，深一层的选择（都进指纹、都需要新 run）
 是把 `k_max` 压到 ~24 或把 `optim.precision` 换 fp32。
 
-⚠️ 未加回归测试（需要一个能制造非有限梯度的夹具）—— 记为债。
+⚠️ 未加回归测试（需要一个能制造非有限梯度的夹具）—— 该债已在 §9-84 还清
+（`tests/unit/generation/test_log_lambda_numerics.py`）。
+
+### §9-84 第三十二轮：**57k 梯度爆炸的根因链被量死，最危险的一环（`1/λ`）已修并验证**（2026-10-05）
+
+#### ① 先把「污染」量准：**已落盘的状态没有被污染，死的是 run 本身**
+
+| 检查 | 结果 |
+|---|---|
+| 权重（54k/56k/58k） | 全部有限：`|w|max ≤ 10.04`，198 个张量无 NaN/Inf |
+| Adam 一阶/二阶动量 | `|exp_avg| ≤ 0.196`、`|exp_avg_sq| ≤ 0.302`，无 NaN/Inf |
+| `loss_history.jsonl` | 从 step 58 364 起出现 `grad_norm = inf`；此前 1e17–1.8e19 的步共 1 462 个 |
+| 日志 `_win768_big.log` | **51 665 条**「非有限损失/梯度 ⇒ 跳过本步」（跨段累计），86% 的步被跳过 |
+| checkpoint | 58 000 之后**再没写出过**（`save_every=2000`，被跳过的步走不到存盘） |
+
+⚠️ **记录里那个 1.84e19 是量具的天花板，不是真值**：`clip_grad_norm_` 在 fp32 里算平方和，
+单个元素到 2^64 = 1.8447e19 时平方正好落在 fp32 max（3.4028e38）⇒ 再大就记成 `inf`。
+实测最大有限值 1.84175e19 = 0.998·2^64 与该推导吻合 ⇒ **真实梯度只会更大**；
+而同一批步的 loss 全是有限的（5–190）⇒ 这是**数值奇点**，不是「loss 很大」。
+
+#### ② 根因链（两条独立证据：逐 checkpoint 量 + 1 700 步真实重放）
+
+1. **AdaNorm 调制在漂**（同一批、同一窗 `K=17`、同一段 τ，只换 checkpoint）：
+
+   | ckpt | `max(1+scale)` L5 | `max(prepared)` L5 | `max(attended)` L5 |
+   |---|---|---|---|
+   | 54 000 | 1.62 | 2.77 | 41.7 |
+   | 56 000 | 1.94 | 3.10 | 65.1 |
+   | 58 000 | **9.93** | **17.3** | **265** |
+
+   4 000 步里调制涨 6×、激活同比 ⇒ 网络沿一条**近似平坦**的方向（处处 LayerNorm ⇒ 尺度不变）
+   被 Adam 的**逐坐标归一化**推着走：某个方向只要梯度符号一致，步长就恒为 ~lr，57 000 步 ≈ 17 个单位；
+   唯一的对手 AdamW 解耦权重衰减的平衡点在 ~`1/wd` = 100 ⇒ 量级还会再涨一个数量级。
+
+2. **重放复现同一段**（`runs/_replay_divergence.py`：从 `step-0056000.pt`、真实 train 计划、1 700 步）：
+   `||g||` 分块中位 7.4（56.0k–56.2k）→ **1.47e3**（57.6k–57.7k），p99 = 3.2e4、p99.9 = 3.8e5、
+   max = 5.06e5；命中步转储显示激活 `layers.4.self_attn |max| = 1.5e4`，参数梯度集中在
+   `difficulty_proj` / `track_norm` / `line_embedding` / `ada.norm.weight`，而 **λ 与 p 都还健康**
+   （监督格 λ 1e-5–1e-1、`p_min` 1e-6）⇒ 这一段是**漂移驱动的慢性大梯度**，不是 λ 下溢。
+
+3. 漂移把 cell logits 的**跨度线性**推大，而 `p_min = exp(-跨度)` ⇒ **指数**变小；`λ = ΔΛ·p/dV → 0`，
+   事件项 `-n·log λ` 的**反向**要过 `1/λ` ⇒ 梯度按 `1/p` 爆炸。这是「loss 全程正常、
+   梯度先 1e19 再 inf/nan」唯一自洽的解释（受控实验见 ③）。
+
+#### ③ 修法（**代码级**、不进指纹 ⇒ 任意 checkpoint 都能续训）：事件项走对数域
+
+- `beatmorph/field/integrate.py` 新增 `log_softplus_lambda(raw)`（`log(softplus(raw))`：`raw → -inf` 时
+  不产生 `log(0)` / `0/0`；`raw < -20` 直接取 `raw`，修正项 e^-20/2 = 1.03e-9 nats）与
+  `factorized_log_lambda`（`log λ = log ΔΛ + log p - log dV`）；
+- `FieldHead` 额外产出 `log_lam`（**λ 一个字没动**：积分项、`assert_lambda_valid`、val 读数仍用它），
+  range / line / 遮盖掩码在 log 域置 `-inf`；
+- `generation/losses.py::event_term` 有 `log_lam` 就改用它，没有就退回 `log(lam)`（旧口径逐位保留）。
+
+**契约不变**：结构零格（掩码）仍是 `-inf` ⇒「被监督格 λ == 0 ⇒ +Inf」逐字保留；变的只有**下溢**这一类
+——它本来就不是模型的语义，而是浮点的产物。
+
+#### ④ 预登记判据与实测
+
+| 判据（跑之前写死） | 实测 |
+|---|---|
+| 健康区 loss 与**全部**参数梯度同值 | 单测 4 项 ✅；真实批（58 000 / 窗口 57 574）**逐位同到 6 位有效数字** ✅ |
+| 旧式非有限的状态下，新式**有限且有界** | 受控实验（真实批 + 真实音频）：削尖 `cell_head` 8× 时旧式 **NaN**、新式 134.6；压小 `cum_head.bias` 到 −80 时旧式 **NaN**、新式**每一档都是 24.774**（= 健康值 ⇒ 梯度不再随 λ 缩小而变）✅ |
+| 结构零格仍 +Inf | 单测 ✅ |
+| `ruff` / `mypy` / 默认 CI | ✅ / ✅（84 files）/ **1 198 passed** ✅ |
+
+**端到端 A/B**（同一 `step-0056000.pt`、同一窗序、同一 seed；A2 = 同 `data.workers` 的旧式对照，
+用来排除「RNG 不同」这个混淆项）：
+
+| 臂 | p50 | p90 | p99 | p99.9 | max | >1e4 的步 | >1e5 的步 | 分块中位走势 |
+|---|---|---|---|---|---|---|---|---|
+| A1 旧式（workers=0） | 10.04 | 397 | 3.2e4 | 3.8e5 | 5.06e5 | 33 | 8 | 7.4 → **1.47e3**（爬升） |
+| A2 旧式（workers=8） | 18.64 | 3 873 | 2.68e5 | 4.05e6 | 5.17e6 | 105 | 32 | 6.9 → **8.24e3**（爬升） |
+| **B 对数域（workers=8）** | 10.39 | 136 | **2.5e3** | **2.6e4** | **5.68e4** | **5** | **0** | 7.2 → **19.1**（平） |
+
+⇒ 两条旧式臂（不同 RNG）**都**在爬升且都有 1e5–1e6 的步；换对数域后尾部**平**下来、最大降 90×。
+
+**代价**（`runs/_probe_fix_cost.py`，真实批、GPU、数据已预取）：整步中位 **50.0 ms**；
+新增算子 = `log_softmax` 0.025 ms + `log_softplus` 0.041 ms + 2×`masked_fill` 0.212 ms = **0.277 ms**
+⇒ **0.55%**（不降效率）。
+
+#### ⑤ 它**没有**修什么（如实记账）
+
+漂移（②-1）与饱和（②-3）的上游仍在：`1+scale` 仍会涨、`p_min` 仍会变小，只是代价从 **1e18 变成 O(事件数)**、
+而且反向方向**正确**（把该格的 p 推上去）而不是被 `1/λ` 支配。上游三条候选都改语义 ⇒ 走 RFC：
+提高 `weight_decay`（平衡点 `1/wd`）/ 给 AdaNorm 调制加界 / lr 规划器。
+**下一轮预登记判据**：同一段 1 700 步重放里 `max(1+scale)` 不涨、`||g||` p99 ≤ 1e3。
+
+#### ⑥ 同轮落地的运维量具
+
+`skipped_nonfinite` 进在线标量（jsonl + TB `train/skipped_nonfinite`），每 100 次再 ERROR 一条 ——
+「run 已经死了但还在跑」这件事此前**没有任何在线读数**（15k 步白烧）。
+
+护栏：`tests/unit/generation/test_log_lambda_numerics.py`（4 项：fp64 参考值 / 健康区同值同梯度 /
+下溢区有限 / 结构零格仍 +Inf）。
+
+### §9-85 第三十三轮：**续训不恢复「(epoch, 计划槽位)」——链每 2 万步把同一批 2 万窗重放一遍**（2026-10-06）
+
+决策者看到 TB 的 `epoch` 读数「反复横跳」，查下去是一处**静默的数据重放**（比读数问题严重得多）：
+
+- 一个 epoch = `plan.n_windows = 175 723` 个窗口。`step-1` 一旦超过它，续训段做的是：新进程按 **epoch 0**
+  重建计划、把 `_cursor` 直接置成 `step-1`（并行路径**没有越界检查**，同步路径的 `_seek` 反而会抛）；
+  于是 `PlanBatchSampler.spans()` 的 `range(198000, 175723)` 为空 ⇒ 一个批次都不产出 ⇒ 取批循环
+  走 `_start_next_epoch()`（`_epoch += 1`、`_cursor = 0`、`epoch_step = 1`）⇒ **从 epoch 1 的第 0 号槽位重新发牌**。
+- 读数证据：每次段界 `windows_seen 20000 → 1`、`epoch 1.1138 → 1.0000`，位置正是 178 001 / 198 001 / 218 001 / 238 001
+  （= 链的 2 万步段界）。
+- **不是只影响读数**：198 001 之后的三段（198k→254k，共 5.6 万步）实际在反复重抽 epoch 1 的前 2 万个窗口
+  ⇒ 那一夜 25 万步里有 5.6 万步喂的是同一批数据（`val/ratio` 从 0.6847 @88k 起停在 0.77–0.83 与此一致）。
+- **为什么没早暴露**：`workers=0` 的同步路径 `_seek()` 越界**会抛**（fail-closed），`workers>0` 的并行路径直接赋值
+  `_cursor = step-1` ⇒ **fail-open**。这个 run 用的正是 `workers=8`。
+
+**待修**（预登记）：续训按 `epoch = (step-1) // n_windows` / `slot = (step-1) % n_windows` 恢复计划与游标，
+并行路径同样 fail-closed；护栏断言「覆盖率单调不减、段界不回退」。
+
+同一夜另有两笔账：调制软钳位（`S=8`）把**非有限跳步**从 1 980/段压到 ~2/段（它许诺的那件事做到了），
+但没有阻止跑飞——梯度中位仍在 3e7–4.8e8、p99 到 fp32 和的平方上限 1e19 ⇒ **上游漂移还有第三条通路**，
+抓凶方式同 §9-84（在活状态上定位到具体参数/层），不再猜刀。
+
+### §9-86 第三十四轮：**生成侧三个缺陷（装饰线线轴错配 / 格式格点 / 窗口本地时间基准）——RFC-0040 已采纳并落地**（2026-10-06）
+
+触发是决策者的人工审阅：最新 ckpt 与 `best.pt` 各生成一次，`beatmorph-export-phira` 报 `duplicate_event` 拒收，
+而产物的 `meta.json` 写着「合法、0 违规」。**两个检查程序都没错**，错的是它们检查的不是同一张谱面。
+
+**① 装饰线线轴错配（e2e）**：`data.scorable_target=true` ⇒ 训练用 `gameplay_subchart` 的线轴（真线 ∪ 祖先、**重编号**），
+而 e2e 把**整张模板**（含装饰线、原编号）直接喂给模型 ⇒「模型的第 k 条线」是训练里另一条线，line embedding 全错配，
+**且不报错**。本机资产审计：模板 **34 条线 / 1378 note（可计分 1239）**，而**可计分 note 只落在 3 条线（30/31/32）上**
+（其余 31 条是装饰/表演线）。修法：`decoder.events.subchart_line_order`（摘线映射，与 `gameplay_subchart` 共用实现）
++ `restore_full_lines`（导出前按原索引把装饰线**逐字**插回，**在校验之前**）+ e2e 在子谱面上生成；
+产物 `meta.json` 现在自证口径（`template.line_axis = {playable_lines: 3, restored_lines: 34}`）。
+
+**② IR 允许格式表示不了的时间**：解码出的时间是**连续**的（thinning 均匀采样；peaks 落格中心），而 RPE 的 beat 三元组
+只能表示 **1/48 拍**格点 ⇒ IR 里合法（`t` 不等）的两条，写出来可以是**完全相同**的两条，`check_chart` 读回来才判
+`duplicate_event`。实测 `20261006-105635-step248000`：第 30 线两枚 note 的 `startTime/positionX/above/type` 全同，
+IR 0 违规、读回 1 违规。修法：`field.grid.quantize_tau` = **格起点**（`floor`，与训练装箱 `tau_bin_index` 同口径；
+顺带修掉四舍五入的银行家舍入把 peaks 的相邻两格并成一点）+ `chart_from_events` 在 IR 边界吸附（Hold 终点同步吸附、时长 ≥ 0）。
+重新生成后 `best.pt` 产物 **634 → 633 note**（删掉的正是打断导出的那条重复）。
+
+**③ 窗口本地时间基准（最严重）**：窗口网格的 `bpm_points` 是**单段** `[(0, bpm_eff)]`，`bpm_eff = 60/J(τ_start)`——
+只在窗口 **BPM 纯**时等于真值。训练窗口由 `_window_is_safe` 保证纯 ✅，但**生成侧**窗口是把整首歌按 `t_window`
+平铺出来的（不能留空洞）⇒ 真实语料 **2.44%** 的窗口跨换速点，换算误差 **中位 3.5e-14 / p99 2.44 拍 / 最大 14.4 拍**
+（120 BPM 下 7.2 秒）且不报错（`runs/_probe_bpm_purity.py`，40 张谱 / 1107 窗）。这会让那些窗口**解出的每个事件**
+整体错位，而模型从未在跨速窗口上训练过（分布外）。修法（RFC-0040 R1）：`field.grid.local_bpm_points` 给出
+**谱面 BPMList 在窗口上的精确限制**（首段仍 `60/J(τ_start)` ⇒ **BPM 纯窗口逐位不变**、353 GB 窗口缓存**不需重建**；
+窗内换速点平移到窗口坐标）。修后同一探针：**最大误差 2.2e-13 拍、0/1107 窗超半格** ✅。
+
+**护栏**：`tests/unit/field/test_local_bpm_points.py`（9 项：纯窗口逐位不变 / 精确限制形状 / 跨速窗口与全局换算一致 /
+同 BPM 分段不产生多余点 / 退化窗口抛错）、`tests/unit/decoder/test_format_grid_snap.py`（7 项：格起点口径、格中心不并点、
+同格两枚变重复、Hold 时长非负、格上时间恒等）、`tests/unit/decoder/test_line_restore.py`（4 项）。
+默认 CI **1217 passed**、`mypy` 84 files ✅、`ruff` ✅。
+
+**同轮附带**：`beatmorph-export-phira` 其实**已经写完包**却因 `print(f"  ⚠️ {warning}")` 在 GBK 控制台抛
+`UnicodeEncodeError` 而以退出码 1 结束（用户看到的是一段 traceback）⇒ `core.logging.setup_logging` 现在先把
+stdout/stderr 切成 UTF-8（`make_console_utf8_safe`），导出恢复 EXIT=0。
 
 [POSTMORTEM-2026-08-05]: ../POSTMORTEM-2026-08-05-frame-rate-misalignment.md

@@ -526,6 +526,11 @@ class WindowCacheReader:
             line_tracks=tracks,
             line_mask=torch.ones(k, dtype=torch.bool),
             difficulty=torch.tensor(float(meta[3]), dtype=torch.float32),
+            # `meta[1]` 是构建期的 `bpm_eff = 60 / J(tau_start)`；缓存里只可能有**训练计划**
+            # 产出的窗口，而计划把 BPM 变更点当阻塞条件 ⇒ 这些窗口全是 BPM 纯的，单段列表
+            # 与 `field.grid.local_bpm_points(...)` 在精确限制下**逐位相同**（RFC-0040）。
+            # 若这条前提被打破（例如把生成侧窗口塞进缓存），下面这行就会静默错位——
+            # 因此 `_window_is_safe` 是它的前置条件，不是优化。
             grid=FieldGrid(
                 x_bins=self._index.x_bins,
                 t_bins=self._index.t_bins,

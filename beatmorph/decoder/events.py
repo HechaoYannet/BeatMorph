@@ -370,6 +370,69 @@ def scorable_lines(chart: PhigrosChart, *, opacity_threshold: float = 0.0) -> fr
     return frozenset(int(note.line_id) for note, ok in zip(chart.notes, mask, strict=True) if ok)
 
 
+def subchart_line_order(
+    chart: PhigrosChart,
+    *,
+    opacity_threshold: float = 0.0,
+    unknown_alpha_is_visible: bool = False,
+) -> list[int]:
+    """`gameplay_subchart` 保留下来的**原线索引**（按原相对顺序）。
+
+    单独暴露它的理由：调用方（e2e）必须把摘掉的装饰线**原样封存**、导出时按原索引插回
+    （见 :func:`restore_full_lines`），而回插需要的正是这张映射表 —— 让调用方各自重算一遍
+    「哪些线算真线」是这类口径最容易分叉的地方（本仓已为此付过代价）。
+    """
+    mask = scorable_note_mask(
+        chart,
+        opacity_threshold=opacity_threshold,
+        unknown_alpha_is_visible=unknown_alpha_is_visible,
+    )
+    real = {int(note.line_id) for note, ok in zip(chart.notes, mask, strict=True) if ok}
+    keep: set[int] = set(real)
+    for line_id in real:
+        keep |= {int(line.line_id) for line in chart.lines[line_id].ancestry(chart)}
+    return [index for index in range(len(chart.lines)) if index in keep]
+
+
+def restore_full_lines(
+    chart: PhigrosChart,
+    *,
+    template: PhigrosChart,
+    order: Sequence[int],
+) -> PhigrosChart:
+    """把「去表演子谱面」上生成的结果**按原索引插回**完整模板（装饰线原样写回）。
+
+    为什么必须有它（决策者口径 2026-09-30 + `data.scorable_target`）：
+
+    * 训练时线轴是**去表演后的真线集**（`gameplay_subchart`：真线 ∪ 祖先，重编号）；
+    * 因此**生成侧也必须用同一条线轴**，否则「模型的第 k 条线」是训练里另一条线，
+      line embedding 学到的一切都会错配，而产物照旧导出、**不报错**；
+    * 导出时线集要回到**原谱面**（装饰线与它们的运动/透明度轨一字不改），note 的
+      `line_id` 按 `order` 反查回原索引。
+
+    Args:
+        chart: 线轴 = 子谱面（`len(chart.lines) == len(order)`）的产物。
+        template: **原**谱面（装饰线的唯一来源；逐字不改）。
+        order: `subchart_line_order(template)` 的结果（严格递增的原线索引）。
+
+    Raises:
+        ValueError: 形状不匹配或索引越界（宁可不导出，也不导出错位的线身份）。
+    """
+    resolved = [int(value) for value in order]
+    if resolved != sorted(resolved) or len(set(resolved)) != len(resolved):
+        raise ValueError(f"order 必须是严格递增的原线索引：{order!r}")
+    if len(chart.lines) != len(resolved):
+        raise ValueError(
+            f"子谱面有 {len(chart.lines)} 条线，order 有 {len(resolved)} 个索引：线轴不是同一套",
+        )
+    if any(not 0 <= index < len(template.lines) for index in resolved):
+        raise ValueError(f"order 里有越界索引（模板 {len(template.lines)} 条线）：{order!r}")
+    notes = [
+        note.model_copy(update={"line_id": resolved[int(note.line_id)]}) for note in chart.notes
+    ]
+    return chart.model_copy(update={"lines": list(template.lines), "notes": notes})
+
+
 def gameplay_subchart(
     chart: PhigrosChart,
     *,
@@ -400,18 +463,18 @@ def gameplay_subchart(
     Raises:
         ValueError: 整张谱面没有任何可计分 note（调用方应据此跳过该行，而不是喂一张空谱）。
     """
+    order = subchart_line_order(
+        chart,
+        opacity_threshold=opacity_threshold,
+        unknown_alpha_is_visible=unknown_alpha_is_visible,
+    )
+    if not order:
+        raise ValueError("谱面没有任何可计分 note：没有可玩内容（调用方应据此跳过该行）")
     mask = scorable_note_mask(
         chart,
         opacity_threshold=opacity_threshold,
         unknown_alpha_is_visible=unknown_alpha_is_visible,
     )
-    real = {int(note.line_id) for note, ok in zip(chart.notes, mask, strict=True) if ok}
-    keep: set[int] = set(real)
-    for line_id in real:
-        keep |= {int(line.line_id) for line in chart.lines[line_id].ancestry(chart)}
-    if not keep:
-        raise ValueError("谱面没有任何可计分 note：没有可玩内容（调用方应跳过该行）")
-    order = [index for index in range(len(chart.lines)) if index in keep]
     remap = {old: new for new, old in enumerate(order)}
     lines = [
         chart.lines[old].model_copy(
@@ -503,7 +566,9 @@ __all__ = [
     "note_is_scorable",
     "note_type_for_channel",
     "pair_events",
+    "restore_full_lines",
     "scorable_lines",
     "scorable_note_mask",
+    "subchart_line_order",
     "x_center",
 ]

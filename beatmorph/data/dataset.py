@@ -32,12 +32,14 @@
 
 **窗口局部网格（tau 起点与 J 的口径）**
 `PairSample.grid` 的 tau 轴是**窗口局部**的（`0 .. t_window * d_tau`）；它的
-`bpm_points` 是单段列表 `[(0, bpm_eff)]`，其中 `bpm_eff = 60 / J(tau_start)` 由
-:func:`beatmorph.field.grid.jacobian_at` 派生（等价于「把谱面 BPMList 平移到窗口起点
-并剪裁到窗口内的段」）。于是 `grid.cell_volumes()` 恰好给出**该窗口**的逐格体积，
+`bpm_points` 是**谱面 BPMList 在窗口区间上的精确限制**（`field.grid.local_bpm_points`：
+坐标平移到窗口起点），而不是「单段等效 BPM」。两者在**BPM 纯**窗口上逐位相同
+（首段就是 `60 / J(tau_start)`），差别只在跨换速点的窗口：旧写法在那里把 τ↔秒 换算错到
+**14.4 拍**（RFC-0040 实测）。于是 `grid.cell_volumes()` 恰好给出**该窗口**的逐格体积，
 且同一 BPM 段内的任意窗口网格身份相同 => 可同批、且同批的逐格 J 完全相同。
-**前提**：窗口必须落在单个 BPM 段内（否则 J 在窗内变化，单段网格会算错），
-因此窗口规划把 BPM 变更点当作与 Hold 同级的阻塞条件（同样记账）。
+**训练侧**：窗口规划把 BPM 变更点当作与 Hold 同级的阻塞条件（同样记账），因此计划里的
+窗口全是 BPM 纯的、网格身份 `(x_bins, t_window, bpm_eff)` 仍然充分；
+**生成侧**（`SongWindows`）不留空洞、窗口可能跨换速点，那里靠精确限制而不是靠前提。
 绝对 tau 位置由 :attr:`PairSample.tau_start` 携带；`line_tracks` 在
 `tau_start + grid.tau_centers()` 上求值（事件轨是**绝对**拍时刻的函数）。
 
@@ -125,6 +127,7 @@ from beatmorph.field.grid import (
     FieldGrid,
     bpm_segments,
     jacobian_at,
+    local_bpm_points,
     seconds_to_tau,
     tau_bin_index,
     tau_to_seconds,
@@ -409,15 +412,21 @@ def _window_grid(
     bpm_points: Sequence[BpmPoint],
     tau_start: float,
 ) -> FieldGrid:
-    """窗口局部网格：`t_bins = width`，`bpm_points` 是**单段**的窗口等效 BPM（见模块 docstring）。
+    """窗口局部网格：`t_bins = width`，`bpm_points` = 谱面 BPMList 在窗口上的**精确限制**。
 
-    单段化是「同批样本的 J 向量逐格相同」的充分条件（`collate_field_batch` 靠网格身份
-    保证测度正确），前提是窗口 BPM 纯（窗口规划强制）。
+    为什么不再单段化（RFC-0040）：单段只在窗口 BPM 纯时正确；生成侧窗口按 `t_window`
+    平铺、不允许留空洞 ⇒ 真实语料 2.44% 的窗口跨换速点，单段化在那里静默错位。
+    精确限制对**任意**窗口都成立，且 BPM 纯窗口拿到的列表与旧写法逐位相同
+    ⇒ 训练样本与窗口缓存都不受影响（`local_bpm_points` 的 docstring 有实测数字）。
     """
     return FieldGrid(
         x_bins=x_bins,
         t_bins=width,
-        bpm_points=(BpmPoint(time_beats=0.0, bpm=_effective_bpm(bpm_points, tau_start)),),
+        bpm_points=local_bpm_points(
+            bpm_points,
+            tau_start=tau_start,
+            tau_end=tau_start + width * TAU_GRID_DT,
+        ),
     )
 
 
@@ -427,14 +436,15 @@ def _window_subchart(
     start: int,
     width: int,
     *,
-    bpm_eff: float,
+    bpm_points: Sequence[BpmPoint],
 ) -> PhigrosChart:
     """把谱面裁成**窗口子谱**：只保留起点格落在窗口内的 note，时间平移到窗口起点。
 
     为什么必须这么做：:func:`build_target` 的 tau 索引是**全谱绝对**的，对全谱调用它会分配
     `(K, T_full, X, S, C)` 的计数张量——真实谱面（5 分钟 / K=30 / X=128）约 1e9 格 ≈ 2 GB
-    **每个样本**，训练不可用。窗口是 BPM 纯的（窗口规划强制），窗内「秒 -> tau」是线性的，
-    因此「时间平移 + 窗口网格上的 build_target」与「全谱 build_target 后切窗」**逐格等价**；
+    **每个样本**，训练不可用。窗口网格携带谱面 BPMList 在窗口上的**精确限制**，
+    因此「时间平移 + 窗口网格上的 build_target」与「全谱 build_target 后切窗」**逐格等价**
+    （训练窗口由规划保证 BPM 纯，生成侧窗口可能跨换速点——那条路由精确限制兜住，见 RFC-0040）；
     该等价性由 `tests/unit/data/test_dataset.py::test_window_counts_equal_full_chart_slice` 锁定。
 
     选点口径与 :func:`_note_bins` 一致（= build_target 的入账口径）。Hold 的两端不会跨窗
@@ -457,7 +467,7 @@ def _window_subchart(
     return chart.model_copy(
         update={
             "notes": notes,
-            "bpm_points": [BpmPoint(time_beats=0.0, bpm=bpm_eff)],
+            "bpm_points": list(bpm_points),
         },
     )
 
@@ -1132,6 +1142,11 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         `collate_field_batch` 只接受身份完全相同的样本（`FieldBatch` 只携带一个网格，
         测度 J 由它派生）。因此**采样器必须按本键分桶组批**：同一谱面中跨越 BPM 变更点
         的窗口 `bpm_eff` 不同，不能同批（本方法让这件事可判定，而不必去重算 J）。
+
+        为什么 `bpm_eff` 仍**充分**（RFC-0040）：训练计划里的窗口一律 BPM 纯
+        （`_window_is_safe` 把换速点当阻塞条件），纯窗口的网格 = 单段 `[bpm_eff]`
+        ⇒ 同 `bpm_eff` ⇒ 同网格。生成侧（`SongWindows`）逐窗前向、批大小为 1，
+        不需要这个身份。
         """
         plan = self._ensure_plan()
         total = len(plan.entries)
@@ -1544,7 +1559,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             grid,
             start,
             config.t_window,
-            bpm_eff=window_grid.bpm_points[0].bpm,
+            bpm_points=window_grid.bpm_points,
         )
         # 计数只经 build_target 产出（唯一的装箱实现）；此处调用的是**窗口子谱 + 窗口网格**，
         # 与「全谱 build_target 后切窗」逐格等价（见 _window_subchart），
@@ -2019,7 +2034,7 @@ class SongWindows:
         return float(index * int(self.t_window)) * TAU_GRID_DT
 
     def window_grid(self, index: int) -> FieldGrid:
-        """窗口局部网格（`bpm_points` 单段化；与训练窗口逐位同口径）。"""
+        """窗口局部网格（`bpm_points` = 谱面 BPMList 在窗口上的精确限制；与训练同口径）。"""
         return _window_grid(
             int(self.x_bins), int(self.t_window), self.grid.bpm_points, self.tau_start(index)
         )

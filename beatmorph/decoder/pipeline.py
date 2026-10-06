@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -26,6 +27,7 @@ from beatmorph.core.contracts.phigros import (
     ChartSource,
     JudgeLine,
     PhigrosChart,
+    PhigrosNote,
 )
 from beatmorph.decoder.events import DecodedEvent, PairingStats, events_to_notes, pair_events
 from beatmorph.decoder.fieldops import to_numpy
@@ -37,7 +39,7 @@ from beatmorph.decoder.postprocess.legality import (
     postprocess_events,
 )
 from beatmorph.decoder.thinning import ThinningConfig, decode_thinning
-from beatmorph.field.grid import FieldGrid
+from beatmorph.field.grid import FieldGrid, snap_seconds_to_grid
 
 #: 解码臂（RFC-0029 §3.4 的 B6 对照臂）。
 DecodeMethod = Literal["peaks", "thinning"]
@@ -98,6 +100,31 @@ def events_from_chart(chart: PhigrosChart) -> list[DecodedEvent]:
     ]
 
 
+def snap_notes_to_format_grid(
+    notes: list[PhigrosNote],
+    bpm_points: Sequence[BpmPoint],
+) -> list[PhigrosNote]:
+    """把 note 的起步时刻与 Hold 终点**吸附到 RPE 能表示的格点**（幂等）。
+
+    为什么在**建谱面**这一处做（RFC-0040 / plan 07 §9-85）：IR 允许任意秒数，而 RPE 的 beat
+    三元组只能表示 1/SUBDIVISIONS_PER_BEAT 拍的格点；两者不一致时，「IR 里合法」与「写出来合法」
+    会是两件事 —— 解码出的时间是**连续**的（thinning 均匀采样、peaks 落格中心），因此同一格里
+    可能有两枚事件，写出来就是两条**完全相同**的 note，读回来才被 `check_chart` 判成
+    `duplicate_event`。吸附后 `postprocess_chart` 能看见它们（红线 6：校验的就是导出的那张）。
+    """
+    snapped: list[PhigrosNote] = []
+    for note in notes:
+        start = float(snap_seconds_to_grid(float(note.t), bpm_points))
+        end = float(note.t) + float(note.hold_time)
+        hold = (
+            0.0
+            if note.hold_time <= 0.0
+            else max(float(snap_seconds_to_grid(end, bpm_points)) - start, 0.0)
+        )
+        snapped.append(note.model_copy(update={"t": start, "hold_time": hold}))
+    return snapped
+
+
 def chart_from_events(
     events: list[DecodedEvent],
     *,
@@ -125,7 +152,7 @@ def chart_from_events(
         source = template.source.model_copy(update={"sniff_evidence": f"decoded:{method}"})
     return PhigrosChart(
         lines=lines,
-        notes=events_to_notes(events),
+        notes=snap_notes_to_format_grid(events_to_notes(events), bpm),
         bpm_points=bpm,
         meta=meta,
         source=source,

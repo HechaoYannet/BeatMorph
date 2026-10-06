@@ -237,6 +237,74 @@ def seconds_to_tau(
     )
 
 
+def quantize_tau(tau: float) -> float:
+    """τ -> 它所在**格**的起点（1 / SUBDIVISIONS_PER_BEAT 拍）。
+
+    口径与训练目标的装箱**同一套**（`tau_bin_index` = `floor(τ / dτ)`）：一格的权威代表
+    是它的起点，因为 RPE 的 beat 三元组只能命名格点 `i + n / d`（d 固定 48），而格内的
+    连续时间是**格式表示不了**的假精度。
+
+    为什么不是「四舍五入到最近格点」（RFC-0040 实测）：`decode_peaks` 的事件落在**格中心**
+    `(k + 1/2)·dτ`，`round` 用的是 banker's rounding ⇒ 中心被推到**相邻偶数格**的边界，
+    相邻两格会映射到同一个点（实测 cell 1 与 cell 2 都落到格 2）⇒ 静默丢事件。
+    取格起点则「不同格 ⇒ 不同点」，且与训练标签的格号逐位一致。
+    """
+    return float(tau_bin_index(tau)) * TAU_GRID_DT
+
+
+def local_bpm_points(
+    bpm_points: Sequence[BpmPoint],
+    *,
+    tau_start: float,
+    tau_end: float,
+) -> tuple[BpmPoint, ...]:
+    """把谱面 BPMList **限制到窗口 `[tau_start, tau_end)`**，坐标平移到窗口起点。
+
+    为什么不能再用「单段等效 BPM」（RFC-0040）：`bpm_eff = 60 / J(tau_start)` 只在窗口
+    **BPM 纯**（窗内没有换速点）时才等于真值。训练窗口由 `_window_is_safe` 保证纯，
+    但**生成侧**的窗口是把整首歌按 `t_window` 平铺出来的（`SongWindows`）——那里不允许
+    留空洞，于是真实语料里 **2.44%** 的生成窗口跨换速点，单段化把 τ↔秒 换算错了
+    （实测 40 张谱 / 1107 窗：中位 3.5e-14 拍、p99 **2.44 拍**、最大 **14.4 拍**
+    = 120 BPM 下 7.2 秒），而且**不报错**。
+
+    首段一律用 `60 / J(tau_start)`（与旧写法**逐位相同**），因此 BPM 纯窗口拿到的列表
+    与旧实现一模一样 ⇒ 训练窗口与窗口缓存都不受影响；窗内每个**真正跳变**的换速点按
+    `tau - tau_start` 平移后附上新段的 BPM（同 BPM 的分段不算跳变，避免无谓地改变网格身份）。
+    """
+    start = float(tau_start)
+    stop = float(tau_end)
+    if not stop > start:
+        raise ValueError(f"窗口必须满足 tau_end > tau_start，得到 [{start}, {stop})")
+    first = SECONDS_PER_MINUTE / float(jacobian_at(start, bpm_points))
+    points: list[BpmPoint] = [BpmPoint(time_beats=0.0, bpm=float(first))]
+    for segment in bpm_segments(bpm_points):
+        if not start < float(segment.tau_start) < stop:
+            continue
+        if float(segment.bpm) == points[-1].bpm:
+            continue
+        points.append(
+            BpmPoint(time_beats=float(segment.tau_start) - start, bpm=float(segment.bpm)),
+        )
+    return tuple(points)
+
+
+def snap_seconds_to_grid(t_s: float, bpm_points: Sequence[BpmPoint]) -> float:
+    """绝对秒数 -> **吸附到 RPE 格点之后**的秒数（秒 -> τ -> 量化 -> 秒）。
+
+    为什么生成侧必须在**写盘之前**吸附（RFC-0040 / plan 07 §9-85）：解码出的事件时间是**连续**的
+    （thinning 在 `[τ_start, τ_end)` 上均匀采样；peaks 落在格中心 `(k + 1/2)·Δτ`），而 RPE 的
+    beat 三元组只能表示 `1 / SUBDIVISIONS_PER_BEAT` 拍的格点。于是 IR 里合法（两个 note 的 `t`
+    不相等）的两条，写出来可能是**完全相同**的两条 —— 读回来才被判成 `duplicate_event`，
+    产物自称「合法」而导出侧**正确地**拒绝。先吸附一次，合法性检查看到的就是真正会写出去的
+    那张谱面（红线 6）。
+
+    ⚠️ 与它相邻但**独立**的另一处缺陷是窗口本地时间基准（单段 `bpm_eff` 只在 BPM 纯窗口正确），
+    已由 `local_bpm_points` 修掉 —— 两者都会让 note 落错格，但根因不同，不要混为一谈。
+    """
+    tau = float(seconds_to_tau(float(t_s), bpm_points))
+    return float(tau_to_seconds(quantize_tau(tau), bpm_points))
+
+
 def tau_bin_index(tau: float) -> int:
     """tau -> tau 格索引：i = floor(tau / d_tau)（plan §4.2）。
 
@@ -513,7 +581,10 @@ __all__ = [
     "FieldGrid",
     "bpm_segments",
     "jacobian_at",
+    "local_bpm_points",
+    "quantize_tau",
     "seconds_to_tau",
+    "snap_seconds_to_grid",
     "tau_bin_index",
     "tau_to_seconds",
 ]

@@ -58,11 +58,14 @@ from beatmorph.decoder import (
     PeakConfig,
     chart_from_events,
     decode_peaks,
+    gameplay_subchart,
     merge_reports,
     pair_events,
     postprocess_chart,
     postprocess_events,
+    restore_full_lines,
     scorable_lines,
+    subchart_line_order,
     to_numpy,
 )
 from beatmorph.field.grid import FieldGrid
@@ -599,12 +602,37 @@ def generate_chart(
 
     started = time.perf_counter()
     embedding, feature_meta = load_feature_cache_checked(inputs.feature, inputs.feature_meta)
-    template, template_info = resolve_template(
+    template_full, template_info = resolve_template(
         inputs,
         chart_dir=Path(cfg.data.chart_dir),
         manifest_path=Path(cfg.data.manifest_path),
         audio_seconds=float(feature_meta.duration_s),
     )
+    # 线轴口径必须**与训练一致**（plan 07 §9-79/§9-85）：`data.scorable_target=True` 时
+    # 训练用的谱面是去表演子谱面（真线 ∪ 祖先、重编号），生成侧若直接喂整张模板，
+    # 「模型的第 k 条线」就是训练里另一条线 —— line embedding 全错配而**不报错**。
+    # 做法：在子谱面上生成，导出前把装饰线按原索引原样插回（`restore_full_lines`）。
+    template = template_full
+    line_order: list[int] | None = None
+    if bool(cfg.data.scorable_target):
+        line_order = subchart_line_order(template_full)
+        if not line_order:
+            raise E2EInputError(
+                "模板谱面没有任何可计分 note（去表演后无内容）——换模板，或关掉 data.scorable_target",
+            )
+        template = gameplay_subchart(template_full)
+        template_info = dict(template_info)
+        template_info["line_axis"] = {
+            "scorable_target": True,
+            "playable_lines": len(template.lines),
+            "restored_lines": len(template_full.lines),
+        }
+        logger.info(
+            "去表演线轴：%d 条 -> %d 条（%d 条装饰/表演线在导出时按原索引原样写回）",
+            len(template_full.lines),
+            len(template.lines),
+            len(template_full.lines) - len(template.lines),
+        )
     # 判定线资格闸门（决策者 2026-09-30 实测报告）：装饰 / 表演线不该有 note，
     # 且 note 时刻不可见的线判不到——两条判据都在解码事件层（配对之前）拦掉。
     # ⚠️ 判据必须是「有**可计分** note」（非 fake 且命中时线可见），**不是**「有 note」：
@@ -671,6 +699,9 @@ def generate_chart(
         chart_time_s=max(float(grid.total_seconds), last_seconds),
         method="peaks",
     )
+    if line_order is not None:
+        # 插回**必须在合法性校验之前**：红线 6 要求「校验的就是导出的那张谱面」。
+        chart = restore_full_lines(chart, template=template_full, order=line_order)
     chart_result = postprocess_chart(chart, grid=grid, config=LegalityConfig())
     report = merge_reports(event_report, chart_result.report)
     return E2EResult(

@@ -211,6 +211,50 @@ def factorized_lambda(delta_cum: Tensor, cell_prob: Tensor, grid: FieldGrid) -> 
     return delta_cum.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) * cell_prob / volumes
 
 
+#: `log(softplus(x))` 的**直接式**与 `x` 之间的切换阈值。
+#:
+#: 推导（**不是调出来的数**）：softplus(x) = e^x·(1 - e^x/2 + e^{2x}/3 - …) ⇒
+#: log softplus(x) = x + log(1 - e^x/2 + …) = x - e^x/2 + O(e^{2x})。
+#: 在 x = -20 处修正项 = e^-20/2 = 1.03e-9 nats —— 比 loss 的 fp32 分辨率还小
+#: （loss ~ 1.0 时 1 ulp ≈ 6e-8；1e-9 低于一切可观测差），且**单向**（直接式略小于 x）。
+#: 因此 x <= -20 直接取 x，x > -20 走 log(softplus(·)) 的稳定式。
+LOG_SOFTPLUS_SWITCH: float = -20.0
+
+
+def log_softplus_lambda(raw: Tensor) -> Tensor:
+    """`log(softplus(raw))`：在 `raw -> -inf` 时**不产生 log(0) 或 0/0**。
+
+    为什么必须有它：事件项 `-n·log λ` 的反向要过 `1/λ`，而因子化场里
+    `λ = ΔΛ·p/dV` 的两条通路都能把 λ 压到 0 —— softplus 下溢（ΔΛ）与 softmax 下溢（p）。
+    结果是**前向的 loss 只按对数缓慢变大**（看起来一切正常），反向却先溢出成 inf/nan。
+    把 `log ΔΛ` 直接从 logits 算出来，这条通路就不存在了。
+
+    Note:
+        两个分支都必须是**有限值**：`clamp(min=switch)` 把「不被选中」的那一支也钉住，
+        否则 `torch.where` 的反向会算出 `0 * inf = nan`（本仓已有同类事故，见 plan 04 §9-19）。
+    """
+    switch = LOG_SOFTPLUS_SWITCH
+    direct = torch.log(torch.nn.functional.softplus(torch.clamp(raw, min=switch)))
+    return torch.where(raw < switch, raw, direct)
+
+
+def factorized_log_lambda(
+    log_delta: Tensor,
+    log_cell_prob: Tensor,
+    grid: FieldGrid,
+    *,
+    ref: Tensor,
+) -> Tensor:
+    """`log λ = log ΔΛ + log p - log dV`（`factorized_lambda` 的对数域孪生式）。
+
+    与 :func:`factorized_lambda` 在精确算术下**恒等**，差别只在浮点：这里不经过
+    `ΔΛ·p/dV` 这个会下溢的乘积，因此 `log λ` 在 λ 小到 1e-40 时仍有意义，
+    反向也不再出现 `1/λ` 这个中间量（它是本仓 57k 发散的直接来源）。
+    """
+    volumes = field_cell_volumes(grid, ref=ref)
+    return log_delta.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) + log_cell_prob - torch.log(volumes)
+
+
 def lam_from_cumulative(
     cum: Tensor,
     grid: FieldGrid,
@@ -241,6 +285,7 @@ def integrate_cumulative(
 
 
 __all__ = [
+    "LOG_SOFTPLUS_SWITCH",
     "CumulativeMode",
     "apply_line_mask",
     "cell_volumes_tensor",
@@ -248,10 +293,12 @@ __all__ = [
     "cumulative_from_lam",
     "delta_cumulative",
     "factorized_lambda",
+    "factorized_log_lambda",
     "field_cell_volumes",
     "integrate_cumulative",
     "integrate_grid",
     "lam_from_cumulative",
+    "log_softplus_lambda",
     "normalize_cell_prob",
     "omega",
     "relative_error",

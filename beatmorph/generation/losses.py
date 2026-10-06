@@ -165,22 +165,35 @@ def event_term(
     mask: Tensor | None,
     *,
     line_mask: Tensor | None = None,
+    log_lam: Tensor | None = None,
 ) -> Tensor:
     """-sum n_j log lambda_j（逐 (B, K)）；mask 指定参与监督的格子。
 
     空格的 0 * log(0) 按数学极限取 0（**不引入 eps 平滑**，与 plan 03 M4(ii) 同口径）；
     被监督且有事件的位置若 lambda == 0，则给出 +Inf（这是契约行为，不是 bug）。
 
+    对数域实现（`log_lam`）：给出 `FieldOutput.log_lam` 时事件项直接用它，于是反向里
+    **不再出现 `1/λ`** —— λ 因 softplus / softmax 下溢而变成 0 或次正规数时，梯度不再
+    溢出成 inf/nan，而前向的 loss 值在 λ 正常处与旧式同口径（只差浮点求和顺序）。
+    结构零格（range / line / 遮盖掩码）在 log 域是 -inf ⇒ 「被监督格 λ == 0 ⇒ +Inf」
+    这条契约逐字保留。来历见 plan 07 §9-84：T=768 长跑第 57.4k 步起 λ 下溢，前向 loss
+    只按对数缓慢变大（看起来完全正常），反向却先到 1e19 再成 inf/nan。
+
     ⚠️ 实现要点（M2 门禁抓到的静默失效，见 plan 04 §9-19）：**先按 line_mask 把监督集合
     清零，再取 log**。若先 `log(lam)` 再用 `where` 选 0，反向传播会算出
     `0 * (1/0) = NaN`——padding 线的 lambda 恰为 0，于是**全部参数梯度变成 NaN**，
     而 loss 本身是有限的，不报错、只静默毁掉训练。同理，非监督格子也不得进入 log。
+    对数域那条路同理但方向相反：`log_lam` 本身就是 log，`where` 必须在它**之后**、
+    且非监督格取 0 而不是 -inf（否则 `0 * -inf = nan`）。
     """
     supervised = counts if mask is None else counts * mask.to(dtype=counts.dtype)
     if line_mask is not None:
         supervised = apply_line_mask_batched(supervised, line_mask)
-    safe_lam = torch.where(supervised > 0, lam, torch.ones_like(lam))
-    return -(supervised * torch.log(safe_lam)).sum(dim=(2, 3, 4, 5))
+    if log_lam is None:
+        values = torch.log(torch.where(supervised > 0, lam, torch.ones_like(lam)))
+    else:
+        values = torch.where(supervised > 0, log_lam, torch.zeros_like(log_lam))
+    return -(supervised * values).sum(dim=(2, 3, 4, 5))
 
 
 def _counts_or_raise(batch: FieldBatch) -> Tensor:
@@ -199,7 +212,7 @@ def full_poisson_loss(
     counts = _counts_or_raise(batch)
     lam = range_masked_lambda(out, batch)
     per_line = apply_line_mask_batched(
-        event_term(counts, lam, None, line_mask=line_active(batch)),
+        event_term(counts, lam, None, line_mask=line_active(batch), log_lam=out.log_lam),
         line_active(batch),
     )
     total = per_line + integral_term(out, batch)
@@ -254,7 +267,7 @@ def masked_poisson_loss(
         raise ValueError(f"未知的重标定口径：{reweight!r}")
     lam = range_masked_lambda(out, batch)
     per_line = apply_line_mask_batched(
-        event_term(counts, lam, supervised, line_mask=line_active(batch)),
+        event_term(counts, lam, supervised, line_mask=line_active(batch), log_lam=out.log_lam),
         line_active(batch),
     )
     total = per_line * scale + integral_term(out, batch)
@@ -300,7 +313,7 @@ def per_line_nll(
         scale = 1.0
         supervised = None
     per_line = apply_line_mask_batched(
-        event_term(counts, lam, supervised, line_mask=line_active(batch)),
+        event_term(counts, lam, supervised, line_mask=line_active(batch), log_lam=out.log_lam),
         line_active(batch),
     )
     return per_line * scale + integral_term(out, batch)

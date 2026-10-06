@@ -34,7 +34,11 @@ from torch import Tensor, nn
 
 from beatmorph.core.contracts.tensors import MERT_DEFAULT_FEAT_DIM
 from beatmorph.field.grid import FieldGrid
-from beatmorph.field.integrate import factorized_lambda
+from beatmorph.field.integrate import (
+    factorized_lambda,
+    factorized_log_lambda,
+    log_softplus_lambda,
+)
 from beatmorph.field.loss import assert_lambda_valid
 from beatmorph.generation.batch import N_ORDINARY_TRACKS, FieldBatch, FieldOutput
 from beatmorph.generation.losses import (
@@ -364,6 +368,20 @@ class FieldTokenEmbedding(nn.Module):
         return self.norm(tokens), features
 
 
+def _mask_log_values(values: Tensor, keep: Tensor) -> Tensor:
+    """把 log 域的值在 keep=False 处置为 -inf（= log 域的「乘以 0」）。
+
+    为什么不能用乘法：log 域里 `0 * -inf = nan`，而这里的 0 恰恰来自掩码。
+    选择（masked_fill）在反向只把梯度限制在 keep=True 的位置。
+
+    掩码维度按 `losses.apply_line_mask_batched` 的同一口径**右对齐**
+    （(B, K) -> (B, K, 1, 1, 1, 1)），否则 `masked_fill` 会把它对到最后两个轴上。
+    """
+    if keep.dim() < values.dim():
+        keep = keep.reshape(*keep.shape, *([1] * (values.dim() - keep.dim())))
+    return values.masked_fill(~keep, float("-inf"))
+
+
 class FieldHead(nn.Module):
     """强度场输出头：lambda >= 0（因子化 -> int lambda 精确；直接 -> softplus）。
 
@@ -416,8 +434,13 @@ class FieldHead(nn.Module):
         line_mask: Tensor,
         range_mask: Tensor,
         input_features: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
-        """tokens (B, K, T, d) -> (lam, cum, cell_prob)；input_features 为该 token 的输入特征。"""
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
+        """tokens (B, K, T, d) -> (lam, cum, cell_prob, log_lam)。
+
+        `log_lam` 是 `log λ` 的**对数域实现**（见 `field.integrate.factorized_log_lambda`）：
+        事件项 `-n·log λ` 必须走它，否则 λ 下溢时反向的 `1/λ` 会溢出成 inf/nan
+        （plan 07 §9-84）。`lam` 本身**不变**（积分项、合法性断言、val 读数仍用它）。
+        """
         batch_size, n_lines, t_bins, _ = tokens.shape
         if self.mode == "factorized":
             delta_logits = self.cum_head(tokens).squeeze(-1)
@@ -444,6 +467,19 @@ class FieldHead(nn.Module):
                 self.channels,
             )
             lam = factorized_lambda(delta, probability, grid)
+            # 对数域孪生式：**同一个** λ 的 log，但不经过会下溢的乘积，
+            # 反向里也不再出现 1/λ（plan 07 §9-84）。
+            log_probability = torch.log_softmax(cell_logits, dim=-1).reshape(
+                batch_size,
+                n_lines,
+                t_bins,
+                self.x_bins,
+                self.sides,
+                self.channels,
+            )
+            log_lam = factorized_log_lambda(
+                log_softplus_lambda(delta_logits), log_probability, grid, ref=log_probability
+            )
             cum: Tensor | None = cumulative_lambda_batched(lam, grid)
         else:
             raw = self.rate_head(tokens)
@@ -458,11 +494,22 @@ class FieldHead(nn.Module):
                 self.channels,
             )
             lam = rate
+            log_lam = log_softplus_lambda(raw).reshape(
+                batch_size,
+                n_lines,
+                t_bins,
+                self.x_bins,
+                self.sides,
+                self.channels,
+            )
             probability = None
             cum = None
         lam = lam * range_mask.reshape(1, 1, 1, -1, 1, 1).to(dtype=lam.dtype)
         lam = apply_line_mask_batched(lam, line_mask)
-        return lam, cum, probability
+        # log 域的「乘以 0」= 置 -inf（**必须选择而不是相乘**：0 * -inf = nan）。
+        log_lam = _mask_log_values(log_lam, range_mask.reshape(1, 1, 1, -1, 1, 1))
+        log_lam = _mask_log_values(log_lam, line_mask)
+        return lam, cum, probability, log_lam
 
 
 class MaskedFieldModel(nn.Module):
@@ -725,7 +772,7 @@ class MaskedFieldModel(nn.Module):
         if self.audio_align_proj is not None:
             tokens = tokens + self._aligned_audio(batch, batch.grid, state.device)
         tokens = self.decode(batch, tokens)
-        lam, cum, probability = self.head(
+        lam, cum, probability, log_lam = self.head(
             tokens,
             batch.grid,
             line_mask=batch.line_mask_bool(),
@@ -738,6 +785,8 @@ class MaskedFieldModel(nn.Module):
             # 监督的是**全部**事件，此时置零会把事件项打成 +inf（下一版实测：门禁退出码 7「lambda 出现 NaN」）。
             # 生成制度（全遮盖）下 `any()` 为真而乘法是恒等，两条边界都对。
             lam = lam * occlusion.to(dtype=lam.dtype)
+            if log_lam is not None:  # 头未提供对数域时保持 None（旧式路径）
+                log_lam = _mask_log_values(log_lam, occlusion)
         if self.config.check_lambda:
             assert_lambda_valid(lam)
         diagnostics: dict[str, Tensor] = {
@@ -750,6 +799,7 @@ class MaskedFieldModel(nn.Module):
             cell_prob=probability,
             loss=None,
             diagnostics=diagnostics,
+            log_lam=log_lam,
         )
         if compute_loss and batch.counts is not None:
             # RFC-0037 R2：训练/门禁两臂统一走 per_event 归一化（整式除以 max(E_total,1)，

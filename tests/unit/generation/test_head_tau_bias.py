@@ -58,7 +58,7 @@ def _profile(head: FieldHead, grid: FieldGrid, batch, *, constant: bool) -> Tens
     """沿 τ 的场质量剖面 (T,)。"""
     head.eval()
     with torch.no_grad():
-        lam, _, _ = head(
+        lam, _, _, _ = head(
             _flat_tokens(batch, grid, constant=constant),
             grid,
             line_mask=batch.line_mask_bool(),
@@ -116,7 +116,7 @@ def test_tau_bias_orders_tau_identically_across_lines() -> None:
     assert head.tau_bias is not None
     with torch.no_grad():
         head.tau_bias.copy_(torch.randn_like(head.tau_bias))
-        lam, _, _ = head(
+        lam, _, _, _ = head(
             _flat_tokens(batch, grid, constant=True),
             grid,
             line_mask=batch.line_mask_bool(),

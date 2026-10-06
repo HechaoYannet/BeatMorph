@@ -334,6 +334,8 @@ class FieldOutput:
         lam: `(B, K, T, X, S, C)` 强度 lambda >= 0（softplus / exp 参数化）。
         cum: `(B, K, T)` 累积强度 Lambda_k(tau)（因子化口径下非 None；单调不减）。
         cell_prob: `(B, K, T, X, S, C)` p_k(x, s, c | tau)，sum = 1（因子化口径）。
+        log_lam: `log λ` 的**对数域实现**（结构零格为 -inf）；事件项走它，见
+            `beatmorph.field.integrate.factorized_log_lambda` 与 plan 07 §9-84。
         loss: 标量训练损失（未提供目标时为 None）。
         diagnostics: 训练日志用的诊断张量（**不作为损失项**）。
     """
@@ -342,6 +344,8 @@ class FieldOutput:
     cum: Tensor | None = None
     cell_prob: Tensor | None = None
     loss: Tensor | None = None
+    #: 对数域强度（`log λ`）。None = 未提供 ⇒ 事件项退回 `log(lam)`（旧口径）。
+    log_lam: Tensor | None = None
     diagnostics: Mapping[str, Tensor] = field(default_factory=dict)
 
     def n_lines(self) -> int:
@@ -359,6 +363,8 @@ class FieldOutput:
             batch.grid.t_bins,
         ):
             raise AssertionError(f"cum 形状错误：{tuple(self.cum.shape)}")
+        if self.log_lam is not None and tuple(self.log_lam.shape) != expected:
+            raise AssertionError(f"log_lam 必须是 {expected}，得到 {tuple(self.log_lam.shape)}")
         if self.cell_prob is not None:
             if tuple(self.cell_prob.shape) != expected:
                 raise AssertionError(

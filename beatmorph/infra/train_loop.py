@@ -118,6 +118,10 @@ SCALAR_TAGS: Mapping[str, str] = {
     "loss_nonempty_per_event": "train/loss_nonempty_per_event",
     "loss_sum_raw": "train/loss_sum_raw",
     "clip_active": "train/clip_active",
+    # 非有限保护跳过的**累计**步数（plan 07 §9-83/§9-84）：它是「run 已经死了但还在跑」
+    # 的唯一在线征兆——2026-10-01 的长跑在 86% 的步被跳过的情况下又烧了 15k 步，
+    # 而 loss 曲线完全正常。
+    "skipped_nonfinite": "train/skipped_nonfinite",
     "empty_share": "train/empty_share",
     "nonempty_share": "train/nonempty_share",
     # ── val（plan 07 §9-47 C/D）────────────────────────────────────────────
@@ -1330,6 +1334,14 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             if not math.isfinite(float(loss.detach())) or not math.isfinite(grad_norm):
                 skipped_nonfinite += 1
                 optimizer.zero_grad(set_to_none=True)
+                if skipped_nonfinite % 100 == 0:
+                    # 每 100 次再吼一声（单条 warning 会被日志淹没）：15k 次跳过 = run 已经死了。
+                    logger.error(
+                        "已累计跳过 %d 步非有限损失/梯度（第 %d 步）：run 实际上没有在推进，"
+                        "请停下排查而不是让它继续烧 GPU",
+                        skipped_nonfinite,
+                        step,
+                    )
                 logger.warning(
                     "第 %d 步出现非有限损失/梯度（loss=%s grad_norm=%s）⇒ 跳过本步（累计 %d 次）",
                     step,
@@ -1382,6 +1394,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     and math.isfinite(grad_norm)
                     and grad_norm > float(cfg.optim.grad_clip_norm)
                 ),
+                # 累计跳步数（**单调不减**）：与 loss 分开放，避免与「这一步的 loss」混淆。
+                "skipped_nonfinite": float(skipped_nonfinite),
                 "peak_vram_gib": _peak_vram_gib(),
                 # 分配器保留量（GiB）：与 peak 一起看才分得清「真需求」与「空闲占位」（§9-57）。
                 "vram_reserved_gib": vram_reserved_gib(),

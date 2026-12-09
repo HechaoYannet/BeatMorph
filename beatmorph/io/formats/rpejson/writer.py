@@ -24,12 +24,14 @@ prpr（GPL-3.0）/ phichain（LGPL-3.0）只作为**行为规范**阅读，本�
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, TypeAlias
 
 from beatmorph.core.contracts.legality import LegalityReport
 from beatmorph.core.contracts.phigros import (
+    RPE_EVENT_TAIL_BEATS,
     RPE_EXTENDED_TRACKS,
     RPE_NORMAL_TRACKS,
     RPE_TRACK_FIELDS,
@@ -146,8 +148,63 @@ def note_to_rpe(note: PhigrosNote, bpm_points: Sequence[Any]) -> dict[str, Any]:
     }
 
 
+def _finite_tail_horizon(chart: PhigrosChart) -> int:
+    """计算导出时替代 `RPE_EVENT_TAIL_BEATS` 哨兵的有限拍界（>= 1）。"""
+    max_beat = 0.0
+    for note in chart.notes:
+        end_s = float(note.t) + max(0.0, float(note.hold_time))
+        max_beat = max(max_beat, float(seconds_to_tau(end_s, chart.bpm_points)))
+    for line in chart.lines:
+        for layer in line.event_layers:
+            for _, field_name in _NORMAL_TRACK_FIELDS:
+                for keyframe in getattr(layer, field_name):
+                    st = keyframe.start_time.to_beats()
+                    et = keyframe.end_time.to_beats()
+                    if st < RPE_EVENT_TAIL_BEATS:
+                        max_beat = max(max_beat, st)
+                    if et < RPE_EVENT_TAIL_BEATS:
+                        max_beat = max(max_beat, et)
+        for _, field_name in _EXTENDED_TRACK_FIELDS:
+            for keyframe in getattr(line.extended, field_name):
+                st = keyframe.start_time.to_beats()
+                et = keyframe.end_time.to_beats()
+                if st < RPE_EVENT_TAIL_BEATS:
+                    max_beat = max(max_beat, st)
+                if et < RPE_EVENT_TAIL_BEATS:
+                    max_beat = max(max_beat, et)
+    if chart.meta.chart_time_s > 0.0:
+        max_beat = max(max_beat, float(seconds_to_tau(chart.meta.chart_time_s, chart.bpm_points)))
+    return max(math.ceil(max_beat) + 1, 1)
+
+
+def _export_keyframes(
+    keyframes: Sequence[EventKeyframe],
+    *,
+    track: str,
+    tail_horizon_beats: int | None,
+) -> list[dict[str, Any]]:
+    """导出事件关键帧列表；若 `tail_horizon_beats` 有限，截断 `RPE_EVENT_TAIL_BEATS` 合成尾帧。"""
+    exported: list[dict[str, Any]] = []
+    for keyframe in keyframes:
+        kf_out = keyframe
+        if tail_horizon_beats is not None:
+            start_beats = keyframe.start_time.to_beats()
+            end_beats = keyframe.end_time.to_beats()
+            if start_beats >= RPE_EVENT_TAIL_BEATS:
+                continue
+            if end_beats >= RPE_EVENT_TAIL_BEATS:
+                clamped_end = Beat(i=max(int(tail_horizon_beats), math.ceil(start_beats) + 1))
+                kf_out = keyframe.model_copy(update={"end_time": clamped_end})
+        exported.append(keyframe_to_rpe(kf_out, track=track))
+    return exported
+
+
 def line_to_rpe(
-    line: JudgeLine, notes: Sequence[PhigrosNote], bpm_points: Sequence[Any]
+    line: JudgeLine,
+    notes: Sequence[PhigrosNote],
+    bpm_points: Sequence[Any],
+    *,
+    tail_horizon_beats: int | None = None,
 ) -> dict[str, Any]:
     """一条判定线 -> RPE 对象（`notes` 为该线名下的音符，**由调用方分组**）。
 
@@ -160,17 +217,17 @@ def line_to_rpe(
         for rpe_name, field_name in _NORMAL_TRACK_FIELDS:
             keyframes = getattr(layer, field_name)
             if keyframes:
-                payload[rpe_name] = [
-                    keyframe_to_rpe(keyframe, track=field_name) for keyframe in keyframes
-                ]
+                payload[rpe_name] = _export_keyframes(
+                    keyframes, track=field_name, tail_horizon_beats=tail_horizon_beats
+                )
         layers.append(payload)
     extended: dict[str, Any] = {}
     for rpe_name, field_name in _EXTENDED_TRACK_FIELDS:
         keyframes = getattr(line.extended, field_name)
         if keyframes:
-            extended[rpe_name] = [
-                keyframe_to_rpe(keyframe, track=field_name) for keyframe in keyframes
-            ]
+            extended[rpe_name] = _export_keyframes(
+                keyframes, track=field_name, tail_horizon_beats=tail_horizon_beats
+            )
     payload_line: dict[str, Any] = {
         "Group": int(line.group),
         "Name": line.name,
@@ -210,6 +267,7 @@ def chart_to_rpe_root(chart: PhigrosChart) -> dict[str, Any]:
                 f"note.line_id={note.line_id} 越界（K={len(chart.lines)}）：无法确定写入哪条判定线",
             )
         grouped[note.line_id].append(note)
+    tail_horizon = _finite_tail_horizon(chart)
     return {
         "BPMList": [
             {
@@ -230,7 +288,13 @@ def chart_to_rpe_root(chart: PhigrosChart) -> dict[str, Any]:
         },
         "chartTime": float(chart.meta.chart_time_s),
         "judgeLineList": [
-            line_to_rpe(line, grouped[line.line_id], chart.bpm_points) for line in chart.lines
+            line_to_rpe(
+                line,
+                grouped[line.line_id],
+                chart.bpm_points,
+                tail_horizon_beats=tail_horizon,
+            )
+            for line in chart.lines
         ],
     }
 

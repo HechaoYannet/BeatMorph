@@ -79,11 +79,11 @@ def _chart(lines: list[JudgeLine], notes: list[PhigrosNote]) -> PhigrosChart:
 
 
 def _four_line_chart() -> PhigrosChart:
-    """线 0 可见 / 线 1 命中时不可见 / 线 2 只有假音符 / 线 3 无 alpha 轨（可见性未知）。"""
+    """线 0 可见 / 线 1 alpha=-255 隐藏 note / 线 2 只有假音符 / 线 3 alpha=0 隐线真音符（prpr 保留）。"""
     return _chart(
         [
             JudgeLine(line_id=0, event_layers=[_alpha_track(255.0, 255.0, 100.0)]),
-            JudgeLine(line_id=1, event_layers=[_alpha_track(0.0, 255.0, 10.0)]),
+            JudgeLine(line_id=1, event_layers=[_alpha_track(-255.0, 255.0, 10.0)]),
             JudgeLine(line_id=2, event_layers=[_alpha_track(255.0, 255.0, 100.0)]),
             JudgeLine(line_id=3, event_layers=[EventLayer(layer_index=0)]),
         ],
@@ -103,12 +103,15 @@ def test_mask_is_aligned_and_marks_only_scorable_notes() -> None:
 
 
 def test_predicate_reads_the_line_alpha_at_the_hit_time() -> None:
-    """判据看的是**命中时刻**的 alpha：同一条线，命中晚于切换点就变成可计分。"""
+    """判据看的是**命中时刻**的本线 raw alpha：`< 0` 不可计分，`>= 0`（含 0 隐线）可计分。"""
     chart = _chart(
-        [JudgeLine(line_id=0, event_layers=[_alpha_track(0.0, 255.0, 10.0)])],
-        [_note(0, 0.25), _note(0, 6.0)],
+        [
+            JudgeLine(line_id=0, event_layers=[_alpha_track(-1.0, 255.0, 10.0)]),
+            JudgeLine(line_id=1, event_layers=[_alpha_track(0.0, 255.0, 10.0)]),
+        ],
+        [_note(0, 0.25), _note(0, 6.0), _note(1, 0.25)],
     )
-    assert scorable_note_mask(chart) == [False, True]
+    assert scorable_note_mask(chart) == [False, True, True]
 
 
 def test_fake_note_is_never_scorable() -> None:
@@ -126,10 +129,10 @@ def test_gameplay_subchart_drops_decoration_lines_and_remaps_indices() -> None:
             # 0 装饰线（无 note）—— 但它是线 1 的父线，必须留着当几何载体
             JudgeLine(line_id=0, event_layers=[_alpha_track(255.0, 255.0, 100.0)]),
             JudgeLine(line_id=1, father=0, event_layers=[_alpha_track(255.0, 255.0, 100.0)]),
-            # 2 装饰线：note 命中时不可见
-            JudgeLine(line_id=2, event_layers=[_alpha_track(0.0, 255.0, 10.0)]),
-            # 3 空装饰线
-            JudgeLine(line_id=3, event_layers=[EventLayer(layer_index=0)]),
+            # 2 装饰线：note 命中时本线 alpha < 0 不可见
+            JudgeLine(line_id=2, event_layers=[_alpha_track(-255.0, 255.0, 10.0)]),
+            # 3 attach_ui 装饰线 + 4 note alpha=0 隐藏表演音符
+            JudgeLine(line_id=3, attach_ui="combo", event_layers=[EventLayer(layer_index=0)]),
         ],
         [
             _note(1, 0.25),
@@ -148,7 +151,7 @@ def test_gameplay_subchart_drops_decoration_lines_and_remaps_indices() -> None:
 
 def test_gameplay_subchart_raises_when_nothing_is_scorable() -> None:
     chart = _chart(
-        [JudgeLine(line_id=0, event_layers=[_alpha_track(0.0, 255.0, 10.0)])],
+        [JudgeLine(line_id=0, event_layers=[_alpha_track(-255.0, 255.0, 10.0)])],
         [_note(0, 0.25)],
     )
     with pytest.raises(ValueError, match="没有任何可计分 note"):

@@ -60,6 +60,7 @@ from beatmorph.decoder.pipeline import (
     decode_field,
     default_lines,
     events_from_chart,
+    keep_scorable_notes,
 )
 from beatmorph.decoder.postprocess.legality import (
     CROSS_LINE_CRITERION,
@@ -126,6 +127,7 @@ __all__ = [
     "hamming_kernel",
     "intensity_scale",
     "jacobian_cells",
+    "keep_scorable_notes",
     "merge_reports",
     "note_is_scorable",
     "note_type_for_channel",

@@ -29,6 +29,7 @@ from beatmorph.core.contracts.legality import (
 )
 from beatmorph.core.contracts.phigros import (
     EASING_FUNCS,
+    RPE_ALPHA_MAX,
     RPE_EVENT_TAIL_BEATS,
     RPE_EXTENDED_TRACKS,
     RPE_HEIGHT_RATIO,
@@ -95,6 +96,7 @@ __all__ = [
     "MERT_FRAME_RATE_HZ",
     "MERT_SAMPLE_RATE_HZ",
     "POSITION_X_CLAMPED_KEY",
+    "RPE_ALPHA_MAX",
     "RPE_EVENT_TAIL_BEATS",
     "RPE_EXTENDED_TRACKS",
     "RPE_HEIGHT_RATIO",

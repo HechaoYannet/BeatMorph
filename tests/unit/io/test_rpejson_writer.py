@@ -212,3 +212,38 @@ def test_dump_writes_bytes_to_disk(tmp_path) -> None:
     assert target.read_bytes() == write_rpejson(_chart(), report=LEGAL_REPORT)
     with pytest.raises(IllegalChartError):
         dump_rpejson(_chart(), tmp_path / "bad.json", report=ILLEGAL_REPORT)
+
+
+def test_writer_clamps_tail_sentinel_while_preserving_pose_roundtrip() -> None:
+    """导出 RPEJSON 不包含 `31250000` fill_gaps 合成尾哨兵，且往返解析保持有效区间 pose_at 等价。"""
+    from beatmorph.core.contracts.phigros import (
+        RPE_EVENT_TAIL_BEATS,
+        ChartMeta,
+        ChartSource,
+    )
+    from beatmorph.data.parsers.rpejson import parse_rpejson
+
+    line = JudgeLine(
+        line_id=0,
+        event_layers=[
+            EventLayer(
+                move_x=[
+                    EventKeyframe(start_time=Beat(i=0), end_time=Beat(i=2), start=12.0, end=48.0)
+                ],
+            ),
+        ],
+    )
+    chart = PhigrosChart(
+        lines=[line],
+        notes=[make_note(t=1.0, line_id=0)],
+        bpm_points=BPM_POINTS,
+        meta=ChartMeta(chart_time_s=4.0),
+    )
+    raw_bytes = write_rpejson(chart, report=LEGAL_REPORT)
+    text = raw_bytes.decode("utf-8")
+    assert str(int(RPE_EVENT_TAIL_BEATS)) not in text
+    parsed = parse_rpejson(raw_bytes, ChartSource(sniff_evidence="test"))
+    for tau in (0.0, 1.0, 2.0, 4.0, 8.0):
+        assert parsed.lines[0].pose_at(tau, parsed).x == pytest.approx(
+            chart.lines[0].pose_at(tau, chart).x
+        )

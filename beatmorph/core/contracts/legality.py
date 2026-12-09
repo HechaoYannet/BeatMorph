@@ -34,6 +34,9 @@ class ViolationKind(StrEnum):
     HOLD_REVERSED = "hold_reversed"
     """Hold 的 endTime < startTime（`hold_time_s < 0`）。格式 A 级语义：区间必须非负。"""
 
+    HOLD_ZERO_LENGTH = "hold_zero_length"
+    """Hold 的时长 <= 0（`hold_time_s == 0` 无法判定长按区间）。仅针对 NoteType.HOLD。"""
+
     DUPLICATE_EVENT = "duplicate_event"
     """同一线、同一刻、同一 `position_x/side/type` 的事件出现两次以上（点过程一次实现
     不应产生重复事件）；可由后处理去重消解。"""
@@ -53,6 +56,7 @@ class EditKind(StrEnum):
 
     DROP_DUPLICATE = "drop_duplicate"
     DROP_HOLD_REVERSED = "drop_hold_reversed"
+    DROP_HOLD_ZERO_LENGTH = "drop_hold_zero_length"
     DROP_LINE_OUT_OF_RANGE = "drop_line_out_of_range"
 
 

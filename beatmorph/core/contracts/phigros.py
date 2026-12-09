@@ -55,6 +55,7 @@ RPE_SPEED_RATIO: float = 10.0 / 45.0 / RPE_HEIGHT_RATIO
 RPE_SPEED_UNIT_RPE_Y_PER_SEC: float = RPE_STAGE_HALF_HEIGHT * RPE_SPEED_RATIO
 
 # ── 事件层 ──
+RPE_ALPHA_MAX: float = 255.0  # RPE alpha 上界（255 = 完全不透明；<0 时 prpr 隐藏线上音符）
 RPE_MAX_EVENT_LAYERS: int = 5  # 实测 eventLayers 长度 1..5
 RPE_NORMAL_EVENT_LAYERS: int = 4  # RFC-0029 §8.1 文档口径（非归一化依据）
 RPE_NORMAL_TRACKS: tuple[str, ...] = (
@@ -335,11 +336,10 @@ def _in_out_circ(t: float) -> float:
 
 
 def _in_out_back(t: float) -> float:
-    c1 = 1.70158
-    c2 = c1 * 1.525
+    """RPE `toEaseInOut(in_back, out_back)`：前一半缩放 _in_back，后一半接 _out_back。"""
     if t < 0.5:
-        return ((2.0 * t) ** 2 * ((c2 + 1.0) * 2.0 * t - c2)) / 2.0
-    return ((2.0 * t - 2.0) ** 2 * ((c2 + 1.0) * (t * 2.0 - 2.0) + c2) + 2.0) / 2.0
+        return 0.5 * _in_back(2.0 * t)
+    return 0.5 + 0.5 * _out_back(2.0 * t - 1.0)
 
 
 def _out_elastic(t: float) -> float:
@@ -386,14 +386,14 @@ def _in_out_bounce(t: float) -> float:
 
 
 def _in_out_elastic(t: float) -> float:
-    c5 = (2.0 * math.pi) / 4.5
+    """RPE `toEaseInOut(in_elastic, out_elastic)`：与 prpr `f3!(elastic)` 一致。"""
     if t <= 0.0:
         return 0.0
     if t >= 1.0:
         return 1.0
     if t < 0.5:
-        return -(math.pow(2.0, 20.0 * t - 10.0) * math.sin((20.0 * t - 11.125) * c5)) / 2.0
-    return (math.pow(2.0, -20.0 * t + 10.0) * math.sin((20.0 * t - 11.125) * c5)) / 2.0 + 1.0
+        return 0.5 * _in_elastic(2.0 * t)
+    return 0.5 + 0.5 * _out_elastic(2.0 * t - 1.0)
 
 
 #: easingType 1..29 对照表（A 级：Phira Docs extend；名称与顺序逐条对齐）。
@@ -732,23 +732,48 @@ class JudgeLine(BaseModel):
             chain.append(current)
         return chain
 
+    def has_self_alpha_track(self) -> bool:
+        """本线（不含 father）是否包含非空 `alphaEvents`。"""
+        return any(bool(layer.alpha) for layer in self.event_layers)
+
+    def self_alpha_raw_at(self, t_beats: float) -> float:
+        """本线在拍 `t_beats` 处的**未钳位**原始透明度（仅跨自身 eventLayers 求和，不含 father）。
+
+        A 级（prpr `line.rs:237, 365-367`）：仅看本线原始 alpha 之和——
+        ``alpha_raw == 0`` 只隐藏线贴图但正常渲染并判定 note；``alpha_raw < 0`` 才隐藏线上 note。
+        """
+        default_alpha = -RPE_ALPHA_MAX if t_beats < 0.0 else 0.0
+        return self.sum_track("alpha", t_beats, default_alpha)
+
     def pose_at(self, t_beats: float, chart: PhigrosChart) -> LinePose:
-        """判定线在**拍** t_beats 处的位姿（跨层求和 + 父线位置递归叠加）。
+        """判定线在**拍** t_beats 处的位姿（跨层求和 + 父线位置刚体递归叠加）。
+
+        沿父线链从根到叶累进刚体变换（A 级：prpr `line.rs:211-228`）：父线旋转会带动
+        子线局部偏移一同旋转；`rotate_with_father=False` 时只阻断角度累加、不阻断位置平移。
 
         ⚠️ 参数是**拍**（RPE 的原生时间单位），不是秒：秒到拍的换算只允许在
         beatmorph/field/ 内实现（CLAUDE.md 红线 7），契约层不持有 BPM 积分。
         """
         chain = self.ancestry(chart)
-        default_alpha = -255.0 if t_beats < 0.0 else 0.0
-        x = sum(line.sum_track("move_x", t_beats) for line in chain)
-        y = sum(line.sum_track("move_y", t_beats) for line in chain)
-        rotate = sum(line.sum_track("rotate", t_beats) for line in chain)
+        default_alpha = -RPE_ALPHA_MAX if t_beats < 0.0 else 0.0
+        x = 0.0
+        y = 0.0
+        rotate = 0.0
+        for node in reversed(chain):
+            dx = node.sum_track("move_x", t_beats)
+            dy = node.sum_track("move_y", t_beats)
+            drot = node.sum_track("rotate", t_beats)
+            rad = math.radians(rotate)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            x += dx * cos_a - dy * sin_a
+            y += dx * sin_a + dy * cos_a
+            rotate = (rotate + drot) if node.rotate_with_father else drot
         alpha_raw = sum(line.sum_track("alpha", t_beats, default_alpha) for line in chain)
         return LinePose(
             x=x,
             y=y,
             rotate_deg=rotate,
-            alpha=max(0.0, min(1.0, alpha_raw / 255.0)),
+            alpha=max(0.0, min(1.0, alpha_raw / RPE_ALPHA_MAX)),
             scale_x=track_value(self.extended.scale_x, t_beats, 1.0),
             scale_y=track_value(self.extended.scale_y, t_beats, 1.0),
         )

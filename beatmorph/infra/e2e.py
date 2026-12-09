@@ -59,6 +59,7 @@ from beatmorph.decoder import (
     chart_from_events,
     decode_peaks,
     gameplay_subchart,
+    keep_scorable_notes,
     merge_reports,
     pair_events,
     postprocess_chart,
@@ -581,6 +582,43 @@ def _budget_message(
     return detail
 
 
+def _resolve_line_axis(
+    template_full: PhigrosChart,
+    template_info: dict[str, Any],
+    cfg: TrainConfig,
+) -> tuple[PhigrosChart, dict[str, Any], list[int] | None]:
+    """按训练口径决定**生成用的线轴**（RFC-0040 §3 / plan 07 §9-86）。
+
+    `data.scorable_target=True` 时训练用的是去表演子谱面（真线 ∪ 祖先、**重编号**），生成侧若直接
+    喂整张模板，「模型的第 k 条线」就是训练里另一条线 —— line embedding 全错配而**不报错**。
+    做法：在子谱面上生成，导出前把装饰线按原索引原样插回（`restore_full_lines`）。
+
+    Returns:
+        `(生成用的模板, 补齐了 line_axis 的 template_info, 原索引列表或 None)`。
+    """
+    if not bool(cfg.data.scorable_target):
+        return template_full, template_info, None
+    line_order = subchart_line_order(template_full)
+    if not line_order:
+        raise E2EInputError(
+            "模板谱面没有任何可计分 note（去表演后无内容）——换模板，或关掉 data.scorable_target",
+        )
+    template = gameplay_subchart(template_full)
+    info = dict(template_info)
+    info["line_axis"] = {
+        "scorable_target": True,
+        "playable_lines": len(template.lines),
+        "restored_lines": len(template_full.lines),
+    }
+    logger.info(
+        "去表演线轴：%d 条 -> %d 条（%d 条装饰/表演线在导出时按原索引原样写回）",
+        len(template_full.lines),
+        len(template.lines),
+        len(template_full.lines) - len(template.lines),
+    )
+    return template, info, line_order
+
+
 def generate_chart(
     model: MaskedFieldModel,
     cfg: TrainConfig,
@@ -608,31 +646,7 @@ def generate_chart(
         manifest_path=Path(cfg.data.manifest_path),
         audio_seconds=float(feature_meta.duration_s),
     )
-    # 线轴口径必须**与训练一致**（plan 07 §9-79/§9-85）：`data.scorable_target=True` 时
-    # 训练用的谱面是去表演子谱面（真线 ∪ 祖先、重编号），生成侧若直接喂整张模板，
-    # 「模型的第 k 条线」就是训练里另一条线 —— line embedding 全错配而**不报错**。
-    # 做法：在子谱面上生成，导出前把装饰线按原索引原样插回（`restore_full_lines`）。
-    template = template_full
-    line_order: list[int] | None = None
-    if bool(cfg.data.scorable_target):
-        line_order = subchart_line_order(template_full)
-        if not line_order:
-            raise E2EInputError(
-                "模板谱面没有任何可计分 note（去表演后无内容）——换模板，或关掉 data.scorable_target",
-            )
-        template = gameplay_subchart(template_full)
-        template_info = dict(template_info)
-        template_info["line_axis"] = {
-            "scorable_target": True,
-            "playable_lines": len(template.lines),
-            "restored_lines": len(template_full.lines),
-        }
-        logger.info(
-            "去表演线轴：%d 条 -> %d 条（%d 条装饰/表演线在导出时按原索引原样写回）",
-            len(template_full.lines),
-            len(template.lines),
-            len(template_full.lines) - len(template.lines),
-        )
+    template, template_info, line_order = _resolve_line_axis(template_full, template_info, cfg)
     # 判定线资格闸门（决策者 2026-09-30 实测报告）：装饰 / 表演线不该有 note，
     # 且 note 时刻不可见的线判不到——两条判据都在解码事件层（配对之前）拦掉。
     # ⚠️ 判据必须是「有**可计分** note」（非 fake 且命中时线可见），**不是**「有 note」：
@@ -702,6 +716,13 @@ def generate_chart(
     if line_order is not None:
         # 插回**必须在合法性校验之前**：红线 6 要求「校验的就是导出的那张谱面」。
         chart = restore_full_lines(chart, template=template_full, order=line_order)
+    # 资格复检（RFC-0040 §6）：解码层的线闸用的是**吸附前**的连续时刻，而 note 落盘前会被吸附到
+    # 格起点（最多往前挪一格 = 7.6 ms @120 BPM）⇒ 压在透明度淡入边界上的事件会漏成「不可见 note」。
+    # 实测 633 枚里有 5 枚这样漏过去；这里用**同一个判据实现**在最终时刻再判一次。
+    chart, dropped_unscorable = keep_scorable_notes(chart, template=template_full)
+    decode_stats["eligibility_recheck_dropped"] = float(dropped_unscorable)
+    if dropped_unscorable:
+        logger.info("资格复检：丢弃 %d 枚最终时刻不可计分的 note", dropped_unscorable)
     chart_result = postprocess_chart(chart, grid=grid, config=LegalityConfig())
     report = merge_reports(event_report, chart_result.report)
     return E2EResult(

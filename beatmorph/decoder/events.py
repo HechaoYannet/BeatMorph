@@ -12,7 +12,8 @@ Hold 语义：目标场把 Hold 拆成 **hold 通道（起点）+ hold_end 通�
 
 from __future__ import annotations
 
-from bisect import bisect_left
+import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -21,6 +22,7 @@ import numpy as np
 
 from beatmorph.core.contracts.field import ChartFieldSpec
 from beatmorph.core.contracts.phigros import (
+    RPE_ALPHA_MAX,
     NoteType,
     PhigrosChart,
     PhigrosNote,
@@ -124,19 +126,65 @@ def x_center(x_bin: int, spec: ChartFieldSpec) -> float:
     return spec.x_min + (x_bin + 0.5) * spec.dx
 
 
+def _match_hold_end(
+    event: FieldEvent,
+    ends: dict[tuple[int, int, int], list[float]],
+    used: dict[tuple[int, int, int], list[bool]],
+    *,
+    tol_bins: int,
+) -> tuple[tuple[int, int, int], int] | None:
+    """在 `(line_id, x_bin ± tol_bins, side)` 内寻找最早且未使用的 `hold_end` 索引。"""
+    exact_key = (event.line_id, event.x_bin, int(event.side))
+    exact_fiber = ends.get(exact_key, [])
+    if tol_bins == 0:
+        index = bisect_left(exact_fiber, event.tau)
+        while index < len(exact_fiber) and used[exact_key][index]:
+            index += 1
+        return (exact_key, index) if index < len(exact_fiber) else None
+
+    index = bisect_right(exact_fiber, event.tau)
+    while index < len(exact_fiber) and used[exact_key][index]:
+        index += 1
+    if index < len(exact_fiber):
+        return exact_key, index
+
+    best_rank: tuple[float, int] | None = None
+    matched: tuple[tuple[int, int, int], int] | None = None
+    for dist in range(1, tol_bins + 1):
+        for cand_x in (event.x_bin - dist, event.x_bin + dist):
+            cand_key = (event.line_id, cand_x, int(event.side))
+            fiber = ends.get(cand_key)
+            if not fiber:
+                continue
+            cand_idx = bisect_right(fiber, event.tau)
+            while cand_idx < len(fiber) and used[cand_key][cand_idx]:
+                cand_idx += 1
+            if cand_idx < len(fiber):
+                rank = (fiber[cand_idx], dist)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    matched = (cand_key, cand_idx)
+    return matched
+
+
 def pair_events(
     events: Sequence[FieldEvent],
     grid: FieldGrid,
     *,
     spec: ChartFieldSpec | None = None,
+    hold_pair_x_tol_bins: int = 0,
 ) -> tuple[list[DecodedEvent], PairingStats]:
     """场标记点 -> `DecodedEvent`（含 Hold 起点/终点配对），输出**确定性排序**。
 
     排序键 `(t_s, line_id, position_x, side, note_type)`：与
     `PhigrosChart.sorted_notes()` 同口径，保证同 seed 两次解码逐字段一致。
+    `hold_pair_x_tol_bins > 0` 时，同 x 桶找不到严格正时长的终点时允许在
+    `±hold_pair_x_tol_bins` 邻近桶内匹配最近终点。
     """
     if grid.t_bins <= 0 or not grid.bpm_points:
         raise ValueError("pair_events 需要已绑定时间轴的网格（t_bins > 0 且 bpm_points 非空）")
+    if hold_pair_x_tol_bins < 0:
+        raise ValueError(f"hold_pair_x_tol_bins 必须 >= 0，得到 {hold_pair_x_tol_bins}")
     bpm_points = grid.bpm_points
     if spec is None:
         k = max((event.line_id for event in events), default=0) + 1
@@ -165,16 +213,13 @@ def pair_events(
         note_type = note_type_for_channel(event.channel)
         hold_time = 0.0
         if note_type is NoteType.HOLD:
-            key = (event.line_id, event.x_bin, int(event.side))
-            fiber = ends.get(key, [])
-            index = bisect_left(fiber, event.tau)
-            while index < len(fiber) and used[key][index]:
-                index += 1
-            if index < len(fiber):
-                used[key][index] = True
+            matched = _match_hold_end(event, ends, used, tol_bins=hold_pair_x_tol_bins)
+            if matched is not None:
+                m_key, m_idx = matched
+                used[m_key][m_idx] = True
                 n_paired += 1
                 hold_time = float(
-                    tau_to_seconds(fiber[index], bpm_points)
+                    tau_to_seconds(ends[m_key][m_idx], bpm_points)
                     - tau_to_seconds(event.tau, bpm_points),
                 )
                 if hold_time <= 0.0:
@@ -271,21 +316,8 @@ LINE_FILTER_KEYS: Final[tuple[str, ...]] = (
 
 
 def _has_alpha_track(chart: PhigrosChart, line_id: int) -> bool:
-    """该判定线（含父线链）是否**真的有** alpha 事件轨。
-
-    为什么必须先问这一句（不是防御式编程）：RPE 的默认 alpha 语义是「没有 alphaEvents
-    的层求和为 0 ⇒ 不可见」（prpr A 级证据，见 docs/knowledges/phigros-format.md）。
-    但解码器自建的**合成模板**造出来的线本来就**没有** alpha 轨——那是「没给这个信息」，
-    不是「这条线不可见」。把两者混为一谈会把合成路径的全部 note 一次清空，且不报任何错。
-
-    口径必须看**整条父线链**：alpha 是跨层求和（JudgeLine.pose_at），子线自己没有 alpha 轨
-    但父线有时，子线的不透明度就是父线给的那个值——只看本线会把这种情形误判为「未知」。
-    """
-    return any(
-        bool(layer.alpha)
-        for line in chart.lines[line_id].ancestry(chart)
-        for layer in line.event_layers
-    )
+    """该判定线**自身**是否包含非空 `alphaEvents`（A 级 prpr 语义：仅看本线，不继承 father）。"""
+    return chart.lines[line_id].has_self_alpha_track()
 
 
 def note_is_scorable(
@@ -295,37 +327,33 @@ def note_is_scorable(
     opacity_threshold: float = 0.0,
     unknown_alpha_is_visible: bool = True,
 ) -> bool:
-    """**唯一**的「这个 note 算不算可计分」判据（生成闸门与训练目标共用同一个实现）。
+    """**唯一**的「这个 note 算不算可计分」判据（prpr 运行时 A 级语义）。
 
-    可计分 = 不是假音符，且**命中时刻该线可见**（alpha 经 `pose_at` 跨层求和 + 父线递归）。
-    线**没有 alpha 轨**时的默认值由 `unknown_alpha_is_visible` 给：生成闸门默认「未知 ⇒ 不算不可见」，
-    训练目标显式传 False（真实谱面里没有 alphaEvents 的层求和为 0 ⇒ 不可见，A 级语义）。
-
-    为什么必须只有一个实现：同一条判据现在有两个消费方——
-    ① **生成侧**（`scorable_lines` → e2e 的 allowed_lines）：不该有 note 的线上一个 note 都不许有；
-    ② **训练侧**（`data.scorable_target`）：目标只入账可计分的 note。
-    两边口径一旦分叉，模型学的和产物守的就不是同一件事，而且**都不报错**。
-
-    数据事实（`runs/_probe_scorable_share.py`，与调研任务 research/kipphi-rpejson 同口径）：
-    train 300 张 / 392 502 note 里**命中时线不可见 22.81%**（其中真线上 12.94%）、可计分 75.08%；
-    val 300 张 / 395 943 note 里不可见 18.68%、可计分 78.50%；两个 split 的
-    「**可计分 note 落在装饰线上**」**都是 0** ⇒ 这两类在真实语料里本不相交。
+    可计分条件：
+    1. `not note.is_fake`；
+    2. 所属 `line.attach_ui is None`（非 UI 挂载装饰线）；
+    3. `note.alpha > 0` 且若 `visible_time` 有限则 `>= 0.05`；
+    4. 命中时刻本线未钳位透明度 `self_alpha_raw_at(beats) >= 0.0`
+       （prpr `line.rs:237, 365-367`：`alpha_raw == 0` 仅隐藏线贴图，note 仍可判；
+       只有 `< 0` 隐藏 note；仅当显式传入 `opacity_threshold > 0` 时按阈值检查）。
     """
-    if bool(note.is_fake):
-        return False
+    _ = unknown_alpha_is_visible  # prpr 下无 alphaEvents 求和为 0.0 >= 0.0，两侧统一无需分支
     line_id = int(note.line_id)
-    if not 0 <= line_id < len(chart.lines):
+    if (
+        bool(note.is_fake)
+        or int(note.alpha) <= 0
+        or (math.isfinite(float(note.visible_time)) and float(note.visible_time) < 0.05)
+        or not 0 <= line_id < len(chart.lines)
+    ):
         return False
-    if not _has_alpha_track(chart, line_id):
-        # 两条路径的默认值**故意相反**：
-        # * 生成闸门（默认 True）：模板/合成谱可能压根没给 alpha 轨 ⇒ 那是「没这个信息」，
-        #   判成不可见会把合成路径的 note 一次清空（`_has_alpha_track` 的原始理由）；
-        # * 训练目标（`gameplay_subchart` 传 False）：语料是**真实谱面**，RPE 的 A 级语义是
-        #   「没有 alphaEvents 的层求和为 0 ⇒ 不可见」（docs/knowledges/phigros-format.md），
-        #   所以没有 alpha 轨的线上的 note **不可计分** —— 这也正是语料实测（22.81%）的口径。
-        return bool(unknown_alpha_is_visible)
+    line = chart.lines[line_id]
+    if line.attach_ui is not None:
+        return False
     beats = float(seconds_to_tau(note.t, chart.bpm_points))
-    return float(chart.lines[line_id].pose_at(beats, chart).alpha) > float(opacity_threshold)
+    raw_alpha = float(line.self_alpha_raw_at(beats))
+    if opacity_threshold <= 0.0:
+        return raw_alpha >= 0.0
+    return (raw_alpha / RPE_ALPHA_MAX) > float(opacity_threshold)
 
 
 def scorable_note_mask(
@@ -525,20 +553,25 @@ def filter_field_events_by_line(
         if allowed_lines is not None and line_id not in allowed_lines:
             dropped_empty += 1
             continue
+        if 0 <= line_id < len(chart.lines) and chart.lines[line_id].attach_ui is not None:
+            dropped_empty += 1
+            continue
         if 0 <= line_id < len(chart.lines) and _has_alpha_track(chart, line_id):
-            # 缓存键必须用**权威的 τ 格下标**（tau_bin_index），不能写 int(tau)：
-            # 一个 4 拍窗里 tau < 1 的格占绝大多数，int(tau) 会把它们塌成同一个键，
-            # 于是整窗只按第一个事件判一次可见性（实测复现，test_line_eligibility 钉住）。
             key = (line_id, int(tau_bin_index(event.tau)))
-            alpha = opacity.get(key)
-            if alpha is None:
+            raw_alpha = opacity.get(key)
+            if raw_alpha is None:
                 absolute_s = float(origin_s) + float(
                     tau_to_seconds(event.tau, window_grid.bpm_points),
                 )
                 beats = float(seconds_to_tau(absolute_s, chart.bpm_points))
-                alpha = float(chart.lines[line_id].pose_at(beats, chart).alpha)
-                opacity[key] = alpha
-            if alpha <= float(opacity_threshold):
+                raw_alpha = float(chart.lines[line_id].self_alpha_raw_at(beats))
+                opacity[key] = raw_alpha
+            invisible = (
+                raw_alpha < 0.0
+                if opacity_threshold <= 0.0
+                else (raw_alpha / RPE_ALPHA_MAX) <= float(opacity_threshold)
+            )
+            if invisible:
                 dropped_invisible += 1
                 continue
         kept.append(event)

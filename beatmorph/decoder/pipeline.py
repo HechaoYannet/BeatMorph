@@ -29,7 +29,14 @@ from beatmorph.core.contracts.phigros import (
     PhigrosChart,
     PhigrosNote,
 )
-from beatmorph.decoder.events import DecodedEvent, PairingStats, events_to_notes, pair_events
+from beatmorph.core.logging import get_logger
+from beatmorph.decoder.events import (
+    DecodedEvent,
+    PairingStats,
+    events_to_notes,
+    note_is_scorable,
+    pair_events,
+)
 from beatmorph.decoder.fieldops import to_numpy
 from beatmorph.decoder.peaks import PeakConfig, decode_peaks
 from beatmorph.decoder.postprocess.legality import (
@@ -40,6 +47,8 @@ from beatmorph.decoder.postprocess.legality import (
 )
 from beatmorph.decoder.thinning import ThinningConfig, decode_thinning
 from beatmorph.field.grid import FieldGrid, snap_seconds_to_grid
+
+logger = get_logger("decoder.pipeline")
 
 #: 解码臂（RFC-0029 §3.4 的 B6 对照臂）。
 DecodeMethod = Literal["peaks", "thinning"]
@@ -53,6 +62,7 @@ class DecodeConfig:
     peak: PeakConfig = field(default_factory=PeakConfig)
     thinning: ThinningConfig = field(default_factory=ThinningConfig)
     legality: LegalityConfig = field(default_factory=LegalityConfig)
+    hold_pair_x_tol_bins: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +133,40 @@ def snap_notes_to_format_grid(
         )
         snapped.append(note.model_copy(update={"t": start, "hold_time": hold}))
     return snapped
+
+
+def keep_scorable_notes(
+    chart: PhigrosChart,
+    *,
+    template: PhigrosChart | None,
+) -> tuple[PhigrosChart, int]:
+    """落盘前的**资格复检**：丢掉「在最终时刻不可见 / 落在不该承载 note 的线上」的 note。
+
+    为什么需要第二道闸（RFC-0040 §6）：解码层的 `filter_field_events_by_line` 跑在**配对之前**的
+    场事件上、用的是**吸附前**的连续时刻；而 R2 把 note 吸附到**格起点**时会把它往前挪最多一格
+    （120 BPM 谱面 = 7.6 ms）⇒ 恰好压在透明度淡入边界上的事件会「闸内通过、落盘时不可见」。
+    实测（`20261006-112344-step248000`）：633 枚里有 **5 枚**这样漏过去，且它们与淡入点的距离
+    都不超过一格。
+
+    口径必须与**训练目标**一致：`unknown_alpha_is_visible` 的默认值两条路径**故意相反**
+    （见 `decoder.events.note_is_scorable`）——真实语料的 A 级语义是「没有 alphaEvents 的层求和
+    为 0 ⇒ 不可见」，所以模板**带 alpha 轨**时按训练口径（False）判；合成模板没有这个信息，
+    才退回「未知 ⇒ 不算不可见」，否则合成路径会被一次清空。
+
+    Returns:
+        (复检后的谱面, 被丢弃的 note 数)。丢弃的是**整枚** note（Hold 也是一枚），不会留孤儿端点。
+    """
+    if template is None or not chart.notes:
+        return chart, 0
+    has_alpha = any(layer.alpha for line in template.lines for layer in line.event_layers)
+    kept = [
+        note
+        for note in chart.notes
+        if note_is_scorable(template, note, unknown_alpha_is_visible=not has_alpha)
+    ]
+    if len(kept) == len(chart.notes):
+        return chart, 0
+    return chart.model_copy(update={"notes": kept}), len(chart.notes) - len(kept)
 
 
 def chart_from_events(
@@ -198,7 +242,12 @@ def decode_field(
     else:  # pragma: no cover - 由 Literal 约束
         raise ValueError(f"未知的解码臂：{settings.method!r}")
 
-    decoded, pairing = pair_events(field_events, grid, spec=resolved_spec)
+    decoded, pairing = pair_events(
+        field_events,
+        grid,
+        spec=resolved_spec,
+        hold_pair_x_tol_bins=settings.hold_pair_x_tol_bins,
+    )
     fixed_events, event_report = postprocess_events(decoded, pairing=pairing)
 
     axis_seconds = float(grid.total_seconds)
@@ -212,6 +261,9 @@ def decode_field(
         chart_time_s=chart_time_s,
         method=settings.method,
     )
+    chart, dropped = keep_scorable_notes(chart, template=template)
+    if dropped:
+        logger.info("资格复检：丢弃 %d 枚最终时刻不可计分的 note", dropped)
     chart_result = postprocess_chart(chart, grid=grid, config=settings.legality)
     report = merge_reports(event_report, chart_result.report)
 
@@ -219,6 +271,7 @@ def decode_field(
     stats["decode_method_peaks"] = 1.0 if settings.method == "peaks" else 0.0
     stats["decode_events_field"] = float(len(field_events))
     stats["decode_events_final"] = float(len(fixed_events))
+    stats["decode_notes_dropped_unscorable"] = float(dropped)
     stats["decode_axis_seconds"] = axis_seconds
     stats["decode_chart_time_s"] = chart_time_s
     merged = report.with_stats(stats)
@@ -259,6 +312,7 @@ def decode_both_arms(
                 peak=settings.peak,
                 thinning=base,
                 legality=settings.legality,
+                hold_pair_x_tol_bins=settings.hold_pair_x_tol_bins,
             ),
         ),
     )

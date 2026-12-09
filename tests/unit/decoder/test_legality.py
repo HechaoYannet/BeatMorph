@@ -310,3 +310,68 @@ def test_merge_reports_keeps_kinds_and_orders() -> None:
     )
     _, report = postprocess_events([], pairing=pairing)
     assert report.stat("hold_paired") == 1.0
+
+
+def test_zero_length_hold_is_detected_and_dropped_while_tap_with_zero_hold_is_valid() -> None:
+    """红线 6：HOLD 的 `hold_time <= 0` 必须拦截并丢弃；非 HOLD 的 `hold_time == 0` 合法。"""
+    tap = DecodedEvent(
+        t_s=1.0,
+        line_id=0,
+        position_x=0.0,
+        side=Side.FRONT,
+        note_type=NoteType.TAP,
+        hold_time_s=0.0,
+        is_fake=False,
+        confidence=1.0,
+    )
+    zero_hold = DecodedEvent(
+        t_s=2.0,
+        line_id=0,
+        position_x=10.0,
+        side=Side.FRONT,
+        note_type=NoteType.HOLD,
+        hold_time_s=0.0,
+        is_fake=False,
+        confidence=1.0,
+    )
+    ev_report = check_events([tap, zero_hold])
+    assert [v.kind for v in ev_report.violations] == [ViolationKind.HOLD_ZERO_LENGTH]
+    fixed_ev, post_ev_report = postprocess_events([tap, zero_hold])
+    assert fixed_ev == [tap]
+    assert [e.kind for e in post_ev_report.edits] == [EditKind.DROP_HOLD_ZERO_LENGTH]
+    assert post_ev_report.violations == []
+
+    chart = make_chart(
+        notes=[
+            make_note(t=1.0, line_id=0, note_type=NoteType.TAP, hold_time=0.0),
+            make_note(t=2.0, line_id=0, note_type=NoteType.HOLD, hold_time=0.0),
+        ],
+        bpm_points=BPM_POINTS,
+        k=1,
+    )
+    c_report = check_chart(chart)
+    assert [v.kind for v in c_report.violations] == [ViolationKind.HOLD_ZERO_LENGTH]
+    res = postprocess_chart(chart)
+    assert res.report.is_legal
+    assert len(res.chart.notes) == 1
+    assert res.chart.notes[0].type is NoteType.TAP
+
+
+def test_pair_events_lateral_x_tolerance_pairs_shifted_hold_end() -> None:
+    """`hold_pair_x_tol_bins > 0` 允许邻近 x 桶匹配 hold_end，避免产生零时长孤儿 Hold。"""
+    from beatmorph.decoder.events import FieldEvent, pair_events
+    from beatmorph.field.grid import FieldGrid
+    from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
+
+    grid = FieldGrid(t_bins=48, bpm_points=BPM_POINTS)
+    ev_start = FieldEvent(
+        line_id=0, tau=0.25, x_bin=10, side=Side.FRONT, channel=CHANNEL_INDEX[NoteType.HOLD]
+    )
+    ev_end = FieldEvent(line_id=0, tau=0.75, x_bin=11, side=Side.FRONT, channel=HOLD_END_CHANNEL)
+    exact_only, st0 = pair_events([ev_start, ev_end], grid, hold_pair_x_tol_bins=0)
+    assert st0.n_unpaired_starts == 1
+    assert exact_only[0].hold_time_s == 0.0
+
+    tol_paired, st2 = pair_events([ev_start, ev_end], grid, hold_pair_x_tol_bins=2)
+    assert st2.n_paired == 1
+    assert tol_paired[0].hold_time_s > 0.0

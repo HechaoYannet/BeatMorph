@@ -92,39 +92,41 @@ def _run(chart, events, grid=None, **kwargs):
 
 
 def test_invisible_line_events_are_dropped() -> None:
+    """prpr 语义：本线 raw alpha < 0 隐藏 note（alpha=0 隐线保留）。"""
     chart = _chart(
         [
             JudgeLine(line_id=0, event_layers=[_alpha_track(255, 255, 100.0)]),
-            JudgeLine(line_id=1, event_layers=[_alpha_track(0, 0, 100.0)]),
+            JudgeLine(line_id=1, event_layers=[_alpha_track(-255, -255, 100.0)]),
+            JudgeLine(line_id=2, event_layers=[_alpha_track(0, 0, 100.0)]),
         ]
     )
-    kept, stats = _run(chart, [_event(0, 4), _event(1, 4)])
-    assert [e.line_id for e in kept] == [0]
+    kept, stats = _run(chart, [_event(0, 4), _event(1, 4), _event(2, 4)])
+    assert [e.line_id for e in kept] == [0, 2]
     assert stats["line_filter_dropped_invisible"] == 1.0
-    assert stats["line_filter_kept_events"] == 1.0
+    assert stats["line_filter_kept_events"] == 2.0
     assert set(stats) == set(LINE_FILTER_KEYS)
 
 
 def test_visibility_is_evaluated_at_the_event_time() -> None:
-    """同一条线：先可见、后不可见 —— 判据必须**逐事件**求值，不是逐线一次性。"""
-    chart = _chart([JudgeLine(line_id=0, event_layers=[_alpha_track(255, 0, 0.5)])])
+    """同一条线：先可见、后 alpha < 0 隐藏 —— 判据必须**逐事件**求值。"""
+    chart = _chart([JudgeLine(line_id=0, event_layers=[_alpha_track(255, -10, 0.5)])])
     early, late = _event(0, 4), _event(0, 40)
     kept, stats = _run(chart, [early, late])
     assert [e.tau for e in kept] == [early.tau]
     assert stats["line_filter_dropped_invisible"] == 1.0
 
 
-def test_child_of_invisible_parent_is_dropped() -> None:
-    """alpha 跨层求和 + 父线递归：父线不可见时子线也不可见（pose_at 的语义）。"""
+def test_child_of_invisible_parent_keeps_own_visibility_under_prpr() -> None:
+    """prpr 运行时不继承父线 alpha：父线 alpha=-255 时，子线自身 >=0 仍可承载 note。"""
     chart = _chart(
         [
-            JudgeLine(line_id=0, event_layers=[_alpha_track(0, 0, 100.0)]),
+            JudgeLine(line_id=0, event_layers=[_alpha_track(-255, -255, 100.0)]),
             JudgeLine(line_id=1, father=0),
         ]
     )
     kept, stats = _run(chart, [_event(0, 4), _event(1, 4)])
-    assert kept == []
-    assert stats["line_filter_dropped_invisible"] == 2.0
+    assert [e.line_id for e in kept] == [1]
+    assert stats["line_filter_dropped_invisible"] == 1.0
 
 
 def test_missing_alpha_track_means_unknown_not_invisible() -> None:
@@ -182,14 +184,14 @@ def _note(line_id: int, seconds: float, *, fake: bool = False) -> PhigrosNote:
 
 
 def test_scorable_lines_needs_a_scorable_note_not_just_a_note() -> None:
-    """只有「非 fake 且命中时线可见」的 note 才让线进入 allowed_lines。"""
+    """只有「非 fake 且命中时 prpr 可判定」的 note 才让线进入 allowed_lines。"""
     chart = _chart(
         [
             JudgeLine(line_id=0, event_layers=[_alpha_track(255, 255, 100.0)]),
-            # 命中时刻（beat 0.5 = 0.25 s @120BPM）alpha = 0
-            JudgeLine(line_id=1, event_layers=[_alpha_track(0.0, 255.0, 10.0)]),
+            # 命中时刻（beat 0.5 = 0.25 s @120BPM）alpha = -1（prpr 隐藏 note）
+            JudgeLine(line_id=1, event_layers=[_alpha_track(-1.0, 255.0, 10.0)]),
             JudgeLine(line_id=2, event_layers=[_alpha_track(255.0, 255.0, 100.0)]),
-            # 有层但**没有 alpha 轨**：可见性**未知**，不因此剔除
+            # 无 alpha 轨 / alpha=0：在 prpr 下视为 0 >= 0 隐线可玩
             JudgeLine(line_id=3, event_layers=[EventLayer(layer_index=0)]),
         ],
     )

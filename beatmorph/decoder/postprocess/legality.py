@@ -108,10 +108,13 @@ def event_key(event: DecodedEvent) -> tuple[int, float, float, int, int]:
 
 
 def check_events(events: Sequence[DecodedEvent]) -> LegalityReport:
-    """事件层检查：反向 Hold（`endTime < startTime`）是**唯一**的硬违规。"""
+    """事件层检查：反向 Hold（`hold_time_s < 0`）与零时长 Hold（`hold_time_s == 0`）。"""
     violations: list[Violation] = []
+    n_reversed = 0
+    n_zero = 0
     for index, event in enumerate(events):
         if event.hold_time_s < 0.0:
+            n_reversed += 1
             violations.append(
                 Violation(
                     kind=ViolationKind.HOLD_REVERSED,
@@ -119,9 +122,22 @@ def check_events(events: Sequence[DecodedEvent]) -> LegalityReport:
                     detail=f"Hold 终点早于起点 {event.hold_time_s:.6g} 秒（line={event.line_id}）",
                 ),
             )
+        elif event.note_type is NoteType.HOLD and event.hold_time_s <= 0.0:
+            n_zero += 1
+            violations.append(
+                Violation(
+                    kind=ViolationKind.HOLD_ZERO_LENGTH,
+                    note_index=index,
+                    detail=f"Hold 时长为 0（line={event.line_id}，无法形成有效判定区间）",
+                ),
+            )
     return LegalityReport(
         violations=violations,
-        stats={"events_total": float(len(events)), "events_hold_reversed": float(len(violations))},
+        stats={
+            "events_total": float(len(events)),
+            "events_hold_reversed": float(n_reversed),
+            "events_hold_zero_length": float(n_zero),
+        },
     )
 
 
@@ -147,6 +163,19 @@ def fix_events(
                     after="(丢弃)",
                     reason="Hold 的 endTime < startTime，格式 A 级语义要求区间非负",
                     resolved=ViolationKind.HOLD_REVERSED,
+                ),
+            )
+            continue
+        if event.note_type is NoteType.HOLD and event.hold_time_s <= 0.0:
+            edits.append(
+                Edit(
+                    kind=EditKind.DROP_HOLD_ZERO_LENGTH,
+                    note_index=index,
+                    field="hold_time_s",
+                    before=f"{event.hold_time_s:.6g}",
+                    after="(丢弃)",
+                    reason="Hold 时长为 0（无有效判定区间），按红线 6 丢弃",
+                    resolved=ViolationKind.HOLD_ZERO_LENGTH,
                 ),
             )
             continue
@@ -413,6 +442,17 @@ def check_chart(
         seen.add(key)
     stats["chart_duplicates"] = float(duplicates)
 
+    # ②b 零时长 Hold（仅 HOLD 禁 hold_time <= 0）
+    for index, note in enumerate(notes):
+        if note.type is NoteType.HOLD and note.hold_time <= 0.0:
+            violations.append(
+                Violation(
+                    kind=ViolationKind.HOLD_ZERO_LENGTH,
+                    note_index=index,
+                    detail=f"Hold 时长为 0（t={note.t:.6g}s，line={note.line_id}）",
+                ),
+            )
+
     # ③ positionX 越界：只统计（越界是可见边界而非合法值域，红线 3）
     _range_stats(chart, notes, stats)
 
@@ -450,6 +490,19 @@ def fix_chart(chart: PhigrosChart) -> tuple[PhigrosChart, list[Edit]]:
                     after="(丢弃)",
                     reason=f"line_id 不在 [0, {len(chart.lines)})：目标线上不存在，无法导出",
                     resolved=ViolationKind.LINE_INDEX_OUT_OF_RANGE,
+                ),
+            )
+            continue
+        if note.type is NoteType.HOLD and note.hold_time <= 0.0:
+            edits.append(
+                Edit(
+                    kind=EditKind.DROP_HOLD_ZERO_LENGTH,
+                    note_index=index,
+                    field="hold_time",
+                    before=f"{note.hold_time:.6g}",
+                    after="(丢弃)",
+                    reason="Hold 时长为 0（无有效判定区间），按红线 6 丢弃",
+                    resolved=ViolationKind.HOLD_ZERO_LENGTH,
                 ),
             )
             continue

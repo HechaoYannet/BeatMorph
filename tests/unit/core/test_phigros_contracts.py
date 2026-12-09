@@ -526,3 +526,52 @@ def test_phigros_note_rejects_bad_alpha() -> None:
             type=NoteType.TAP,
             alpha=300,
         )
+
+
+def test_easings_23_and_29_match_rpe_in_out_composition() -> None:
+    """easingType 23 (InOutBack) 与 29 (InOutElastic) 遵循 RPE `toEaseInOut(in, out)` 组合。"""
+    from beatmorph.core.contracts.phigros import _in_back, _in_elastic, _out_back, _out_elastic
+
+    for u in (0.1, 0.25, 0.49, 0.5, 0.75, 0.9):
+        exp_back = 0.5 * _in_back(2.0 * u) if u < 0.5 else 0.5 + 0.5 * _out_back(2.0 * u - 1.0)
+        exp_el = 0.5 * _in_elastic(2.0 * u) if u < 0.5 else 0.5 + 0.5 * _out_elastic(2.0 * u - 1.0)
+        assert EASING_FUNCS[22](u) == pytest.approx(exp_back, abs=1e-12)
+        assert EASING_FUNCS[28](u) == pytest.approx(exp_el, abs=1e-12)
+
+
+def test_father_rotation_rotates_child_translation_and_self_alpha_is_local() -> None:
+    """父线旋转 90 度时子线局部平移动随父线旋转，且 `self_alpha_raw_at` 不继承父线负 alpha。"""
+    chart = PhigrosChart(
+        lines=[
+            JudgeLine(
+                line_id=0,
+                event_layers=[
+                    EventLayer(
+                        move_x=[EventKeyframe.model_validate(_kf(100.0, 100.0, 0, 4))],
+                        rotate=[EventKeyframe.model_validate(_kf(90.0, 90.0, 0, 4))],
+                        alpha=[EventKeyframe.model_validate(_kf(-255.0, -255.0, 0, 4))],
+                    ),
+                ],
+            ),
+            JudgeLine(
+                line_id=1,
+                father=0,
+                event_layers=[
+                    EventLayer(
+                        move_x=[EventKeyframe.model_validate(_kf(50.0, 50.0, 0, 4))],
+                        move_y=[EventKeyframe.model_validate(_kf(0.0, 0.0, 0, 4))],
+                        alpha=[EventKeyframe.model_validate(_kf(0.0, 0.0, 0, 4))],
+                    ),
+                ],
+            ),
+        ],
+        bpm_points=[BpmPoint(time_beats=0.0, bpm=120.0)],
+    )
+    pose = chart.lines[1].pose_at(1.0, chart)
+    # 父线在 (100, 0) 旋转 +90 deg ⇒ 子线局部 (50, 0) 变到 (100, 50)
+    assert pose.x == pytest.approx(100.0, abs=1e-9)
+    assert pose.y == pytest.approx(50.0, abs=1e-9)
+    assert pose.rotate_deg == pytest.approx(90.0, abs=1e-9)
+    # prpr: self_alpha_raw_at 只看本线（0.0），不受父线 -255 隐藏影响
+    assert chart.lines[1].self_alpha_raw_at(1.0) == pytest.approx(0.0)
+    assert chart.lines[0].self_alpha_raw_at(1.0) == pytest.approx(-255.0)

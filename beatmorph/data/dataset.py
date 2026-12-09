@@ -139,6 +139,7 @@ from beatmorph.generation.masks import (
     assert_hold_pairs_not_split,
     build_occlusion_batch,
     occluded_event_share,
+    sample_cosine_occlusion_ratio,
 )
 from beatmorph.generation.model import DEFAULT_K_MAX
 
@@ -523,21 +524,11 @@ class DatasetConfig:
     x_bins: int = RPE_X_GRID_BINS
     k_max: int = DEFAULT_K_MAX
     occlusion_ratio: float = 0.5
-    #: 遮盖粒度（`generation.masks.Granularity`）。默认 `"event"`（契约路径）。
-    #: `"block"` = (τ, x) 小块遮盖（块内含空格）—— 它保留「同一 token 内的可见邻居」，
-    #: 从而让「被预测 token 内部的空间分布」重新可从输入推断（plan 07 §9-75②/§9-76）。
-    #: ⚠️ **只有 `"event"` 与窗口缓存兼容**：缓存把遮盖压成 token 位图并断言区块结构；
-    #: 其它粒度必须把 `window_cache_dir` 设为 None（否则装配期直接抛 WindowCacheError）。
+    occlusion_schedule: str = "fixed"
     occlusion_granularity: Granularity = "event"
-    #: **目标口径**：只把「可计分」note 计入目标（决策者 2026-09-30 裁定）。
-    #:
-    #: 可计分 = 非 fake 且**命中时刻该线可见**（判据只有一份实现：`decoder.events.note_is_scorable`）。
-    #: 为什么必须能切换：实测（`runs/_probe_scorable_share.py`）train 里**命中时线不可见**的 note 占
-    #: **22.81%**（其中 12.94% 落在**真线**上 ⇒ 线级剥离拿不掉），val 18.68%；而真实语料里
-    #: 「可计分 note 落在装饰线上」= **0** ⇒ 我们的目标把两个本不相交的集合混在了一起。
-    #: 那部分事件由**演出设计**决定、不由音乐决定 ⇒ 占目标两成的梯度在鼓励模型忽略音乐。
-    #: ⚠️ 打开它会使目标口径改变 ⇒ 损失数值**不可**与关闭时直接比较（须在同一口径下对照）。
     scorable_target: bool = False
+    clean_chart: bool = False
+    world_space_tracks: bool = False
     seed: int = 0
     limit: int | None = None
     #: 索引构建的**进程数**（1 = 串行，保持默认行为）。
@@ -561,17 +552,22 @@ class DatasetConfig:
             raise ValueError(f"k_max 必须 >= 1，得到 {self.k_max}")
         if not 0.0 <= self.occlusion_ratio <= 1.0:
             raise ValueError(f"occlusion_ratio 必须在 [0, 1]，得到 {self.occlusion_ratio}")
+        if self.occlusion_schedule not in ("fixed", "cosine"):
+            raise ValueError(
+                f"未知的 occlusion_schedule={self.occlusion_schedule!r}（合法值：fixed/cosine）"
+            )
         if self.occlusion_granularity not in ("event", "frame", "cell", "block"):
             raise ValueError(
                 f"未知的遮盖粒度 {self.occlusion_granularity!r}（合法值：event/frame/cell/block）"
             )
         if self.index_jobs < 1:
             raise ValueError(f"index_jobs 必须 >= 1，得到 {self.index_jobs}")
-        if self.scorable_target and self.window_cache_dir is not None:
+        if (
+            self.scorable_target or self.clean_chart or self.world_space_tracks
+        ) and self.window_cache_dir is not None:
             raise ValueError(
-                "scorable_target=True 与窗口预切缓存**不能同时开**：缓存里的计数是按旧口径"
-                "（含命中时不可见的 note）物化的，静默复用会得到一套与配置不符的目标。"
-                "请显式把 window_cache_dir 设为 None（或重建覆盖该口径的缓存）。"
+                "scorable_target / clean_chart / world_space_tracks 与窗口预切缓存**不能同时开**："
+                "缓存里的目标/轨道是按旧口径物化的，请显式把 window_cache_dir 设为 None。"
             )
         if self.limit is not None and self.limit < 0:
             raise ValueError(f"limit 必须 >= 0 或 None，得到 {self.limit}")
@@ -627,6 +623,8 @@ class PairSample:
     feature_key: str | None = None
     audio_frame_start: int = 0
     audio_padded_frames: int = 0
+    valid_domain_mask: Tensor | None = None
+    tau_start_bins: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -889,10 +887,13 @@ def _plan_fingerprint(config: DatasetConfig, rows: Sequence[PairRow]) -> str:
         "x_bins": config.x_bins,
         "k_max": config.k_max,
         "occlusion_ratio": config.occlusion_ratio,
+        "occlusion_schedule": config.occlusion_schedule,
         "tau_end_s": config.tau_end_s,
         "tau_end_policy": config.tau_end_policy,
         # 目标口径**必须进指纹**：它决定哪些 note 进桶 ⇒ 换口径必须让索引缓存失效
         "scorable_target": config.scorable_target,
+        "clean_chart": config.clean_chart,
+        "world_space_tracks": config.world_space_tracks,
     }
     digest.update(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode())
     for row in rows:
@@ -1210,13 +1211,14 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         plan = self._ensure_plan()
         entry = plan.entries[index]
         seed = _window_seed(self.config.seed, entry.row_index, entry.window_index)
+        ratio = _effective_occlusion_ratio(self.config, seed)
         occlusion, _attempts, _degraded = _window_occlusion(
             sample.counts,
-            ratio=self.config.occlusion_ratio,
+            ratio=ratio,
             seed=seed,
             granularity=self.config.occlusion_granularity,
         )
-        return dataclasses.replace(sample, occlusion=occlusion)
+        return dataclasses.replace(sample, occlusion=occlusion, tau_start_bins=entry.tau_start_bins)
 
     # ── Dataset 协议 ────────────────────────────────────────────
     def __len__(self) -> int:
@@ -1231,7 +1233,10 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         """
         if self._window_cache is not None:
             sample = self._window_cache.sample(index)
-            if self.config.occlusion_granularity != "event":
+            if (
+                self.config.occlusion_granularity != "event"
+                or self.config.occlusion_schedule != "fixed"
+            ):
                 sample = self._remask(sample, index)
             return sample
         plan = self._ensure_plan()
@@ -1583,9 +1588,10 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         target = build_target(window_chart, window_grid)
         window_counts = torch.as_tensor(np.ascontiguousarray(target.counts))
         seed = _window_seed(config.seed, entry.row_index, entry.window_index)
+        ratio = _effective_occlusion_ratio(config, seed)
         occlusion, attempts, degraded = _window_occlusion(
             window_counts,
-            ratio=config.occlusion_ratio,
+            ratio=ratio,
             seed=seed,
             granularity=config.occlusion_granularity,
         )
@@ -1641,7 +1647,15 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             feature_key=row.feature_key,
             audio_frame_start=frame_start,
             audio_padded_frames=padded,
+            tau_start_bins=start,
         )
+
+
+def _effective_occlusion_ratio(config: DatasetConfig, seed: int) -> float:
+    """确定性返回当前窗口遮盖比例（fixed 固定比例，cosine 按窗口种子从余弦调度抽样）。"""
+    if config.occlusion_schedule == "cosine":
+        return sample_cosine_occlusion_ratio(seed=seed ^ 0x9E3779B9)
+    return config.occlusion_ratio
 
 
 def _window_occlusion(
@@ -1938,6 +1952,11 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
     )
     line_mask = torch.zeros(batch_size, n_lines, dtype=torch.bool)
     difficulty = torch.zeros(batch_size, dtype=torch.float32)
+    tau_start_bins = torch.zeros(batch_size, dtype=torch.int64)
+    has_valid_domain = any(sample.valid_domain_mask is not None for sample in samples)
+    valid_domain_mask = (
+        torch.zeros(batch_size, n_lines, t_bins, dtype=torch.bool) if has_valid_domain else None
+    )
     for position, sample in enumerate(samples):
         _assert_sample_shapes(sample, grid, position)
         k = int(sample.line_tracks.shape[0])
@@ -1947,6 +1966,12 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         occlusion[position, :k] = sample.occlusion
         line_mask[position, :k] = True
         difficulty[position] = float(sample.difficulty)
+        tau_start_bins[position] = int(sample.tau_start_bins)
+        if valid_domain_mask is not None:
+            if sample.valid_domain_mask is None:
+                valid_domain_mask[position, :k] = True
+            else:
+                valid_domain_mask[position, :k] = sample.valid_domain_mask.to(dtype=torch.bool)
     batch = FieldBatch(
         audio_emb=audio,
         frame_rate=frame_rate,
@@ -1956,6 +1981,8 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         grid=grid,
         counts=counts,
         occlusion=occlusion,
+        valid_domain_mask=valid_domain_mask,
+        tau_start_bins=tau_start_bins,
     )
     batch.assert_shapes()
     return batch

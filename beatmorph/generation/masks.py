@@ -26,6 +26,8 @@ G2 本身已于 RFC-0037 删除，泄漏教训仍由本度量看住）。
 
 from __future__ import annotations
 
+import math
+import random
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -613,6 +615,19 @@ def assert_hold_pairs_not_split(counts: Tensor, occlusion: Tensor) -> None:
             )
 
 
+def sample_cosine_occlusion_ratio(
+    *,
+    seed: int | None = None,
+    low: float = 0.15,
+    high: float = 0.95,
+) -> float:
+    """MDLM 式连续余弦遮盖比例调度：u ~ U(0, 1) -> clamp(cos(pi/2 * u), low, high)。"""
+    rng = random.Random(seed)
+    u = rng.random()
+    raw = math.cos(0.5 * math.pi * u)
+    return max(float(low), min(float(high), raw))
+
+
 def mask_semantics(
     counts: Tensor,
     occlusion: Tensor,
@@ -645,4 +660,5 @@ __all__ = [
     "mask_semantics",
     "neighbor_leak_rate",
     "occluded_event_share",
+    "sample_cosine_occlusion_ratio",
 ]

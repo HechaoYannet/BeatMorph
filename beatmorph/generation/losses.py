@@ -92,7 +92,8 @@ def cumulative_lambda_batched(lam: Tensor, grid: FieldGrid) -> Tensor:
 #:   （∇L' = ∇L/D）⇒ 泊松语义（λ* = 真强度）逐位保留；改变的只是**步间尺度与相对权重**。
 #:   ⚠️ **只除事件项是静默失效**：那会把最优强度整体缩小 D 倍（RFC-0037 §2.2 的推导），
 #:   而积分项读数看起来仍正常——禁止。
-Reduction = Literal["sum", "mean", "none", "per_event"]
+#: - "measure"：**仅条件测度**整式除以 `D_cond(x)`（与目标计数与模型参数完全独立，零收缩偏差，RFC-0043）。
+Reduction = Literal["sum", "mean", "none", "per_event", "measure"]
 
 #: 重标定口径（见模块 docstring；默认 hidden 是数学自洽的那一种）
 #:
@@ -150,10 +151,36 @@ def event_normalizer(batch: FieldBatch) -> float:
     return max(float((counts * mask).sum()), 1.0)
 
 
+def measure_normalizer(batch: FieldBatch) -> float:
+    """`"measure"` 归约的条件测度除子 `D_cond(x)`（RFC-0043，仅依赖条件输入与有效几何测度）。
+
+    `D_cond = max(sum_b 0.25 * max(difficulty_b, 4.0) * mean_valid_seconds_b, 1.0)`。
+    与目标计数实现 `counts` 和模型输出统计独立，零向下收缩偏差且对空窗/密窗梯度同阶。
+    """
+    cell_sec = torch.as_tensor(
+        batch.grid.cell_seconds(), dtype=torch.float32, device=batch.line_mask.device
+    )
+    valid_bkt = (batch.valid_domain_mask_bool() & batch.line_mask_bool().unsqueeze(-1)).to(
+        dtype=torch.float32
+    )
+    active_k = batch.line_mask_bool().sum(dim=1).clamp_min(1).to(dtype=torch.float32)
+    mean_valid_sec = (valid_bkt * cell_sec.reshape(1, 1, -1)).sum(dim=(1, 2)) / active_k
+    rho_ref = 0.25 * batch.difficulty.to(dtype=torch.float32).clamp_min(4.0)
+    return max(float((rho_ref * mean_valid_sec).sum().item()), 1.0)
+
+
+def _valid_domain_6d(batch: FieldBatch, *, device: torch.device) -> Tensor:
+    return (
+        batch.valid_domain_mask_bool().to(device=device).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+    )
+
+
 def integral_term(out: FieldOutput, batch: FieldBatch) -> Tensor:
-    """积分项 sum_j lambda_j dV_j，逐 (B, K)；**全 K 线、全域**（含 padding 线的置零）。"""
+    """积分项 sum_j lambda_j dV_j，逐 (B, K)；**全 K 线、有效泊松域**（含 padding/删失区置零）。"""
     _check_pair(out, batch)
     lam = range_masked_lambda(out, batch)
+    if batch.valid_domain_mask is not None:
+        lam = lam * _valid_domain_6d(batch, device=lam.device).to(dtype=lam.dtype)
     volumes = field_cell_volumes(batch.grid, ref=lam)
     per_line = (lam * volumes).sum(dim=(2, 3, 4, 5))
     return apply_line_mask_batched(per_line, line_active(batch))
@@ -211,13 +238,24 @@ def full_poisson_loss(
     """L_full：**全事件**事件项 + 全域积分项（校准 / G3 / 报告口径，plan 04 §4.3）。"""
     counts = _counts_or_raise(batch)
     lam = range_masked_lambda(out, batch)
+    valid_mask = (
+        _valid_domain_6d(batch, device=lam.device) if batch.valid_domain_mask is not None else None
+    )
     per_line = apply_line_mask_batched(
-        event_term(counts, lam, None, line_mask=line_active(batch), log_lam=out.log_lam),
+        event_term(
+            counts,
+            lam,
+            valid_mask,
+            line_mask=line_active(batch),
+            log_lam=out.log_lam,
+        ),
         line_active(batch),
     )
     total = per_line + integral_term(out, batch)
     if reduction == "per_event":
         return total.sum() / event_normalizer(batch)
+    if reduction == "measure":
+        return total.sum() / measure_normalizer(batch)
     return _reduced(total, reduction, active=line_active(batch))
 
 
@@ -239,7 +277,9 @@ def masked_poisson_loss(
     """
     counts = _counts_or_raise(batch)
     occlusion = batch.occlusion_bool()
-    ratio = occluded_event_share(counts, occlusion)
+    valid_domain = _valid_domain_6d(batch, device=counts.device)
+    effective_counts = counts * valid_domain.to(dtype=counts.dtype)
+    ratio = occluded_event_share(effective_counts, occlusion)
     if reweight == "hidden":
         if ratio <= 0.0:
             # 无遮盖 => 无「待补全位置」=> 退化为纯密度拟合（plan 04 §3.3-1 的 r = 0 契约）
@@ -247,22 +287,22 @@ def masked_poisson_loss(
         if ratio >= 1.0:
             raise ValueError("r == 1：全部事件都被遮盖，事件项没有可见上下文，拒绝训练")
         scale = 1.0 / ratio
-        supervised = occlusion
+        supervised = occlusion & valid_domain
     elif reweight == "observed":
         if ratio >= 1.0:
             raise ValueError("r == 1：没有已观测事件，observed 口径无法定义")
         scale = 1.0 / (1.0 - ratio)
-        supervised = ~occlusion
+        supervised = (~occlusion) & valid_domain
     elif reweight == "hidden_doc":
         if ratio <= 0.0:
             return full_poisson_loss(out, batch, reduction=reduction)
         if ratio >= 1.0:
             raise ValueError("r == 1：全部事件都被遮盖，事件项没有可见上下文，拒绝训练")
         scale = 1.0 / (1.0 - ratio)
-        supervised = occlusion
+        supervised = occlusion & valid_domain
     elif reweight == "none":
         scale = 1.0
-        supervised = occlusion
+        supervised = occlusion & valid_domain
     else:  # pragma: no cover - 由 Literal 约束
         raise ValueError(f"未知的重标定口径：{reweight!r}")
     lam = range_masked_lambda(out, batch)
@@ -273,6 +313,8 @@ def masked_poisson_loss(
     total = per_line * scale + integral_term(out, batch)
     if reduction == "per_event":
         return total.sum() / event_normalizer(batch)
+    if reduction == "measure":
+        return total.sum() / measure_normalizer(batch)
     return _reduced(total, reduction, active=line_active(batch))
 
 
@@ -293,25 +335,28 @@ def per_line_nll(
     """逐 (B, K) 的 NLL（per-line 线熵与「最忙线」诊断用；**不含任何权重**）。"""
     counts = _counts_or_raise(batch)
     lam = range_masked_lambda(out, batch)
+    valid_domain = _valid_domain_6d(batch, device=counts.device)
+    supervised: Tensor | None
     if masked:
-        ratio = occluded_event_share(counts, batch.occlusion_bool())
+        effective_counts = counts * valid_domain.to(dtype=counts.dtype)
+        ratio = occluded_event_share(effective_counts, batch.occlusion_bool())
         if reweight == "hidden" and ratio <= 0.0:
             return full_poisson_loss(out, batch, reduction="none")
         if reweight == "hidden":
             scale = 1.0 / ratio
-            supervised = batch.occlusion_bool()
+            supervised = batch.occlusion_bool() & valid_domain
         elif reweight == "observed":
             scale = 1.0 / (1.0 - ratio)
-            supervised = ~batch.occlusion_bool()
+            supervised = (~batch.occlusion_bool()) & valid_domain
         elif reweight == "hidden_doc":
             scale = 1.0 / (1.0 - ratio)
-            supervised = batch.occlusion_bool()
+            supervised = batch.occlusion_bool() & valid_domain
         else:
             scale = 1.0
-            supervised = batch.occlusion_bool()
+            supervised = batch.occlusion_bool() & valid_domain
     else:
         scale = 1.0
-        supervised = None
+        supervised = valid_domain if batch.valid_domain_mask is not None else None
     per_line = apply_line_mask_batched(
         event_term(counts, lam, supervised, line_mask=line_active(batch), log_lam=out.log_lam),
         line_active(batch),
@@ -477,6 +522,7 @@ __all__ = [
     "line_active",
     "log_ratio_note",
     "masked_poisson_loss",
+    "measure_normalizer",
     "occlusion_ratio",
     "penalty_reduced_focal_loss",
     "per_line_nll",

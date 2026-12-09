@@ -34,8 +34,10 @@ from beatmorph.generation.model import MaskedFieldModel
 Confidence = Literal["event_count", "peak_salience", "variance"]
 #: 保留比例 schedule
 Schedule = Literal["linear", "cosine"]
-#: 被保留位置的写入方式：二值「已确证」或直接写入当前 lambda
-StateFill = Literal["binary", "lambda"]
+#: 被保留位置的写入方式：离散预期计数（默认，匹配稀疏输入）/ 二值「已确证」/ 直接写入 lambda
+StateFill = Literal["counts", "binary", "lambda"]
+#: 迭代揭示粒度：整 token `(b, k, t)` 揭示（匹配 token_block 训练分布）/ 单格揭示
+RevealGranularity = Literal["token", "cell"]
 
 #: 参照步数（MaskGIT 原文 8 步完成 256 token；plan 04 §4.4）
 DEFAULT_STEPS: int = 8
@@ -59,7 +61,8 @@ class SamplingConfig:
     steps: int = DEFAULT_STEPS
     schedule: Schedule = "cosine"
     confidence: Confidence = "event_count"
-    state_fill: StateFill = "binary"
+    state_fill: StateFill = "counts"
+    reveal_granularity: RevealGranularity = "token"
     variance_samples: int = 4
     salience_window: int = 1
 
@@ -170,6 +173,83 @@ def confidence_map(
     raise ValueError(f"未知的置信度口径：{config.confidence!r}")
 
 
+def _fill_values(
+    output: FieldOutput,
+    batch: FieldBatch,
+    *,
+    state_fill: StateFill,
+    dtype: torch.dtype,
+) -> Tensor:
+    """构造与 `output.lam` 同形的回填张量（MAP 离散计数 / 全 1 / lambda）。"""
+    if state_fill == "counts":
+        return torch.floor(expected_counts(output, batch) + 0.5).to(dtype=dtype)
+    if state_fill == "binary":
+        return torch.ones_like(output.lam, dtype=dtype)
+    return output.lam.to(dtype=dtype)
+
+
+def _reveal_tokens(
+    *,
+    state: Tensor,
+    occlusion: Tensor,
+    confidence: Tensor,
+    fill_tensor: Tensor,
+    target: float,
+    total_tokens: int,
+    cells_per_token: int,
+    revealed_tokens: int,
+) -> int:
+    token_occluded = occlusion.reshape(total_tokens, cells_per_token).any(dim=1)
+    masked_conf = torch.where(
+        occlusion,
+        confidence,
+        torch.full_like(confidence, float("-inf")),
+    ).reshape(total_tokens, cells_per_token)
+    token_conf = masked_conf.amax(dim=1)
+    token_conf = torch.where(
+        token_occluded,
+        token_conf,
+        torch.full_like(token_conf, float("-inf")),
+    )
+    want_tokens = min(math.ceil(target * total_tokens), total_tokens)
+    take_tokens = min(max(want_tokens - revealed_tokens, 0), int(token_occluded.sum().item()))
+    if take_tokens > 0:
+        chosen = torch.argsort(token_conf, descending=True, stable=True)[:take_tokens]
+        token_state = state.reshape(total_tokens, cells_per_token)
+        token_occ = occlusion.reshape(total_tokens, cells_per_token)
+        token_fill = fill_tensor.reshape(total_tokens, cells_per_token)
+        row_occ = token_occ[chosen]
+        token_state[chosen] = torch.where(row_occ, token_fill[chosen], token_state[chosen])
+        token_occ[chosen] = False
+        revealed_tokens += take_tokens
+    return revealed_tokens
+
+
+def _reveal_cells(
+    *,
+    state: Tensor,
+    occlusion: Tensor,
+    confidence: Tensor,
+    fill_tensor: Tensor,
+    target: float,
+    total_cells: int,
+    revealed: int,
+) -> int:
+    masked_conf = torch.where(
+        occlusion,
+        confidence,
+        torch.full_like(confidence, float("-inf")),
+    )
+    want = min(math.ceil(target * total_cells), total_cells)
+    take = min(max(want - revealed, 0), int(occlusion.sum().item()))
+    if take > 0:
+        order = torch.argsort(masked_conf.reshape(-1), descending=True, stable=True)[:take]
+        state.reshape(-1)[order] = fill_tensor.reshape(-1)[order]
+        occlusion.reshape(-1)[order] = False
+        revealed += take
+    return revealed
+
+
 def sample(
     model: MaskedFieldModel,
     batch: FieldBatch,
@@ -190,7 +270,11 @@ def sample(
         state = torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
         occlusion = torch.ones(shape, dtype=torch.bool, device=batch.line_mask.device)
         total_cells = int(torch.tensor(shape).prod().item())
+        batch_size, n_lines, t_bins, x_bins, sides, channels = shape
+        total_tokens = batch_size * n_lines * t_bins
+        cells_per_token = x_bins * sides * channels
         revealed = 0
+        revealed_tokens = 0
         revealed_per_step: list[float] = []
         for target in schedule:
             output = model.forward_state(batch, state, occlusion)
@@ -206,27 +290,31 @@ def sample(
                 else None
             )
             confidence = confidence_map(output, batch, settings, variance=variance)
-            confidence = torch.where(
-                occlusion,
-                confidence,
-                torch.full_like(confidence, float("-inf")),
+            fill_tensor = _fill_values(
+                output, batch, state_fill=settings.state_fill, dtype=state.dtype
             )
-            want = min(math.ceil(target * total_cells), total_cells)
-            take = max(want - revealed, 0)
-            take = min(take, int(occlusion.sum().item()))
-            if take > 0:
-                flat_confidence = confidence.reshape(-1)
-                order = torch.argsort(flat_confidence, descending=True, stable=True)[:take]
-                flat_state = state.reshape(-1)
-                flat_occlusion = occlusion.reshape(-1)
-                fill = (
-                    torch.ones_like(order, dtype=state.dtype)
-                    if settings.state_fill == "binary"
-                    else output.lam.reshape(-1)[order].to(dtype=state.dtype)
+            if settings.reveal_granularity == "token":
+                revealed_tokens = _reveal_tokens(
+                    state=state,
+                    occlusion=occlusion,
+                    confidence=confidence,
+                    fill_tensor=fill_tensor,
+                    target=target,
+                    total_tokens=total_tokens,
+                    cells_per_token=cells_per_token,
+                    revealed_tokens=revealed_tokens,
                 )
-                flat_state[order] = fill
-                flat_occlusion[order] = False
-                revealed += take
+                revealed = int((~occlusion).sum().item())
+            else:
+                revealed = _reveal_cells(
+                    state=state,
+                    occlusion=occlusion,
+                    confidence=confidence,
+                    fill_tensor=fill_tensor,
+                    target=target,
+                    total_cells=total_cells,
+                    revealed=revealed,
+                )
             revealed_per_step.append(revealed / max(total_cells, 1))
         final = model.forward_state(batch, state, occlusion)
     diagnostics = dict(final.diagnostics)
@@ -235,6 +323,10 @@ def sample(
     diagnostics["confidence"] = torch.as_tensor(
         {"event_count": 0, "peak_salience": 1, "variance": 2}[settings.confidence],
         dtype=torch.int64,
+    )
+    diagnostics["final_state_sparsity"] = torch.as_tensor(
+        float((state == 0).to(dtype=torch.float32).mean().item()),
+        dtype=torch.float32,
     )
     return FieldOutput(
         lam=final.lam,
@@ -249,6 +341,7 @@ __all__ = [
     "DEFAULT_STEPS",
     "MIN_STEPS",
     "Confidence",
+    "RevealGranularity",
     "SamplingConfig",
     "Schedule",
     "StateFill",

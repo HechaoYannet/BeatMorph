@@ -71,6 +71,9 @@ class FieldBatch:
         occlusion: `(B, K, T, X, S, C)` bool，**True = 被遮盖（待补全）**；None 视为全 False。
         range_mask: `(X,)` bool；None 时由 grid.range_mask() 派生（不是钳位）。
         extended_tracks: `(B, K, T_line, F_ext)` 可选的第 5 层通道（plan 04 §9-12）。
+        valid_domain_mask: `(B, K, T)` bool；True = 非删失有效泊松积分域（RFC-0041）；
+            None 视为按 line_mask 全有效。
+        tau_start_bins: `(B,)` 整型；各样本窗口在原曲全球拍网格上的起始 tau bin（用于拍内相位编码）。
     """
 
     audio_emb: Tensor
@@ -83,6 +86,8 @@ class FieldBatch:
     occlusion: Tensor | None = None
     range_mask: Tensor | None = None
     extended_tracks: Tensor | None = None
+    valid_domain_mask: Tensor | None = None
+    tau_start_bins: Tensor | None = None
 
     # ── 便捷访问（不改变数据）───────────────────────────────────
     def n_lines(self) -> int:
@@ -134,6 +139,17 @@ class FieldBatch:
         if not _is_bool_tensor(self.occlusion):
             raise AssertionError(f"occlusion 必须是 bool，得到 {self.occlusion.dtype}")
         return self.occlusion
+
+    def valid_domain_mask_bool(self) -> Tensor:
+        """有效泊松积分域掩码 `(B, K, T)` bool（None -> 按 line_mask 全有效）。"""
+        base = self.line_mask_bool().unsqueeze(-1).expand(-1, -1, self.grid.t_bins)
+        if self.valid_domain_mask is None:
+            return base
+        if not _is_bool_tensor(self.valid_domain_mask):
+            raise AssertionError(
+                f"valid_domain_mask 必须是 bool，得到 {self.valid_domain_mask.dtype}"
+            )
+        return self.valid_domain_mask & base
 
     def observed_counts(self) -> Tensor:
         """模型**输入侧**的可见场 = counts * (~occlusion)（float32）。
@@ -195,6 +211,35 @@ class FieldBatch:
                 "extended_tracks 必须与 line_tracks 同 (B, K, T_line)，得到 "
                 f"{tuple(self.extended_tracks.shape)} vs {tuple(self.line_tracks.shape)}",
             )
+        self._assert_domain_and_phase_conditions(batch_size)
+
+    def _assert_domain_and_phase_conditions(self, batch_size: int) -> None:
+        if self.valid_domain_mask is not None:
+            expected_valid = (batch_size, self.n_lines(), self.grid.t_bins)
+            if not _is_bool_tensor(self.valid_domain_mask):
+                raise AssertionError(
+                    f"valid_domain_mask 必须是 bool，得到 {self.valid_domain_mask.dtype}"
+                )
+            if tuple(self.valid_domain_mask.shape) != expected_valid:
+                raise AssertionError(
+                    f"valid_domain_mask 必须是 {expected_valid}，得到 "
+                    f"{tuple(self.valid_domain_mask.shape)}"
+                )
+        if self.tau_start_bins is not None:
+            if self.tau_start_bins.dtype not in {
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+                torch.uint8,
+            }:
+                raise AssertionError(
+                    f"tau_start_bins 必须是整型张量，得到 {self.tau_start_bins.dtype}"
+                )
+            if tuple(self.tau_start_bins.shape) != (batch_size,):
+                raise AssertionError(
+                    f"tau_start_bins 必须是 ({batch_size},)，得到 {tuple(self.tau_start_bins.shape)}"
+                )
 
     def _assert_targets(self) -> None:
         """目标侧场（counts / occlusion）与网格的一致性。"""
@@ -263,6 +308,8 @@ class FieldBatch:
             occlusion=cut_optional(self.occlusion),
             range_mask=self.range_mask,
             extended_tracks=cut_optional(self.extended_tracks),
+            valid_domain_mask=cut_optional(self.valid_domain_mask),
+            tau_start_bins=cut_optional(self.tau_start_bins),
         )
         sliced.assert_shapes()
         return sliced
@@ -292,6 +339,8 @@ class FieldBatch:
             occlusion=move_optional(self.occlusion),
             range_mask=move_optional(self.range_mask),
             extended_tracks=move_optional(self.extended_tracks),
+            valid_domain_mask=move_optional(self.valid_domain_mask),
+            tau_start_bins=move_optional(self.tau_start_bins),
         )
         moved.assert_shapes()
         return moved

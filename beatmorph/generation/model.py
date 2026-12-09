@@ -1,25 +1,19 @@
-"""掩码补全 Encoder-Decoder 主干（Plan 04 §4.1/§4.2，里程碑 M2/M3）。
+r"""掩码补全 Encoder-Decoder 主干（Plan 04 §4.1/§4.2 + RFC-0042 + RFC-0044）。
 
-结构（与 plan 04 逐条对应）：
+结构与稳定性设计：
 
-- **Encoder**：音频分支（音高无关的线性投影 + **以秒为基准**的位置编码，秒由
-  `frame_rate` 派生，禁止写死帧号）+ 判定线事件轨分支（输入必须是**跨层求和后**的
-  5 条普通轨，见 `batch.N_ORDINARY_TRACKS`；可选 extended 第 5 层）。
-- **条件注入**（BasePlan §3.5）：难度 -> 可学习嵌入 -> 每层 AdaLN；线事件轨与音频
-  -> cross-attention 的 K/V。
-- **Decoder**：掩码补全。输入 = 可见场 + **遮盖通道**（硬要求，RFC-0029 §3.3-1）+
-  位置编码 + line embedding；**多线共享权重**，K 不进任何输出层形状；
-  局部层是**滑动窗口自注意力**（窗口以 tau 格为单位），且事件轨条件**只注入本线**
-  （RFC-0032：局部层只看自己那条线的运动）；每 `global_period` 层插一个**全局层**
-  （层内同时看到全部 K 条线的场与轨，RFC-0029 §2.4-4）——**跨线只发生在全局层**。
-- **输出头**：默认 `factorized`（lambda = Lambda' * p，p 在 (X, S, C) 上归一化），
-  于是 `int lambda` 精确、两条积分路径的一致性成为可断言条件（plan 03 §4.6）；
-  `direct`（softplus 直接出 lambda）保留给消融与调试。
-- **不做排列匹配**：没有 Hungarian matching、没有 line 分类头——判定线不可互换
-  （RFC-0029 §2.4-3），line 的身份只经 line embedding 进入。
-
-限制（v1，如实声明）：全局层对 (K x T) 个 token 做稠密注意力，显存 O((K*T)^2)；
-生产训练必须分段（plan 04 §4.6 / R-04-4）。本模块的测试与门禁全部在**小规模 CPU** 上跑。
+- **Encoder**：音频分支（音高无关线性投影 + **以秒为基准**的位置编码，秒由
+  `frame_rate` 派生，禁止写死帧号）+ 无奇点物理判定线事件轨编码器（基于契约常量
+  `RPE_STAGE_HALF_WIDTH` / `RPE_STAGE_HALF_HEIGHT` / `RPE_ALPHA_MAX` 的 `asinh`/`cos`/`sin`
+  有界压缩 + 可选 `track_dropout`，替代易触发除零奇点的 `LayerNorm(5)`）。
+- **条件注入**：难度正弦编码 -> `_RMSNorm` 调制每层 Bounded AdaLN-Zero。
+- **Decoder**：掩码补全 + **Peri-LN**（子层前后各一独立 `_RMSNorm`，残差主干恒等无缩放）
+  + 逐头 **`QK-Norm`** + **`1D-RoPE`**。局部层使用严格加性滑窗掩码（窗内 `0.0`，
+  窗外 `-inf`）并只看本线轨（RFC-0032）；全局层默认支持 **轴向分解**（`global_mode="axial"`：
+  $\tau$ 轴全窗自注意力 $O(KT^2)$ + 同刻跨线交叉注意力 $O(TK^2)$）及传统 `"joint"` 兼容。
+- **输出头**：在 **`fp32`** 下运行，默认 `factorized` 结构化条件分解：
+  $$\log p(s, c, x \mid h) = \log p(s \mid h) + \log p(c \mid s, h) + \log p(x \mid s, c, h)$$
+  其中 $x$ 分支经沿 $X$ 轴分组 1D 空间卷积（`kernel_size=5`）建模横向几何连贯性并柔和封顶。
 """
 
 from __future__ import annotations
@@ -31,7 +25,13 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint as _activation_checkpoint
 
+from beatmorph.core.contracts.phigros import (
+    RPE_ALPHA_MAX,
+    RPE_STAGE_HALF_HEIGHT,
+    RPE_STAGE_HALF_WIDTH,
+)
 from beatmorph.core.contracts.tensors import MERT_DEFAULT_FEAT_DIM
 from beatmorph.field.grid import FieldGrid
 from beatmorph.field.integrate import (
@@ -42,6 +42,7 @@ from beatmorph.field.integrate import (
 from beatmorph.field.loss import assert_lambda_valid
 from beatmorph.generation.batch import N_ORDINARY_TRACKS, FieldBatch, FieldOutput
 from beatmorph.generation.losses import (
+    Reduction,
     apply_line_mask_batched,
     cumulative_lambda_batched,
     full_poisson_loss,
@@ -53,9 +54,81 @@ from beatmorph.generation.losses import (
 HeadMode = Literal["factorized", "direct"]
 #: 自注意力作用域：局部（滑动窗口，逐线） / 全局（同 batch 内全 K 线）
 LayerKind = Literal["local", "global"]
+#: 全局层注意力布局：axial（τ 与跨线轴向分解 O(KT² + TK²)）/ joint（联合 O((KT)²)）
+GlobalMode = Literal["axial", "joint"]
 
 #: 默认 K 容量：覆盖实测长尾（中位 30 / p75 52 / 极值 82），留出余量
 DEFAULT_K_MAX: int = 128
+
+#: 空间结构化头分支软封顶阈值（fp32 域内防止 softmax 前 logits 极端尖峰）
+_HEAD_LOGIT_SOFTCAP: float = 15.0
+#: cum_head 软钳位界（严格高于 G1 门禁 initial_head_bias=40.0，避免截断合法高偏置）
+_CUM_LOGIT_CLAMP: float = 80.0
+#: AdaLN-Zero 残差分支初始门值 tanh(atanh(0.2)) = 0.2（保持 step-0 条件通路可微）
+_ADA_GATE_INIT: float = 0.2
+#: 大张量激活检查点阈值（B*K*T 超过它时在训练期分段重算，防止大 K/长窗溢出显存）
+_CHECKPOINT_TOKEN_THRESHOLD: int = 4096
+#: 稀疏事件先验偏置（per 1/48 拍基本格 softplus(-4.0) ≈ 0.018，避免 step-1 虚高积分阶梯）
+_SPARSE_RATE_PRIOR_BIAS: float = -4.0
+
+
+def _softcap(logits: Tensor, cap: float) -> Tensor:
+    """平稳有界软封顶：cap * tanh(logits / cap)。"""
+    return float(cap) * torch.tanh(logits / float(cap))
+
+
+class _RMSNorm(nn.Module):
+    """fp32 方差 RMSNorm（零输入恒保持精确 0，无均值减除奇点）。"""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = float(eps)
+
+    def forward(self, x: Tensor) -> Tensor:
+        x_f = x.float()
+        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        normalized = (x_f * rms).to(dtype=x.dtype)
+        return normalized * self.weight.to(dtype=x.dtype)
+
+
+def _apply_rope_tensor(
+    x: Tensor,
+    positions: Tensor,
+    *,
+    max_period: float,
+) -> Tensor:
+    """对 (N, H, L, Dh) 张量施加 1D 旋转位置编码（偶维度前缀旋转）。"""
+    head_dim = int(x.shape[-1])
+    rotary_dim = head_dim - (head_dim % 2)
+    if rotary_dim < 2:
+        return x
+    half = rotary_dim // 2
+    pos_f = positions.to(dtype=torch.float32, device=x.device)
+    freqs = torch.exp(
+        -math.log(float(max_period))
+        * torch.arange(half, dtype=torch.float32, device=x.device)
+        / half,
+    )
+    angles = pos_f.unsqueeze(-1) * freqs
+    cos = torch.cos(angles).to(dtype=x.dtype)
+    sin = torch.sin(angles).to(dtype=x.dtype)
+    if pos_f.dim() == 1:
+        cos = cos.unsqueeze(0).unsqueeze(0)
+        sin = sin.unsqueeze(0).unsqueeze(0)
+    else:
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
+    x_rot = x[..., :rotary_dim]
+    x_even = x_rot[..., 0::2]
+    x_odd = x_rot[..., 1::2]
+    rotated = torch.stack(
+        [x_even * cos - x_odd * sin, x_even * sin + x_odd * cos],
+        dim=-1,
+    ).flatten(-2)
+    if rotary_dim == head_dim:
+        return rotated
+    return torch.cat([rotated, x[..., rotary_dim:]], dim=-1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,14 +140,16 @@ class ModelConfig:
         n_heads: 注意力头数（必须整除 d_model）。
         n_layers: 解码器层数。
         window: 滑动窗口半径（tau 格）；局部层可见 2*window+1 个 tau 位置。
-        global_period: 每 n 层插一个全局层（plan 04 §9-2 的待扫描超参）。
+        global_period: 每 n 层插一个全局层。
         k_max: line embedding 容量（覆盖实测极值；K 不进入输出层形状）。
-        dropout: dropout 概率（0 表示确定性前向，采样期的方差置信度需要 > 0）。
+        dropout: dropout 概率（0 表示确定性前向）。
         head: "factorized"（默认）/ "direct"。
         audio_dim: 音频特征维（MERT-v1-330M 各层均为 MERT_DEFAULT_FEAT_DIM）。
-        extended_dim: extended 轨通道数；0 表示不启用（plan 04 §9-12）。
-        position_max_period: 正弦位置编码的底座（超参，不是物理常量）。
-        check_lambda: 前向是否做 lambda 非负 / 有限性硬检查（plan R-03-5）。
+        extended_dim: extended 轨通道数；0 表示不启用。
+        position_max_period: 正弦 / RoPE 位置编码的底座。
+        check_lambda: 前向是否做 lambda 非负 / 有限性硬检查。
+        global_mode: 全局层注意力分解方式："axial"（推荐，O(KT²+TK²)）或 "joint"。
+        track_dropout: 训练期按 (b, k) 随机将事件轨内容置为空轨先验的概率 [0, 1)。
     """
 
     d_model: int = 128
@@ -89,92 +164,18 @@ class ModelConfig:
     extended_dim: int = 0
     position_max_period: float = 10000.0
     check_lambda: bool = True
-    #: 场 token 是否**额外**加一条「以秒为基准」的位置编码（plan 04 §5 的残留问题）。
-    #:
-    #: 为什么必须有它：窗口网格把 τ 轴重新标定为**窗口等效 BPM**（`bpm_eff = 60/J(τ_start)`，
-    #: 见 `beatmorph/data/dataset.py` 的 `_window_grid`），即 τ 格 → 秒的换算因子
-    #: **逐窗口不同**；而音频帧的位置编码以**秒**为基准（`encode_audio`）。模型此前只拿到
-    #: τ **格下标**、拿不到 `J`，因此**无法把音频帧与场 token 对齐**（实测：音频帧轴置换只值
-    #: 0.6% 的 NLL，plan 07 §9-61③）。打开它 = 把 τ 格映射到窗口内的秒数（唯一实现处
-    #: `beatmorph/field/grid.py` 的 `tau_to_seconds`），使两条轴落在同一时间基上。
     seconds_position: bool = False
-    #: 是否把**与 τ 对齐的音频帧**直接注入场 token（`audio_align`）。
-    #:
-    #: 为什么需要：探针实测（`runs/_diag_audio_probe.py`）表明，按 τ→秒对齐取出 MERT 帧、
-    #: 用**线性**读出就能以 **val AUC 0.64** 预测「哪个 τ 切片有音符」（仅位置 0.54、随机 0.51）
-    #: ——信息在音频里；但模型的 `cond_audio_perm_delta ≈ 0` 说明**它一点没用上**（cross-attention
-    #: 这条路没学到对齐/没学出权重）。本开关绕开那条路：按 token 自己的秒数取音频帧与其差分，
-    #: 投影后**直接加**到 token 嵌入上（与 `beamtmorph/field` 的 τ→秒换算同源，见 `FieldGrid.tau_seconds`）。
     audio_align: bool = False
-    #: 条件里是否**真的给**判定线事件轨的内容（`track_input`）。
-    #:
-    #: 为什么需要这个开关（plan 07 §9-67）：e2e 的判定线事件轨是**从该曲真谱复制**来的，
-    #: 而人类谱的可读性做法（线在音符时刻闪现/变速）让这些轨本身就编码了音符时刻——
-    #: 实测「仅事件轨」的 (窗口,线) 组内 AUC 0.643，比音频（0.576）还高，且两者高度冗余
-    #: （联合 0.629 < 事件轨单独）。于是「从音乐出谱」这件事在**条件里**就被解决了大半，
-    #: 模型把依赖压在事件轨上（cond_track_zero 0.9-1.8）而音频边际掉到 ≈0。
-    #: 关掉它 = 只保留**线身份与位置编码**（模型仍然知道「哪条线、第几拍」），
-    #: 但拿不到任何运动/透明度/速度内容 ⇒ 内容只能来自音频。
     track_input: bool = True
-    #: 输入侧是否**真的看到**可见场（`visible_input`）。
-    #:
-    #: 为什么需要这个开关（plan 07 §9-66）：训练送进去的可见场永远是「随机 50% 的事件」，
-    #: 而推理（迭代并行解码）的**第一步**是「什么都还没确证」⇒ 可见场全 0、遮盖通道全 1。
-    #: 模型因此从未在「没有任何可见证据」的制度下训练过，而那个制度正是「只能靠音乐出谱」
-    #: 的制度。关掉它 = 把训练送进推理第一步的输入分布（可见场置 0、遮盖通道置 1），
-    #: 迫使落点只能来自音频 + 事件轨 + τ/线先验；损失与遮盖测度**一个字不改**
-    #: （事件项仍只监督被遮盖事件、仍按 1/r 重标定 ⇒ 仍是对全谱密度 MLE 的无偏估计）。
     visible_input: bool = True
-    #: 输出场是否**按遮盖通道置零**（lam <- lam * occlusion）。
-    #:
-    #: 为什么需要这个开关（plan 07 §9-74）：遮盖测度下的最优 λ 在**未被遮盖的格子上恒为 0**——
-    #: 事件项只监督被遮盖处，而积分项对任何非零强度都是纯成本。实测（`runs/_probe_mask_response.py`，
-    #: armH 的 8k 快照）：模型的 λ 质量有 **55.6% 落在未被遮盖 token 上**（被遮盖 token 只占 44.2%），
-    #: 即**与 token 数成正比、对遮盖毫无响应**；而在被遮盖 token 内部（= 真正被监督的子集），
-    #: 组内 τ AUC 只有 **0.5130**。把 λ 按遮盖置零是**与被监督集合逐格对齐**的硬约束，
-    #: 不引入任何新参数、也不改变损失语义（它只是把「最优解已知为 0 的那些格子」钉成 0）。
-    #: ⚠️ 推理时（生成制度）遮盖通道全 1 ⇒ 该乘法是恒等，不影响迭代解码的第一步；
-    #: 后续迭代步里仍未确证的格子仍为 1 ⇒ 只裁掉「已经确证」的地方，正是想要的语义。
     mask_lambda: bool = False
-    #: 输出头是否保留**输入直连 skip**（`cell_skip` / `cum_skip`）。
-    #:
-    #: 原设计理由（plan 04 §9-17）：补全任务需要一条从「输入结构」到输出的**短梯度路径**，
-    #: 否则优化会停在只学边际分布的盆地。但实测（`runs/_diag_anti.py`）在**真实任务**上它可能
-    #: 是反向的：对**被遮盖** token，skip 的输入是常数 `[0…0, 1…1]` ⇒ 它只能给一个**与 token
-    #: 无关**的空间先验，而实测该先验**与真实事件格反相关**（命中率 0.367 < 0.5），且 token 内
-    #: 空间分布的熵只有 **1.88 / 7.16 nats**（近似 one-hot）。关掉它 = 逼 p(x,s,c) 只能来自 trunk。
     head_skip: bool = True
-    #: 两条 skip 的**分开关**（plan 07 §9-68）：None = 跟随 `head_skip`（默认，向后兼容）。
-    #:
-    #: 为什么必须能分开：实测（`runs/_probe_tau_reward.py`）—— `head_skip=false` 之后模型对 τ 轴
-    #: **完全无感**（把输出的 τ 轴整体置换：`val_nll` Δ = −7e-6…+6e-5，四个不同臂都一样），
-    #: 而 `head_skip=true` 的老基线是 **+2.148**，两条轴的 x 置换都还在 +0.28…+0.44。
-    #: 也就是说：**拆掉 skip 换来了空间轴（命中率 0.367→0.75、val_ratio 0.9987→0.762），
-    #: 代价是把时间轴整个丢了**（skip 那条短路径曾经把「可见场在哪些 τ 上有证据」直接喂给 δ 分支，
-    #: 而可见事件与隐藏事件同处一片区域 ⇒ δ 天然带 τ 形状）。
-    #:
-    #: `cum_skip` 只作用于**标量 δ(τ)**（每 token 一个数），它给不出「与 token 无关的空间先验」
-    #: ——§9-62 指控的正是 `cell_skip` 那一侧（p(x,s,c) 的常数先验、命中率 0.367）。
-    #: 因此实验臂 = `head_skip=false` + `head_cum_skip=true`：**要回 τ，不要回空间捷径**。
     head_cell_skip: bool | None = None
     head_cum_skip: bool | None = None
-    #: 头的**无条件 τ 偏置**（plan 07 §9-77）。True ⇒ 在 `cum`（δ 分支）的 logits 上加一个
-    #: 形状 (t_bins,) 的**可学习**偏置，softplus **之前**相加。
-    #:
-    #: 为什么必须有这条路：实测（`runs/_probe_tau_layer_trace.py`，1 批 CPU）
-    #: 未训练模型 decode 输出沿 τ 的相对起伏是 **2.06**（架构能表达 τ），
-    #: 而训练后同一个量是 **0.00000** —— 三个 local 自注意力层把它压成「沿 τ 不变」。
-    #: 而 τ 位置编码只加在**输入** token 上、`head_skip=False` 时头只剩 decode 的输出
-    #: ⇒ **头没有任何别的 τ 通路**，于是「学一张语料 τ 表」在当前装配下不可达。
-    #: 那张表值多少：`runs/_probe_window_phase.py` 实测语料 τ 直方图在真实 val 上
-    #: （窗,线）组内 AUC = **0.9292**（模型 0.5009），而 §9-69 量到 τ 轴占常数基线的 42.46%。
-    #: 192 个参数、初始化为 0 ⇒ **开启时与关闭时逐位同构**，改动不改变既有语义。
-    #: ⚠️ 与 `head_cum_skip` 的区别：skip 是「从**输入特征**读」，偏置是「无视输入直接给先验」
-    #: ——前者在被遮盖 token 上输入恒为常数，后者不依赖输入。
     head_tau_bias: bool = False
-    #: 空间分支的同一件事：在 `cell` 的 logits 上加形状 (t_bins, cells) 的可学习偏置。
-    #: 语义 = 让头直接表达**无条件联合先验** p(τ, x, s, c)；条件调制仍全部来自解码器。
     head_cell_tau_bias: bool = False
+    global_mode: GlobalMode = "axial"
+    track_dropout: float = 0.0
 
     def __post_init__(self) -> None:
         if self.d_model % 2 != 0:
@@ -185,13 +186,13 @@ class ModelConfig:
             raise ValueError("n_layers 必须 >= 1")
         if self.window < 0 or self.global_period < 1:
             raise ValueError("window >= 0 且 global_period >= 1")
+        if self.global_mode not in {"axial", "joint"}:
+            raise ValueError(f"global_mode 必须是 'axial' 或 'joint'，得到 {self.global_mode!r}")
+        if not 0.0 <= float(self.track_dropout) < 1.0:
+            raise ValueError(f"track_dropout 必须落在 [0, 1)，得到 {self.track_dropout}")
 
     def layer_kinds(self) -> tuple[LayerKind, ...]:
-        """层类型排布：每 `global_period` 层一个全局层；最后**必须**是全局层。
-
-        「最后必须是全局层」不是审美：只有全局层能看到全部 K 条线的场
-        （RFC-0029 §2.4-4），它必须在输出头之前。
-        """
+        """层类型排布：每 `global_period` 层一个全局层；最后**必须**是全局层。"""
         kinds: list[LayerKind] = ["local"] * self.n_layers
         for index in range(self.global_period - 1, self.n_layers, self.global_period):
             kinds[index] = "global"
@@ -200,11 +201,7 @@ class ModelConfig:
 
 
 def sinusoidal_encoding(positions: Tensor, d_model: int, *, max_period: float) -> Tensor:
-    """正弦位置编码：positions 为任意形状（单位由调用方决定），输出 (... , d_model)。
-
-    音频轴传**秒**（由 frame_rate 派生），场轴传 tau 格下标（plan 04 §9-5 的残留问题，
-    v1 取格下标并在文档中标注）。
-    """
+    """正弦位置编码：positions 为任意形状（单位由调用方决定），输出 (... , d_model)。"""
     if d_model % 2 != 0:
         raise ValueError("d_model 必须为偶数")
     half = d_model // 2
@@ -218,58 +215,236 @@ def sinusoidal_encoding(positions: Tensor, d_model: int, *, max_period: float) -
     return torch.cat([torch.cos(arguments), torch.sin(arguments)], dim=-1)
 
 
-class AdaNorm(nn.Module):
-    """AdaLN：由条件（难度嵌入）产生 scale / shift，作用在 token 上。"""
+class _QKNormAttention(nn.Module):
+    """逐头 RMS QK-Norm + 可选 1D-RoPE + SDPA 注意力（兼容 nn.MultiheadAttention 签名）。"""
 
-    def __init__(self, d_model: int, cond_dim: int) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        *,
+        dropout: float = 0.0,
+        use_rope: bool = False,
+        max_period: float = 10000.0,
+    ) -> None:
         super().__init__()
-        self.proj = nn.Linear(cond_dim, 2 * d_model)
-        self.norm = nn.LayerNorm(d_model)
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = float(dropout)
+        self.use_rope = use_rope
+        self.max_period = float(max_period)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.q_norm = _RMSNorm(self.head_dim)
+        self.k_norm = _RMSNorm(self.head_dim)
 
-    def forward(self, tokens: Tensor, cond: Tensor) -> Tensor:
-        """tokens (B, L, d)，cond (B, cond_dim) -> (B, L, d)。"""
-        scale, shift = self.proj(cond).chunk(2, dim=-1)
-        # 显式标注：torch 的 nn.Module.__call__ 在 stub 里返回 Any（mypy strict 下必须落型）
+    def forward(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        *,
+        attn_mask: Tensor | None = None,
+        key_padding_mask: Tensor | None = None,
+        need_weights: bool = False,
+        q_pos: Tensor | None = None,
+        k_pos: Tensor | None = None,
+    ) -> tuple[Tensor, None]:
+        _ = need_weights
+        batch_size, q_len, _ = query.shape
+        k_len = int(key.shape[1])
+        q = self.q_proj(query).view(batch_size, q_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(key).view(batch_size, k_len, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(value).view(batch_size, k_len, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        if self.use_rope and q_pos is not None:
+            q = _apply_rope_tensor(q, q_pos, max_period=self.max_period)
+            pos_k = q_pos if k_pos is None else k_pos
+            k = _apply_rope_tensor(k, pos_k, max_period=self.max_period)
+
+        sdpa_mask: Tensor | None = None
+        all_masked_rows: Tensor | None = None
+        if attn_mask is not None or key_padding_mask is not None:
+            mask = torch.zeros(
+                (batch_size, 1, q_len, k_len),
+                dtype=q.dtype,
+                device=q.device,
+            )
+            if attn_mask is not None:
+                if attn_mask.dtype == torch.bool:
+                    add_m = torch.zeros_like(attn_mask, dtype=q.dtype).masked_fill(
+                        ~attn_mask, float("-inf")
+                    )
+                else:
+                    add_m = attn_mask.to(dtype=q.dtype)
+                if add_m.dim() == 2:
+                    mask = mask + add_m.unsqueeze(0).unsqueeze(0)
+                elif add_m.dim() == 3:
+                    mask = mask + add_m.unsqueeze(1)
+                else:
+                    mask = mask + add_m
+            if key_padding_mask is not None:
+                pad = key_padding_mask.to(dtype=torch.bool).reshape(batch_size, 1, 1, k_len)
+                mask = mask.masked_fill(pad, float("-inf"))
+            all_masked_rows = torch.isneginf(mask).all(dim=-1, keepdim=True)
+            if bool(all_masked_rows.any()):
+                first_unmask = torch.zeros(
+                    (batch_size, 1, q_len, k_len),
+                    dtype=torch.bool,
+                    device=q.device,
+                )
+                first_unmask[..., 0:1] = all_masked_rows
+                mask = mask.masked_fill(first_unmask, 0.0)
+            sdpa_mask = mask
+
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=sdpa_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+            is_causal=False,
+        )
+        if all_masked_rows is not None:
+            out = out.masked_fill(all_masked_rows, 0.0)
+        merged = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.d_model)
+        projected: Tensor = self.out_proj(merged)
+        return projected, None
+
+
+class AdaNorm(nn.Module):
+    """有界 AdaLN-Zero 前置调制：`RMSNorm(x) * (1 + 1.5*tanh(scale)) + shift`，并返回残差门值。"""
+
+    def __init__(
+        self,
+        d_model: int,
+        cond_dim: int,
+        *,
+        gate_init: float = _ADA_GATE_INIT,
+    ) -> None:
+        super().__init__()
+        self.norm = _RMSNorm(d_model)
+        self.proj = nn.Linear(cond_dim, 3 * d_model)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
+        self._gate_bias = float(math.atanh(max(-0.99, min(0.99, gate_init))))
+
+    def forward(self, tokens: Tensor, cond: Tensor) -> tuple[Tensor, Tensor]:
+        """tokens (B, L, d)，cond (B, cond_dim) -> (modulated (B, L, d), gate (B, 1, d))。"""
+        scale_raw, shift, gate_delta = self.proj(cond).chunk(3, dim=-1)
+        scale = 1.5 * torch.tanh(scale_raw)
         adapted: Tensor = self.norm(tokens) * (1.0 + scale.unsqueeze(1)) + shift.unsqueeze(1)
-        return adapted
+        gate: Tensor = torch.tanh(self._gate_bias + gate_delta).unsqueeze(1)
+        return adapted, gate
 
 
 class DecoderLayer(nn.Module):
-    """一层解码器：AdaLN -> 自注意力 -> 音频 cross-attention -> 轨道 cross-attention -> FFN。"""
+    """Peri-LN + 有界 AdaLN-Zero + QK-Norm 解码器层（支持 local / axial global / joint global）。"""
 
     def __init__(self, config: ModelConfig, kind: LayerKind) -> None:
         super().__init__()
         self.kind: LayerKind = kind
+        self.global_mode: GlobalMode = config.global_mode
         d_model = config.d_model
+        use_rope = kind == "local" or config.global_mode == "axial"
+
+        # 自注意力（τ 轴或联合轴）
         self.ada = AdaNorm(d_model, d_model)
-        self.self_attn = nn.MultiheadAttention(
+        self.self_attn = _QKNormAttention(
             d_model,
             config.n_heads,
             dropout=config.dropout,
-            batch_first=True,
+            use_rope=use_rope,
+            max_period=config.position_max_period,
         )
-        self.cross_audio = nn.MultiheadAttention(
+        self.norm_self = _RMSNorm(d_model)
+
+        # 全局轴向分解下的同刻跨线自注意力（RFC-0042 §2.A）
+        self.ada_line: AdaNorm | None = None
+        self.cross_line_attn: _QKNormAttention | None = None
+        self.norm_line: _RMSNorm | None = None
+        if kind == "global" and config.global_mode == "axial":
+            self.ada_line = AdaNorm(d_model, d_model)
+            self.cross_line_attn = _QKNormAttention(
+                d_model,
+                config.n_heads,
+                dropout=config.dropout,
+                use_rope=False,
+                max_period=config.position_max_period,
+            )
+            self.norm_line = _RMSNorm(d_model)
+
+        # 音频交叉注意力
+        self.pre_audio = _RMSNorm(d_model)
+        self.cross_audio = _QKNormAttention(
             d_model,
             config.n_heads,
             dropout=config.dropout,
-            batch_first=True,
+            use_rope=False,
+            max_period=config.position_max_period,
         )
-        self.cross_tracks = nn.MultiheadAttention(
+        self.norm_audio = _RMSNorm(d_model)
+        self.audio_gate = nn.Parameter(
+            torch.full((1, 1, d_model), math.atanh(_ADA_GATE_INIT), dtype=torch.float32)
+        )
+
+        # 事件轨交叉注意力
+        self.pre_tracks = _RMSNorm(d_model)
+        self.cross_tracks = _QKNormAttention(
             d_model,
             config.n_heads,
             dropout=config.dropout,
-            batch_first=True,
+            use_rope=False,
+            max_period=config.position_max_period,
         )
-        self.norm_self = nn.LayerNorm(d_model)
-        self.norm_audio = nn.LayerNorm(d_model)
-        self.norm_tracks = nn.LayerNorm(d_model)
-        self.norm_ffn = nn.LayerNorm(d_model)
+        self.norm_tracks = _RMSNorm(d_model)
+        self.tracks_gate = nn.Parameter(
+            torch.full((1, 1, d_model), math.atanh(_ADA_GATE_INIT), dtype=torch.float32)
+        )
+
+        # FFN（Peri-LN + 有界 AdaLN-Zero）
+        self.ada_ffn = AdaNorm(d_model, d_model)
+        self.norm_ffn = _RMSNorm(d_model)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, 4 * d_model),
             nn.GELU(),
             nn.Linear(4 * d_model, d_model),
             nn.Dropout(config.dropout),
         )
+
+    def _cross_and_ffn(
+        self,
+        tokens: Tensor,
+        cond: Tensor,
+        audio: Tensor,
+        tracks: Tensor,
+        *,
+        tracks_padding_mask: Tensor | None = None,
+    ) -> Tensor:
+        q_aud = self.pre_audio(tokens)
+        from_audio, _ = self.cross_audio(q_aud, audio, audio, need_weights=False)
+        tokens = tokens + torch.tanh(self.audio_gate).to(dtype=tokens.dtype) * self.norm_audio(
+            from_audio
+        )
+        q_trk = self.pre_tracks(tokens)
+        from_tracks, _ = self.cross_tracks(
+            q_trk,
+            tracks,
+            tracks,
+            key_padding_mask=tracks_padding_mask,
+            need_weights=False,
+        )
+        tokens = tokens + torch.tanh(self.tracks_gate).to(dtype=tokens.dtype) * self.norm_tracks(
+            from_tracks
+        )
+        ffn_in, ffn_gate = self.ada_ffn(tokens, cond)
+        ffn_out: Tensor = self.norm_ffn(self.ffn(ffn_in))
+        updated: Tensor = tokens + ffn_gate * ffn_out
+        return updated
 
     def forward(
         self,
@@ -280,9 +455,11 @@ class DecoderLayer(nn.Module):
         *,
         attn_mask: Tensor | None = None,
         key_padding_mask: Tensor | None = None,
+        tracks_padding_mask: Tensor | None = None,
+        tau_positions: Tensor | None = None,
     ) -> Tensor:
         """tokens (N, L, d)；cond (N, d)；audio (N, Ta, d)；tracks (N, Tl, d)。"""
-        prepared = self.ada(tokens, cond)
+        prepared, gate_self = self.ada(tokens, cond)
         attended, _ = self.self_attn(
             prepared,
             prepared,
@@ -290,31 +467,159 @@ class DecoderLayer(nn.Module):
             attn_mask=attn_mask,
             key_padding_mask=key_padding_mask,
             need_weights=False,
+            q_pos=tau_positions,
+            k_pos=tau_positions,
         )
-        tokens = self.norm_self(tokens + attended)
-        from_audio, _ = self.cross_audio(tokens, audio, audio, need_weights=False)
-        tokens = self.norm_audio(tokens + from_audio)
-        from_tracks, _ = self.cross_tracks(tokens, tracks, tracks, need_weights=False)
-        tokens = self.norm_tracks(tokens + from_tracks)
-        projected: Tensor = self.norm_ffn(tokens + self.ffn(tokens))
-        return projected
+        tokens = tokens + gate_self * self.norm_self(attended)
+        return self._cross_and_ffn(
+            tokens,
+            cond,
+            audio,
+            tracks,
+            tracks_padding_mask=tracks_padding_mask,
+        )
+
+    def forward_axial(
+        self,
+        tokens: Tensor,
+        cond: Tensor,
+        audio: Tensor,
+        tracks: Tensor,
+        *,
+        line_mask: Tensor,
+        tracks_padding_mask: Tensor | None = None,
+        tau_positions: Tensor | None = None,
+    ) -> Tensor:
+        """全局层轴向分解前向：tokens (B, K, T, d) -> (B, K, T, d)。"""
+        batch_size, n_lines, t_bins, d_model = tokens.shape
+        # 1. τ 轴全窗自注意力（逐线独立，O(K * T²)）
+        flat_t = tokens.reshape(batch_size * n_lines, t_bins, d_model)
+        cond_k = cond.repeat_interleave(n_lines, dim=0)
+        tau_pos = (
+            tau_positions.repeat_interleave(n_lines, dim=0)
+            if tau_positions is not None and tau_positions.dim() == 2
+            else tau_positions
+        )
+        pre_t, gate_t = self.ada(flat_t, cond_k)
+        att_t, _ = self.self_attn(
+            pre_t,
+            pre_t,
+            pre_t,
+            need_weights=False,
+            q_pos=tau_pos,
+            k_pos=tau_pos,
+        )
+        tokens = (flat_t + gate_t * self.norm_self(att_t)).reshape(
+            batch_size, n_lines, t_bins, d_model
+        )
+
+        # 2. 同刻跨线交叉注意力（O(T * K²)）
+        if (
+            self.cross_line_attn is not None
+            and self.ada_line is not None
+            and self.norm_line is not None
+        ):
+            flat_k = tokens.permute(0, 2, 1, 3).reshape(batch_size * t_bins, n_lines, d_model)
+            cond_t = cond.repeat_interleave(t_bins, dim=0)
+            kpm_line = (
+                (~line_mask)
+                .reshape(batch_size, 1, n_lines)
+                .expand(batch_size, t_bins, n_lines)
+                .reshape(batch_size * t_bins, n_lines)
+            )
+            pre_k, gate_k = self.ada_line(flat_k, cond_t)
+            att_k, _ = self.cross_line_attn(
+                pre_k,
+                pre_k,
+                pre_k,
+                key_padding_mask=kpm_line,
+                need_weights=False,
+            )
+            tokens = (
+                (flat_k + gate_k * self.norm_line(att_k))
+                .reshape(batch_size, t_bins, n_lines, d_model)
+                .permute(0, 2, 1, 3)
+            )
+
+        # 屏蔽 padding 线避免与 cross_audio/ffn 互相污染
+        tokens = tokens * line_mask.reshape(batch_size, n_lines, 1, 1).to(dtype=tokens.dtype)
+        # 3. 音频/全线事件轨交叉注意力 + FFN
+        flat_all = tokens.reshape(batch_size, n_lines * t_bins, d_model)
+        out_all = self._cross_and_ffn(
+            flat_all,
+            cond,
+            audio,
+            tracks,
+            tracks_padding_mask=tracks_padding_mask,
+        )
+        out = out_all.reshape(batch_size, n_lines, t_bins, d_model)
+        return out * line_mask.reshape(batch_size, n_lines, 1, 1).to(dtype=out.dtype)
+
+
+class _PhysicalTrackEncoder(nn.Module):
+    """基于派生常量的无奇点事件轨编码器（替代 LayerNorm(5) 除零奇点）。"""
+
+    def __init__(self, extended_dim: int, d_model: int) -> None:
+        super().__init__()
+        self.extended_dim = extended_dim
+        in_dim = 6 + extended_dim
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.norm = _RMSNorm(d_model)
+
+    def forward(self, tracks: Tensor) -> Tensor:
+        f = tracks.float()
+        move_x = torch.asinh(f[..., 0:1] / float(RPE_STAGE_HALF_WIDTH))
+        move_y = torch.asinh(f[..., 1:2] / float(RPE_STAGE_HALF_HEIGHT))
+        angle_rad = f[..., 2:3] * (math.pi / 180.0)
+        cos_r = torch.cos(angle_rad)
+        sin_r = torch.sin(angle_rad)
+        alpha = (f[..., 3:4] / float(RPE_ALPHA_MAX)).clamp(-2.0, 2.0)
+        speed = torch.asinh(f[..., 4:5] * 0.1)
+        parts = [move_x, move_y, cos_r, sin_r, alpha, speed]
+        if self.extended_dim > 0 and int(f.shape[-1]) > N_ORDINARY_TRACKS:
+            parts.append(torch.asinh(f[..., N_ORDINARY_TRACKS:]))
+        encoded_in = torch.cat(parts, dim=-1).to(dtype=tracks.dtype)
+        projected: Tensor = self.net(encoded_in)
+        normed: Tensor = self.norm(projected)
+        return normed
 
 
 class FieldTokenEmbedding(nn.Module):
-    """可见场 + 遮盖通道 + 位置 + line embedding -> (B, K, T, d)。"""
+    """平衡范数可见场 + 遮盖通道 + 拍内周期与相对位置 + line embedding -> (B, K, T, d)。"""
 
     def __init__(self, config: ModelConfig, grid: FieldGrid) -> None:
         super().__init__()
+        self.d_model = config.d_model
+        self.x_bins = grid.x_bins
+        self.sides = grid.sides
+        self.channels = grid.channels
         self.cells = grid.x_bins * grid.sides * grid.channels
         self.n_lines_embeddings = config.k_max
-        self.visible = nn.Linear(self.cells, config.d_model)
-        # 遮盖通道是**独立输入通路**（硬要求）：没有它模型无法区分「无 note」与「被遮盖」
-        self.occlusion = nn.Linear(self.cells, config.d_model)
+        self.subdivisions_per_beat = grid.subdivisions_per_beat
+        self.visible = nn.Linear(self.cells, config.d_model, bias=False)
+        self.vis_spatial_conv = nn.Conv1d(
+            grid.sides * grid.channels,
+            grid.sides * grid.channels,
+            kernel_size=5,
+            padding=2,
+            groups=grid.sides * grid.channels,
+            bias=False,
+        )
+        nn.init.zeros_(self.vis_spatial_conv.weight)
+        self.visible_norm = _RMSNorm(config.d_model)
+        self.occlusion = nn.Linear(self.cells, config.d_model, bias=False)
+        self.occlusion_norm = _RMSNorm(config.d_model)
         self.line_embedding = nn.Embedding(config.k_max, config.d_model)
-        self.norm = nn.LayerNorm(config.d_model)
+        # 拍内细分谐波（1/1, 1/2, 1/3, 1/4, 1/6, 1/8 拍）周期表征
+        self._phase_harmonics = (1.0, 2.0, 3.0, 4.0, 6.0, 8.0)
+        self.tau_phase_proj = nn.Linear(2 * len(self._phase_harmonics), config.d_model)
+        self.norm = _RMSNorm(config.d_model)
         self.max_period = config.position_max_period
         self.use_seconds_position: bool = bool(config.seconds_position)
-        #: 见 ModelConfig.visible_input：True = 看得见可见场（补全制度），False = 生成制度。
         self.blind: bool = not bool(config.visible_input)
 
     def forward(
@@ -326,13 +631,10 @@ class FieldTokenEmbedding(nn.Module):
         t_bins: int,
         device: torch.device,
         seconds: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        """state / occlusion 形状 (B, K, T, X, S, C) -> ((B, K, T, d), (B, K, T, 2 * cells))。
-
-        第二个返回值是**该 token 自身的输入特征**（可见场 + 遮盖通道，拼在通道轴上），
-        供输出头做**直连 skip**——见 `FieldHead` 的说明（补全任务里「输入的结构」必须是
-        一条短梯度路径，否则优化会停在只学边际分布的盆地里）。
-        """
+        tau_start_bins: Tensor | None = None,
+        need_features: bool = True,
+    ) -> tuple[Tensor, Tensor | None]:
+        """state / occlusion 形状 (B, K, T, X, S, C) -> ((B, K, T, d), (B, K, T, 2 * cells) | None)。"""
         if n_lines > self.n_lines_embeddings:
             raise ValueError(
                 f"K={n_lines} 超过 line embedding 容量 k_max={self.n_lines_embeddings}"
@@ -344,59 +646,73 @@ class FieldTokenEmbedding(nn.Module):
             dtype=state.dtype,
         )
         if self.blind:
-            # 生成制度（plan 07 §9-66）：可见场全 0、遮盖通道全 1 —— 迭代解码第一步的输入。
             flattened = torch.zeros_like(flattened)
             occlusion_flat = torch.ones_like(occlusion_flat)
-        tokens = self.visible(flattened) + self.occlusion(occlusion_flat)
+
+        # 平衡可见场与遮盖通道范数（消除 134× 输入失衡，保留对可见态与遮盖态梯度）
+        vis_in = torch.log1p(flattened.clamp_min(0.0))
+        vis_grid = (
+            vis_in.reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides * self.channels)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        vis_spatial = self.vis_spatial_conv(vis_grid).transpose(1, 2).reshape_as(vis_in)
+        vis_tok = self.visible_norm(self.visible(vis_in + 0.5 * vis_spatial))
+
+        occ_scale = 1.0 / math.sqrt(float(max(1, self.cells)))
+        occ_tok = self.occlusion_norm(self.occlusion(occlusion_flat * occ_scale))
+        tokens = vis_tok + occ_tok
+
         positions = torch.arange(t_bins, dtype=torch.float32, device=device)
         tokens = tokens + sinusoidal_encoding(
             positions,
-            self.norm.normalized_shape[0],
+            self.d_model,
             max_period=self.max_period,
         ).reshape(1, 1, t_bins, -1)
+
+        # 拍内细分周期嵌入（周期由 grid.subdivisions_per_beat 派生）
+        if tau_start_bins is None:
+            tau_global = positions.unsqueeze(0).expand(batch_size, -1)
+        else:
+            tau_global = positions.unsqueeze(0) + tau_start_bins.to(
+                dtype=torch.float32, device=device
+            ).unsqueeze(1)
+        phase = (2.0 * math.pi / float(self.subdivisions_per_beat)) * tau_global.unsqueeze(-1)
+        harmonics = torch.tensor(self._phase_harmonics, dtype=torch.float32, device=device)
+        angles = phase * harmonics
+        phase_features = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(
+            dtype=tokens.dtype
+        )
+        tokens = tokens + self.tau_phase_proj(phase_features).unsqueeze(1)
+
         if seconds is not None:
-            # 与音频帧**同一时间基**（秒）的位置编码：音频轴走 encode_audio 的秒编码，
-            # 场轴此前只有 τ 格下标 ⇒ 两条轴相差一个逐窗口不同的因子 J(τ_start)。
             tokens = tokens + sinusoidal_encoding(
                 seconds.to(dtype=torch.float32).reshape(-1),
-                self.norm.normalized_shape[0],
+                self.d_model,
                 max_period=self.max_period,
             ).reshape(1, 1, t_bins, -1)
         line_ids = torch.arange(n_lines, device=device)
         tokens = tokens + self.line_embedding(line_ids).reshape(1, n_lines, 1, -1)
-        features = torch.cat([flattened, occlusion_flat], dim=-1)
-        return self.norm(tokens), features
+        features = torch.cat([flattened, occlusion_flat], dim=-1) if need_features else None
+        normed: Tensor = self.norm(tokens)
+        return normed, features
 
 
 def _mask_log_values(values: Tensor, keep: Tensor) -> Tensor:
-    """把 log 域的值在 keep=False 处置为 -inf（= log 域的「乘以 0」）。
-
-    为什么不能用乘法：log 域里 `0 * -inf = nan`，而这里的 0 恰恰来自掩码。
-    选择（masked_fill）在反向只把梯度限制在 keep=True 的位置。
-
-    掩码维度按 `losses.apply_line_mask_batched` 的同一口径**右对齐**
-    （(B, K) -> (B, K, 1, 1, 1, 1)），否则 `masked_fill` 会把它对到最后两个轴上。
-    """
+    """把 log 域的值在 keep=False 处置为 -inf（= log 域的「乘以 0」）。"""
     if keep.dim() < values.dim():
         keep = keep.reshape(*keep.shape, *([1] * (values.dim() - keep.dim())))
     return values.masked_fill(~keep, float("-inf"))
 
 
 class FieldHead(nn.Module):
-    """强度场输出头：lambda >= 0（因子化 -> int lambda 精确；直接 -> softplus）。
-
-    **直连 skip（本模块的实测结论，plan 04 §9-17）**：输出头除了读解码器输出，还直接读
-    该 token 自身的输入特征（可见场 + 遮盖通道）。没有这条短路径时，联合训练会停在
-    「只学边际分布」的盆地：实测在「把可见位置复制到输出」这一最小任务上，全参训练
-    800 步仍停在边际解（348.4，下界 150.2），而**冻结解码器只训头部与输入投影**立刻到达
-    150.2——说明表达力够、优化路径不够。补上 skip 后该任务可直接从零学会。
-    """
+    """fp32 强度场输出头：结构化条件分解 p(s) * p(c|s) * p(x|s,c)（RFC-0044 §2.A）。"""
 
     def __init__(self, config: ModelConfig, grid: FieldGrid) -> None:
         super().__init__()
         self.mode: HeadMode = config.head
+        self.d_model = config.d_model
         self.use_skip: bool = bool(config.head_skip)
-        #: 分开关（None = 跟随 head_skip）；见 ModelConfig.head_cell_skip 的说明。
         self.use_cell_skip: bool = (
             self.use_skip if config.head_cell_skip is None else bool(config.head_cell_skip)
         )
@@ -408,7 +724,6 @@ class FieldHead(nn.Module):
         self.channels = grid.channels
         self.cells = grid.x_bins * grid.sides * grid.channels
         self.t_bins = grid.t_bins
-        #: 两条无条件 τ 偏置（plan 07 §9-77）。None = 关闭（**不注册参数** ⇒ 旧 checkpoint 逐位兼容）。
         enabled = config.head == "factorized"
         self.tau_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros(self.t_bins)) if enabled and config.head_tau_bias else None
@@ -418,9 +733,23 @@ class FieldHead(nn.Module):
             if enabled and config.head_cell_tau_bias
             else None
         )
+        sc_channels = self.sides * self.channels
         if config.head == "factorized":
             self.cum_head = nn.Linear(config.d_model, 1)
-            self.cell_head = nn.Linear(config.d_model, self.cells)
+            nn.init.normal_(self.cum_head.weight, mean=0.0, std=0.02)
+            nn.init.constant_(self.cum_head.bias, _SPARSE_RATE_PRIOR_BIAS)
+            self.side_head = nn.Linear(config.d_model, self.sides)
+            self.chan_head = nn.Linear(config.d_model + self.sides, self.channels)
+            self.x_head = nn.Linear(config.d_model, self.cells)
+            self.x_conv1 = nn.Conv1d(
+                sc_channels, sc_channels, kernel_size=5, padding=2, groups=sc_channels
+            )
+            self.x_conv2 = nn.Conv1d(
+                sc_channels, sc_channels, kernel_size=5, padding=2, groups=sc_channels
+            )
+            nn.init.zeros_(self.x_conv2.weight)
+            if self.x_conv2.bias is not None:
+                nn.init.zeros_(self.x_conv2.bias)
         else:
             self.rate_head = nn.Linear(config.d_model, self.cells)
         self.cum_skip = nn.Linear(2 * self.cells, 1)
@@ -435,129 +764,141 @@ class FieldHead(nn.Module):
         range_mask: Tensor,
         input_features: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
-        """tokens (B, K, T, d) -> (lam, cum, cell_prob, log_lam)。
-
-        `log_lam` 是 `log λ` 的**对数域实现**（见 `field.integrate.factorized_log_lambda`）：
-        事件项 `-n·log λ` 必须走它，否则 λ 下溢时反向的 `1/λ` 会溢出成 inf/nan
-        （plan 07 §9-84）。`lam` 本身**不变**（积分项、合法性断言、val 读数仍用它）。
-        """
+        """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam)。"""
         batch_size, n_lines, t_bins, _ = tokens.shape
-        if self.mode == "factorized":
-            delta_logits = self.cum_head(tokens).squeeze(-1)
-            cell_logits = self.cell_head(tokens)
-            if input_features is not None and self.use_cum_skip:
-                delta_logits = delta_logits + self.cum_skip(input_features).squeeze(-1)
-            if input_features is not None and self.use_cell_skip:
-                cell_logits = cell_logits + self.cell_skip(input_features)
-            # 无条件 τ 偏置：**绕开**「τ 位置只存在于输入 token、被 local 层平均掉」这条断链。
-            # 加在 softplus/softmax **之前** ⇒ 它直接决定 ΔΛ(t) 与 p(τ,·) 的形状。
-            if self.tau_bias is not None:
-                delta_logits = delta_logits + self.tau_bias.reshape(1, 1, self.t_bins)
-            if self.cell_tau_bias is not None:
-                cell_logits = cell_logits + self.cell_tau_bias.reshape(
-                    1, 1, self.t_bins, self.cells
+        device_type = tokens.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            h = tokens.float()
+            feats_f = None if input_features is None else input_features.float()
+            if self.mode == "factorized":
+                delta_logits = self.cum_head(h).squeeze(-1)
+                if feats_f is not None and self.use_cum_skip:
+                    delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
+                if self.tau_bias is not None:
+                    delta_logits = delta_logits + self.tau_bias.float().reshape(1, 1, self.t_bins)
+                delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
+                delta = F.softplus(delta_logits)
+
+                # 自回归条件结构分解: log p(s, c, x | h) = log p(s|h) + log p(c|s,h) + log p(x|s,c,h)
+                side_logits = _softcap(self.side_head(h), _HEAD_LOGIT_SOFTCAP)
+                log_p_side = F.log_softmax(side_logits, dim=-1)  # (B, K, T, S)
+
+                side_eye = torch.eye(self.sides, dtype=torch.float32, device=h.device)
+                h_sc = h.unsqueeze(-2).expand(batch_size, n_lines, t_bins, self.sides, self.d_model)
+                s_sc = side_eye.reshape(1, 1, 1, self.sides, self.sides).expand(
+                    batch_size, n_lines, t_bins, -1, -1
                 )
-            delta = F.softplus(delta_logits)
-            probability = torch.softmax(cell_logits, dim=-1).reshape(
-                batch_size,
-                n_lines,
-                t_bins,
-                self.x_bins,
-                self.sides,
-                self.channels,
-            )
-            lam = factorized_lambda(delta, probability, grid)
-            # 对数域孪生式：**同一个** λ 的 log，但不经过会下溢的乘积，
-            # 反向里也不再出现 1/λ（plan 07 §9-84）。
-            log_probability = torch.log_softmax(cell_logits, dim=-1).reshape(
-                batch_size,
-                n_lines,
-                t_bins,
-                self.x_bins,
-                self.sides,
-                self.channels,
-            )
-            log_lam = factorized_log_lambda(
-                log_softplus_lambda(delta_logits), log_probability, grid, ref=log_probability
-            )
-            cum: Tensor | None = cumulative_lambda_batched(lam, grid)
-        else:
-            raw = self.rate_head(tokens)
-            if input_features is not None and self.use_cell_skip:
-                raw = raw + self.cell_skip(input_features)
-            rate = F.softplus(raw).reshape(
-                batch_size,
-                n_lines,
-                t_bins,
-                self.x_bins,
-                self.sides,
-                self.channels,
-            )
-            lam = rate
-            log_lam = log_softplus_lambda(raw).reshape(
-                batch_size,
-                n_lines,
-                t_bins,
-                self.x_bins,
-                self.sides,
-                self.channels,
-            )
-            probability = None
-            cum = None
-        lam = lam * range_mask.reshape(1, 1, 1, -1, 1, 1).to(dtype=lam.dtype)
-        lam = apply_line_mask_batched(lam, line_mask)
-        # log 域的「乘以 0」= 置 -inf（**必须选择而不是相乘**：0 * -inf = nan）。
-        log_lam = _mask_log_values(log_lam, range_mask.reshape(1, 1, 1, -1, 1, 1))
-        log_lam = _mask_log_values(log_lam, line_mask)
+                chan_logits = _softcap(
+                    self.chan_head(torch.cat([h_sc, s_sc], dim=-1)),
+                    _HEAD_LOGIT_SOFTCAP,
+                )
+                log_p_chan = F.log_softmax(chan_logits, dim=-1)  # (B, K, T, S, C)
+
+                x_raw = (
+                    self.x_head(h)
+                    .reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides * self.channels)
+                    .transpose(1, 2)
+                    .contiguous()
+                )
+                x_refined = x_raw + self.x_conv2(F.silu(self.x_conv1(x_raw)))
+                x_logits = _softcap(
+                    x_refined.transpose(1, 2).reshape(
+                        batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                    ),
+                    _HEAD_LOGIT_SOFTCAP,
+                )
+                log_p_x = F.log_softmax(x_logits, dim=3)  # (B, K, T, X, S, C)
+
+                cell_logits = (
+                    log_p_side.unsqueeze(3).unsqueeze(-1) + log_p_chan.unsqueeze(3) + log_p_x
+                ).reshape(batch_size, n_lines, t_bins, self.cells)
+                if feats_f is not None and self.use_cell_skip:
+                    cell_logits = cell_logits + self.cell_skip(feats_f)
+                if self.cell_tau_bias is not None:
+                    cell_logits = cell_logits + self.cell_tau_bias.float().reshape(
+                        1, 1, self.t_bins, self.cells
+                    )
+
+                probability = torch.softmax(cell_logits, dim=-1).reshape(
+                    batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                )
+                log_probability = F.log_softmax(cell_logits, dim=-1).reshape(
+                    batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                )
+                lam = factorized_lambda(delta, probability, grid)
+                log_lam = factorized_log_lambda(
+                    log_softplus_lambda(delta_logits),
+                    log_probability,
+                    grid,
+                    ref=log_probability,
+                )
+                cum: Tensor | None = cumulative_lambda_batched(lam, grid)
+            else:
+                raw = self.rate_head(h)
+                if feats_f is not None and self.use_cell_skip:
+                    raw = raw + self.cell_skip(feats_f)
+                rate = F.softplus(raw).reshape(
+                    batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                )
+                lam = rate
+                log_lam = log_softplus_lambda(raw).reshape(
+                    batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                )
+                probability = None
+                cum = None
+            lam = lam * range_mask.reshape(1, 1, 1, -1, 1, 1).to(dtype=lam.dtype)
+            lam = apply_line_mask_batched(lam, line_mask)
+            log_lam = _mask_log_values(log_lam, range_mask.reshape(1, 1, 1, -1, 1, 1))
+            log_lam = _mask_log_values(log_lam, line_mask)
         return lam, cum, probability, log_lam
 
 
 class MaskedFieldModel(nn.Module):
-    """掩码补全强度场模型（Plan 04 主线 B2）。"""
+    """掩码补全强度场模型（Plan 04 主线 + RFC-0042/0044 稳定主干）。"""
 
     def __init__(self, config: ModelConfig, grid: FieldGrid) -> None:
         super().__init__()
         self.config = config
         self.grid = grid
         d_model = config.d_model
-        self.audio_norm = nn.LayerNorm(config.audio_dim)
+        self.audio_norm = _RMSNorm(config.audio_dim)
         self.audio_proj = nn.Linear(config.audio_dim, d_model)
-        track_dim = N_ORDINARY_TRACKS + (config.extended_dim if config.extended_dim > 0 else 0)
-        self.track_norm = nn.LayerNorm(track_dim)
-        self.track_proj = nn.Linear(track_dim, d_model)
+        self.track_encoder = _PhysicalTrackEncoder(
+            config.extended_dim if config.extended_dim > 0 else 0,
+            d_model,
+        )
+        self.null_track_token: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(1, 1, 1, d_model)) if config.track_dropout > 0.0 else None
+        )
         self.difficulty_proj = nn.Sequential(
             nn.Linear(d_model, d_model),
-            nn.GELU(),
+            nn.SiLU(),
             nn.Linear(d_model, d_model),
         )
+        self.difficulty_norm = _RMSNorm(d_model)
         self.embedding = FieldTokenEmbedding(config, grid)
         self.layers = nn.ModuleList(
             [DecoderLayer(config, kind) for kind in config.layer_kinds()],
         )
+        self.final_norm = _RMSNorm(d_model)
         self.head = FieldHead(config, grid)
-        #: 时间对齐音频的直连通道（`audio_align`）：输入 = [帧, 帧差分] ⇒ d_model。
         self.audio_align_proj: nn.Linear | None = (
             nn.Linear(2 * config.audio_dim, config.d_model) if config.audio_align else None
         )
         self._band_cache: dict[tuple[int, int, torch.device, torch.dtype], Tensor] = {}
-        #: 空间 softmax 的**熵正则权重**（0 = 关闭）。由训练器从 `optim.cell_entropy_weight` 注入。
-        #:
-        #: 为什么需要：实测（`runs/_diag_flat.py`）把模型自己的输出**在 token 内摊平**后
-        #: `val_ratio` 从 **0.8867 → 0.7351**（只摊平 x 轴 → **0.6697**）⇒ 它那套又尖又错的
-        #: `(x,s,c)` 分布**比均匀还差**，代价约 0.19–0.28 nats/line，比其它任何效应大两个数量级。
-        #: 惩罚项与事件项**同结构**：`w · (1/r) · Σ_被遮盖 n · H(p_token) / D`（H 为 token 内
-        #: 空间分布的熵，D = max(E_total,1)），因此 `w` 与 `−log λ` 同量纲、可直接比较。
         self.cell_entropy_weight: float = 0.0
+        #: 前向内部计算的默认损失归一化口径；训练器可覆写为 "measure"。
+        self.loss_reduction: Reduction = "per_event"
 
     # ── 条件分支 ────────────────────────────────────────────────
     def difficulty_embedding(self, difficulty: Tensor) -> Tensor:
-        """定数 difficulty -> (B, d)；v1 用单位尺度正弦编码（**不做统计归一化**）。"""
+        """定数 difficulty -> (B, d)（经 _RMSNorm 稳幅）。"""
         encoded = sinusoidal_encoding(
             difficulty.to(dtype=torch.float32),
             self.config.d_model,
             max_period=self.config.position_max_period,
         )
-        embedded: Tensor = self.difficulty_proj(encoded)
+        embedded: Tensor = self.difficulty_norm(self.difficulty_proj(encoded))
         return embedded
 
     def _aligned_frame_index(
@@ -566,13 +907,7 @@ class MaskedFieldModel(nn.Module):
         grid: FieldGrid,
         device: torch.device,
     ) -> Tensor:
-        """(T,) 每个 τ 格对应的**本窗音频帧下标**（τ→秒只走 `FieldGrid.tau_seconds`）。
-
-        这是「音频帧轴」与「τ 轴」之间**唯一**的换算处；它的正确性直接决定 `audio_align`
-        注入的是不是「该时刻的音乐」。独立成方法是为了让它可被契约测试直接钉住
-        （`tests/unit/generation/test_audio_alignment.py`）——此前它埋在 `_aligned_audio`
-        里，错到「逐窗口差一个 BPM 因子」也没有任何断言拦得住。
-        """
+        """(T,) 每个 τ 格对应的**本窗音频帧下标**（τ→秒只走 `FieldGrid.tau_seconds`）。"""
         seconds = self._field_seconds(grid, device=device).to(dtype=torch.float32)
         n_frames = max(1, int(batch.audio_emb.shape[1]))
         return torch.clamp(
@@ -582,41 +917,20 @@ class MaskedFieldModel(nn.Module):
         )
 
     def _aligned_audio(self, batch: FieldBatch, grid: FieldGrid, device: torch.device) -> Tensor:
-        """(B, 1, T, d)：把**该 τ 切片对应时刻**的音频帧（及其差分）投影进 token 空间。
-
-        帧下标由 `_aligned_frame_index` 给出（τ→秒的唯一实现处是 `FieldGrid.tau_seconds`），
-        生成侧不重写换算。
-        """
-        audio = self.audio_norm(batch.audio_emb)  # (B, Ta, D)
+        """(B, 1, T, d)：把**该 τ 切片对应时刻**的音频帧（及其差分）投影进 token 空间。"""
+        audio = self.audio_norm(batch.audio_emb)
         n_frames = int(audio.shape[1])
         frame = self._aligned_frame_index(batch, grid, device)
         previous = torch.clamp(frame - 1, 0, n_frames - 1)
-        current = audio[:, frame]  # (B, T, D)
+        current = audio[:, frame]
         delta = current - audio[:, previous]
         features = torch.cat([current, delta], dim=-1)
-        assert self.audio_align_proj is not None  # 由调用方保证
+        assert self.audio_align_proj is not None
         projected: Tensor = self.audio_align_proj(features)
         return projected.to(dtype=current.dtype).unsqueeze(1)
 
     def _field_seconds(self, grid: FieldGrid, *, device: torch.device) -> Tensor:
-        """窗口局部 τ 格 -> **窗口内秒数**（τ→秒换算的唯一实现处是 `beatmorph/field/grid.py`）。
-
-        窗口网格的 `bpm_points` 是单段等效 BPM（`bpm_eff = 60/J(τ_start)`），因此这里的
-        秒数正好落在与 `encode_audio` 相同的窗口相对时间基上。
-
-        ⚠️ **这里刻意不做缓存**（plan 07 §9-64 的实测缺陷，代价一条 note 都不能再犯）：
-        `tau_seconds()` 由 `(t_bins, bpm_points)` 完全决定，而窗口网格的 **`bpm_eff` 逐窗口
-        不同**、`t_bins` 却是全库常数（`data.t_window`）。历史实现按 `(t_bins, device)` 缓存，
-        于是这张表在**第一次前向时被冻结**成「第一个窗口的 BPM」：此后每个窗口的 τ→秒 都被
-        同一个**逐窗口变化**的因子缩放（真实 train split 实测：冻结口径 301.5 BPM vs val 的
-        bpm_eff 中位 162 ⇒ 中位 0.54×、100% 的窗口错位，最快的窗口整段 clamp 到末帧），
-        `audio_align` 注入的音频因此**不在该 token 的时刻上**（实测对该通路的任何干预都不
-        改变损失：置零 Δ = +2e-6 nats/line）；同一张表也冻结了 `seconds_position` 的秒轴。
-
-        直接把缓存删掉是**修根因**而不是修键：每次前向只调用 1-2 次（逐批，不是逐 token），
-        `tau_seconds()` 是 192 元素级的 numpy 运算 ⇒ 开销在噪声里；而「时间基」这种东西
-        一旦有缓存，键里就必须重新表达一次 `field/` 已经拥有的换算语义（红线 7 的边界）。
-        """
+        """窗口局部 τ 格 -> **窗口内秒数**（不缓存，严防跨窗口错位）。"""
         return torch.as_tensor(grid.tau_seconds(), dtype=torch.float32, device=device)
 
     def encode_audio(self, batch: FieldBatch) -> Tensor:
@@ -636,7 +950,7 @@ class MaskedFieldModel(nn.Module):
         return positioned
 
     def encode_tracks(self, batch: FieldBatch) -> Tensor:
-        """(B, K, T_line, F) -> (B, K*T_line, d)（普通轨 5 条 + 可选 extended）。"""
+        """(B, K, T_line, F) -> (B, K*T_line, d)（无奇点物理编码 + 可选模态 Dropout）。"""
         tracks = batch.line_tracks
         if self.config.extended_dim > 0:
             if batch.extended_tracks is None:
@@ -652,11 +966,20 @@ class MaskedFieldModel(nn.Module):
                 "batch 提供了 extended_tracks 但配置 extended_dim == 0（拒绝静默丢弃）"
             )
         batch_size, n_lines, t_line, _ = tracks.shape
-        projected = self.track_proj(self.track_norm(tracks))
+        projected = self.track_encoder(tracks)
         if not self.config.track_input:
-            # 只留「哪条线、第几拍」：位置编码与 line embedding 仍在下面加上，
-            # 因此模型保有线身份与时间轴，但拿不到运动/透明度/速度的内容（plan 07 §9-67）。
             projected = torch.zeros_like(projected)
+        elif (
+            self.training and self.config.track_dropout > 0.0 and self.null_track_token is not None
+        ):
+            keep = torch.rand(batch_size, n_lines, 1, 1, device=tracks.device) >= float(
+                self.config.track_dropout
+            )
+            projected = torch.where(
+                keep,
+                projected,
+                self.null_track_token.to(dtype=projected.dtype).expand_as(projected),
+            )
         positions = torch.arange(t_line, dtype=torch.float32, device=tracks.device)
         projected = projected + sinusoidal_encoding(
             positions,
@@ -670,7 +993,7 @@ class MaskedFieldModel(nn.Module):
 
     # ── 自注意力的两种作用域 ─────────────────────────────────────
     def band_mask(self, t_bins: int, *, device: torch.device, dtype: torch.dtype) -> Tensor | None:
-        """滑动窗口掩码 (T, T) bool（True = 可见）；window < 0 或覆盖全长时为 None（全可见）。"""
+        """滑动窗口**加性对数掩码** `(T, T)`（窗内 `0.0`，窗外 `-inf`）；全可见返回 `None`。"""
         window = self.config.window
         if window < 0 or 2 * window + 1 >= t_bins:
             return None
@@ -679,44 +1002,84 @@ class MaskedFieldModel(nn.Module):
         if cached is None:
             index = torch.arange(t_bins, device=device)
             distance = (index.reshape(-1, 1) - index.reshape(1, -1)).abs()
-            cached = (distance <= window).to(dtype=dtype)
+            cached = torch.zeros((t_bins, t_bins), dtype=dtype, device=device).masked_fill(
+                distance > window,
+                float("-inf"),
+            )
             self._band_cache[key] = cached
         return cached
 
     def decode(self, batch: FieldBatch, tokens: Tensor) -> Tensor:
-        """把 (B, K, T, d) 过完整解码器栈（局部 / 全局层交替，见 ModelConfig.layer_kinds）。"""
+        """把 (B, K, T, d) 过完整解码器栈（局部 / 全局层交替）与终层 norm。"""
         batch_size, n_lines, t_bins, d_model = tokens.shape
         cond = self.difficulty_embedding(batch.difficulty)
         audio = self.encode_audio(batch)
         tracks = self.encode_tracks(batch)
         line_mask = batch.line_mask_bool()
-        # 局部层的**本线轨**（RFC-0032）：encode_tracks 把 K 条线拍平成一条
-        # `K * T_line` 的序列——它的**序列维里已经含判定线轴**，因此**不能**再按线
-        # repeat_interleave：那会让每条线的 token 都 attend 全部 K 条线的事件轨，
-        # 代价是 `K^2 * T * T_line` 的 K/V（实测占 K=20 时 2.4x 的峰值显存，且显存随
-        # K 二次增长；换成 SDPA 的 mem_efficient 核只省 8%，因为重复发生在注意力之前）。
-        # reshape 之后每条线只拿到自己的 `T_line` 个轨 token，局部层的显存回到
-        # O(K * T * T_line)。**跨线信息仍由全局层提供**（下面的 else 分支用未拆分的
-        # `tracks` 作 K/V，正是 RFC-0029 §2.4-4 说的「全局层同时看到全部 K 条线」）。
         t_line = int(tracks.shape[1]) // n_lines
         own_tracks = tracks.reshape(batch_size, n_lines, t_line, d_model).reshape(
             batch_size * n_lines, t_line, d_model
         )
+        tracks_kpm = (
+            (~line_mask)
+            .reshape(batch_size, n_lines, 1)
+            .expand(batch_size, n_lines, t_line)
+            .reshape(batch_size, n_lines * t_line)
+        )
+        tau_pos = torch.arange(t_bins, dtype=torch.float32, device=tokens.device)
+        cond_k = cond.repeat_interleave(n_lines, dim=0)
+        audio_k = audio.repeat_interleave(n_lines, dim=0)
+        use_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and batch_size * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
+        )
         for module in self.layers:
-            # ModuleList 的元素静态类型是 Module；narrow 之后才能直接调用（mypy strict）
             assert isinstance(module, DecoderLayer)
             if module.kind == "local":
-                flat = tokens.reshape(batch_size * n_lines, t_bins, d_model)
-                local = module(
-                    flat,
-                    cond.repeat_interleave(n_lines, dim=0),
-                    audio.repeat_interleave(n_lines, dim=0),
-                    own_tracks,
-                    attn_mask=self.band_mask(t_bins, device=flat.device, dtype=flat.dtype),
+                attn_mask = self.band_mask(t_bins, device=tokens.device, dtype=tokens.dtype)
+
+                def _run_local(
+                    tok: Tensor,
+                    *,
+                    _mod: DecoderLayer = module,
+                    _attn_mask: Tensor | None = attn_mask,
+                ) -> Tensor:
+                    flat_in = tok.reshape(batch_size * n_lines, t_bins, d_model)
+                    out: Tensor = _mod(
+                        flat_in,
+                        cond_k,
+                        audio_k,
+                        own_tracks,
+                        attn_mask=_attn_mask,
+                        tau_positions=tau_pos,
+                    )
+                    return out.reshape(batch_size, n_lines, t_bins, d_model)
+
+                tokens = (
+                    _activation_checkpoint(_run_local, tokens, use_reentrant=False)
+                    if use_ckpt
+                    else _run_local(tokens)
                 )
-                tokens = local.reshape(batch_size, n_lines, t_bins, d_model)
+            elif self.config.global_mode == "axial":
+
+                def _run_axial(tok: Tensor, *, _mod: DecoderLayer = module) -> Tensor:
+                    return _mod.forward_axial(
+                        tok,
+                        cond,
+                        audio,
+                        tracks,
+                        line_mask=line_mask,
+                        tracks_padding_mask=tracks_kpm,
+                        tau_positions=tau_pos,
+                    )
+
+                tokens = (
+                    _activation_checkpoint(_run_axial, tokens, use_reentrant=False)
+                    if use_ckpt
+                    else _run_axial(tokens)
+                )
             else:
-                flat = tokens.reshape(batch_size, n_lines * t_bins, d_model)
                 padding = (
                     (~line_mask)
                     .reshape(batch_size, n_lines, 1)
@@ -725,17 +1088,33 @@ class MaskedFieldModel(nn.Module):
                         n_lines,
                         t_bins,
                     )
+                    .reshape(batch_size, n_lines * t_bins)
                 )
-                global_out = module(
-                    flat,
-                    cond,
-                    audio,
-                    tracks,
-                    key_padding_mask=padding.reshape(batch_size, n_lines * t_bins),
+
+                def _run_joint(
+                    tok: Tensor,
+                    *,
+                    _mod: DecoderLayer = module,
+                    _padding: Tensor = padding,
+                ) -> Tensor:
+                    flat_in = tok.reshape(batch_size, n_lines * t_bins, d_model)
+                    out: Tensor = _mod(
+                        flat_in,
+                        cond,
+                        audio,
+                        tracks,
+                        key_padding_mask=_padding,
+                        tracks_padding_mask=tracks_kpm,
+                    )
+                    return out.reshape(batch_size, n_lines, t_bins, d_model)
+
+                tokens = (
+                    _activation_checkpoint(_run_joint, tokens, use_reentrant=False)
+                    if use_ckpt
+                    else _run_joint(tokens)
                 )
-                tokens = global_out.reshape(batch_size, n_lines, t_bins, d_model)
-        decoded: Tensor = tokens
-        return decoded
+        normalized: Tensor = self.final_norm(tokens)
+        return normalized
 
     # ── 前向 ───────────────────────────────────────────────────
     def forward_state(
@@ -746,29 +1125,53 @@ class MaskedFieldModel(nn.Module):
         *,
         compute_loss: bool = False,
     ) -> FieldOutput:
-        """用**任意**可见场状态前向（迭代并行解码的中间状态走这里）。
-
-        Args:
-            batch: 条件与网格（counts 可有可无；有则用于损失）。
-            state: (B, K, T, X, S, C) 当前可见场（桶内计数或已确证的强度）。
-            occlusion: (B, K, T, X, S, C) bool，True = 仍被遮盖。
-            compute_loss: 是否计算训练损失（需要 batch.counts）。
-        """
+        """用**任意**可见场状态前向（迭代并行解码的中间状态走这里）。"""
         expected = batch.batch_field_shape()
         if tuple(state.shape) != expected or tuple(occlusion.shape) != expected:
             raise AssertionError(f"state / occlusion 必须是 {expected}")
-        tokens, features = self.embedding(
-            state,
-            occlusion,
-            n_lines=batch.n_lines(),
-            t_bins=batch.grid.t_bins,
-            device=state.device,
-            seconds=(
-                self._field_seconds(batch.grid, device=state.device)
-                if self.config.seconds_position
-                else None
-            ),
+        need_features = self.head.use_cum_skip or self.head.use_cell_skip
+        n_lines = batch.n_lines()
+        t_bins = batch.grid.t_bins
+        seconds = (
+            self._field_seconds(batch.grid, device=state.device)
+            if self.config.seconds_position
+            else None
         )
+        use_ckpt = (
+            self.training
+            and torch.is_grad_enabled()
+            and not need_features
+            and batch.batch_size() * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
+        )
+        if use_ckpt:
+
+            def _embed_only(st: Tensor, occ: Tensor) -> Tensor:
+                emb, _ = self.embedding(
+                    st,
+                    occ,
+                    n_lines=n_lines,
+                    t_bins=t_bins,
+                    device=st.device,
+                    seconds=seconds,
+                    tau_start_bins=batch.tau_start_bins,
+                    need_features=False,
+                )
+                result: Tensor = emb
+                return result
+
+            tokens = _activation_checkpoint(_embed_only, state, occlusion, use_reentrant=False)
+            features = None
+        else:
+            tokens, features = self.embedding(
+                state,
+                occlusion,
+                n_lines=n_lines,
+                t_bins=t_bins,
+                device=state.device,
+                seconds=seconds,
+                tau_start_bins=batch.tau_start_bins,
+                need_features=need_features,
+            )
         if self.audio_align_proj is not None:
             tokens = tokens + self._aligned_audio(batch, batch.grid, state.device)
         tokens = self.decode(batch, tokens)
@@ -780,12 +1183,8 @@ class MaskedFieldModel(nn.Module):
             input_features=features,
         )
         if self.config.mask_lambda and bool(occlusion.any()):
-            # lam <- lam * occlusion：把最优解已知为 0 的**未被遮盖格子**钉成 0（见 ModelConfig）。
-            # ⚠️ 必须带 `occlusion.any()` 守卫：**全可见**批（G3 门禁、val 的全事件对照）在全事件口径下
-            # 监督的是**全部**事件，此时置零会把事件项打成 +inf（下一版实测：门禁退出码 7「lambda 出现 NaN」）。
-            # 生成制度（全遮盖）下 `any()` 为真而乘法是恒等，两条边界都对。
             lam = lam * occlusion.to(dtype=lam.dtype)
-            if log_lam is not None:  # 头未提供对数域时保持 None（旧式路径）
+            if log_lam is not None:
                 log_lam = _mask_log_values(log_lam, occlusion)
         if self.config.check_lambda:
             assert_lambda_valid(lam)
@@ -802,12 +1201,10 @@ class MaskedFieldModel(nn.Module):
             log_lam=log_lam,
         )
         if compute_loss and batch.counts is not None:
-            # RFC-0037 R2：训练/门禁两臂统一走 per_event 归一化（整式除以 max(E_total,1)，
-            # argmin 不变、步间量级可比）。旧的 sum 口径见 loss_sum_raw 标量（对照用）。
             loss = (
-                masked_poisson_loss(output, batch, reduction="per_event")
+                masked_poisson_loss(output, batch, reduction=self.loss_reduction)
                 if batch.occlusion is not None
-                else full_poisson_loss(output, batch, reduction="per_event")
+                else full_poisson_loss(output, batch, reduction=self.loss_reduction)
             )
             if self.cell_entropy_weight > 0.0 and output.cell_prob is not None:
                 loss = loss + self._cell_entropy_penalty(output, batch)
@@ -815,26 +1212,32 @@ class MaskedFieldModel(nn.Module):
         return output
 
     def _cell_entropy_penalty(self, output: FieldOutput, batch: FieldBatch) -> Tensor:
-        """`w · (1/r) · Σ_被遮盖 n · H(p) / D`——把空间分布从「又尖又错」推向平坦。
-
-        只统计**被遮盖事件所在的 token**（那正是事件项监督的位置），并按与事件项相同的
-        `1/r` 重标定与 `D` 归一，使权重的量纲与 `-log λ` 一致。
-        """
-        from beatmorph.generation.losses import _counts_or_raise, event_normalizer
+        """`w · (1/r) · Σ_被遮盖 n · H(p) / D`——把空间分布从「又尖又错」推向平坦。"""
+        from beatmorph.generation.losses import (
+            _counts_or_raise,
+            event_normalizer,
+            measure_normalizer,
+        )
 
         prob = output.cell_prob
         assert prob is not None
         counts = _counts_or_raise(batch).to(dtype=prob.dtype)
         occl = batch.occlusion_bool()
-        supervised = counts * occl.to(dtype=counts.dtype)
-        n_token = supervised.sum(dim=(3, 4, 5))  # (B, K, T)
+        valid_domain = batch.valid_domain_mask_bool().unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+        supervised = counts * (occl & valid_domain).to(dtype=counts.dtype)
+        n_token = supervised.sum(dim=(3, 4, 5))
         safe = prob.clamp_min(1e-30)
-        entropy = -(safe * safe.log()).sum(dim=(3, 4, 5))  # (B, K, T)
+        entropy = -(safe * safe.log()).sum(dim=(3, 4, 5))
         per_line = apply_line_mask_batched((n_token * entropy).sum(dim=2), batch.line_mask_bool())
         ratio = occlusion_ratio(batch)
         if ratio <= 0.0:
             return torch.zeros((), dtype=prob.dtype, device=prob.device)
-        return per_line.sum() * (self.cell_entropy_weight / ratio) / event_normalizer(batch)
+        denom = (
+            measure_normalizer(batch)
+            if self.loss_reduction == "measure"
+            else event_normalizer(batch)
+        )
+        return per_line.sum() * (self.cell_entropy_weight / ratio) / denom
 
     def forward(self, batch: FieldBatch, *, compute_loss: bool = True) -> FieldOutput:
         """标准前向：可见场 = counts * (~occlusion)（RFC-0029 §3.3-1 的输入约定）。"""
@@ -853,6 +1256,7 @@ __all__ = [
     "DecoderLayer",
     "FieldHead",
     "FieldTokenEmbedding",
+    "GlobalMode",
     "HeadMode",
     "LayerKind",
     "MaskedFieldModel",

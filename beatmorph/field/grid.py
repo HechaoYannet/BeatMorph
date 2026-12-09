@@ -372,6 +372,11 @@ class FieldGrid:
         return N_CHANNELS
 
     @property
+    def subdivisions_per_beat(self) -> int:
+        """每拍基本格数（RPE 基本分解数）。"""
+        return BEAT_SUBDIVISION
+
+    @property
     def total_beats(self) -> float:
         """tau 轴总拍数 = T * d_tau（网格随 BPM 变化，拍数恒定）。"""
         return self.t_bins * self.d_tau

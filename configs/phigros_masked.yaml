@@ -41,7 +41,7 @@ data:
   #   逐位一致 400/400 + 100/100、读取 95.2 / 76.2 窗/s（原路径 81× / 65×）。
   #   指纹不符时自动回落原路径（_open_window_cache 返回 None，无静默降级）；null = 不用缓存。
   #   进 RESUME_IGNORED_KEYS：改它不影响续训指纹。相对路径按进程 CWD 解析（从仓库根启动）。
-  window_cache_dir: data/processed/window_cache
+  window_cache_dir: null
   split_train: train
   split_val: val
   provenance:
@@ -57,9 +57,14 @@ data:
   x_bins: 128
   k_max: 128
   occlusion_ratio: 0.5
+  # 连续余弦遮盖调度（RFC-0043）：训练期 u ~ U(0,1) -> clamp(cos(pi/2 * u), 0.15, 0.95)
+  occlusion_schedule: cosine
   # 遮盖粒度：event（默认，契约路径）| block（(τ,x) 小块，保留 token 内可见邻居）。
   # ⚠️ 非 event 时窗口缓存不兼容 ⇒ 必须同时把 window_cache_dir 设为 null。
   occlusion_granularity: event
+  # 五层 Phira (prpr) 数据清洗与右删失积分域（RFC-0041）+ 世界系事件轨
+  clean_chart: true
+  world_space_tracks: true
   # 目标口径（plan 07 §9-79）：只入账**可计分** note（非 fake 且命中时线可见）。
   # 实测摘掉 train 22.81% / val 18.68% 的事件（其中一半落在真线上 ⇒ 线级剥离拿不掉）；
   # 真实语料里「可计分 note 落在装饰线上」= 0。打开它必须同时把 window_cache_dir 设为 null。
@@ -108,7 +113,7 @@ data:
 
 model:
   # 输出场按遮盖通道置零（未被遮盖处的最优 λ 恒为 0，见 ModelConfig.mask_lambda / plan 07 §9-74）。
-  mask_lambda: false
+  mask_lambda: true
   d_model: 256
   n_heads: 4
   n_layers: 6
@@ -117,6 +122,8 @@ model:
   k_max: 128
   dropout: 0.1
   head: factorized
+  global_mode: axial
+  track_dropout: 0.4
   audio_dim: 1024
   # ★★ RFC-0039 R1（2026-09-29 决策者裁定通过）：以下两个开关**转正为基线配置**。
   #   head_skip=false：移除输出头对**原始输入特征**的直连 skip。对被遮盖 token，它原来的输入恒为
@@ -130,17 +137,19 @@ model:
   #     其它配置与门禁被静默改变——转正的依据是**本配置**，不是默认值。
   head_skip: false
   audio_align: true
-  # ★ 头的无条件 τ 偏置（plan 07 §9-77，默认关）。开启后 = 在头的 logits 上加 (192,) 的
-  #   可学习偏置，让「无条件场先验」不再依赖被 local 层平均掉的 τ 位置信息。
-  #   实测依据：未训练模型的 decode 输出沿 τ 起伏 2.06，训练后 0.00000（三层 local 压平）；
-  #   而语料 τ 表在真实 val 上的组内 AUC 是 0.9292（模型 0.5009）。
-  head_tau_bias: false
+  # ★ 头的无条件 τ 偏置（plan 07 §9-77）：开启（RFC-0042 基线）
+  head_tau_bias: true
   # 空间分支上的同一件事：直接表达无条件的联合先验 p(τ, x, s, c)。
   head_cell_tau_bias: false
 
 optim:
   lr: 0.0003
   weight_decay: 0.01
+  warmup_steps: 1500
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
   batch_size: 1        # 跨谱 batching 需要同一网格身份，见 beatmorph/data/dataset.py 的说明
   # 诊断开关：只训 model.head（冻结解码器与输入嵌入）。用于把「头能不能解出任务」与
   # 「联合优化能不能解出」分开（plan 04 §9-17 的手法，plan 07 §9-72 定位到解码器后必须做）。

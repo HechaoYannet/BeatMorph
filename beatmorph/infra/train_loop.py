@@ -30,7 +30,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import numpy as np
 import torch
@@ -50,9 +50,11 @@ from beatmorph.field.integrate import omega
 from beatmorph.field.loss import constant_baseline_nll
 from beatmorph.generation.batch import FieldBatch, FieldOutput
 from beatmorph.generation.losses import (
+    Reduction,
     event_normalizer,
     integral_term,
     masked_poisson_loss,
+    measure_normalizer,
 )
 from beatmorph.generation.model import MaskedFieldModel
 from beatmorph.infra.artifacts import RunArtifacts, git_rev
@@ -62,7 +64,7 @@ from beatmorph.infra.checkpoint import (
     rotate_checkpoints,
     save_checkpoint,
 )
-from beatmorph.infra.config.schema import TrainConfig
+from beatmorph.infra.config.schema import OptimConfig, TrainConfig
 from beatmorph.infra.gates import GateInputs
 from beatmorph.infra.sanity import StepFn
 from beatmorph.infra.smoke import shuffle_counts_within_line
@@ -118,6 +120,9 @@ SCALAR_TAGS: Mapping[str, str] = {
     "loss_nonempty_per_event": "train/loss_nonempty_per_event",
     "loss_sum_raw": "train/loss_sum_raw",
     "clip_active": "train/clip_active",
+    "grad_norm_trunk": "train/grad_norm_trunk",
+    "grad_norm_head": "train/grad_norm_head",
+    "grad_norm_l0_to_last": "train/grad_norm_l0_to_last",
     # 非有限保护跳过的**累计**步数（plan 07 §9-83/§9-84）：它是「run 已经死了但还在跑」
     # 的唯一在线征兆——2026-10-01 的长跑在 86% 的步被跳过的情况下又烧了 15k 步，
     # 而 loss 曲线完全正常。
@@ -1182,6 +1187,89 @@ def _resolve_val_source(
     return None
 
 
+def _scheduled_lr(step: int, optim: OptimConfig) -> float:
+    """按 step（1 起）计算线性 warmup + 可选 cosine 衰减学习率（纯函数，支持精确续训）。"""
+    base_lr = float(optim.lr)
+    warmup = max(0, int(optim.warmup_steps))
+    if warmup > 0 and step <= warmup:
+        return base_lr * (float(step) / float(warmup))
+    if optim.lr_schedule == "cosine":
+        total = max(int(optim.max_steps), warmup + 1)
+        progress = min(1.0, max(0.0, float(step - warmup) / float(max(1, total - warmup))))
+        min_ratio = float(optim.min_lr_ratio)
+        decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return base_lr * (min_ratio + (1.0 - min_ratio) * decay)
+    return base_lr
+
+
+def _no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
+    if param.ndim <= 1 or name.endswith(".bias"):
+        return True
+    lowered = name.lower()
+    return any(
+        tok in lowered
+        for tok in ("norm", "embedding", "tau_bias", "cell_tau_bias", "null_track_token", "_gate")
+    )
+
+
+def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
+    """构造 AdamW；开启 `decouple_norm_wd` 时将 norm / bias / embedding / gate 权衰置零。"""
+    wd = float(cfg.optim.weight_decay)
+    if not cfg.optim.decouple_norm_wd or wd <= 0.0:
+        return torch.optim.AdamW(
+            (p for p in model.parameters() if p.requires_grad),
+            lr=cfg.optim.lr,
+            weight_decay=wd,
+            betas=betas_of(cfg),
+        )
+    decay_params: list[nn.Parameter] = []
+    no_decay_params: list[nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if _no_weight_decay_param(name, param):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    groups: list[dict[str, Any]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": wd})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return torch.optim.AdamW(groups, lr=cfg.optim.lr, betas=betas_of(cfg))
+
+
+def _component_grad_norms(model: nn.Module) -> tuple[float, float, float]:
+    """返回裁剪前 `(trunk_norm, head_norm, layer0_to_last_ratio)`（深层梯度穿透遥测）。"""
+    trunk_sq = 0.0
+    head_sq = 0.0
+    l0_sq = 0.0
+    last_sq = 0.0
+    layers_obj = getattr(model, "layers", None)
+    n_layers = len(layers_obj) if isinstance(layers_obj, Sized) else 0
+    last_prefix = f"layers.{n_layers - 1}." if n_layers > 0 else ""
+    for name, param in model.named_parameters():
+        grad = param.grad
+        if grad is None:
+            continue
+        g_f = grad.detach().float()
+        sq = float((g_f * g_f).sum().item())
+        if name.startswith("head."):
+            head_sq += sq
+        else:
+            trunk_sq += sq
+        if n_layers > 0 and name.startswith("layers.0."):
+            l0_sq += sq
+        if n_layers > 0 and name.startswith(last_prefix):
+            last_sq += sq
+    trunk_norm = math.sqrt(trunk_sq)
+    head_norm = math.sqrt(head_sq)
+    l0_norm = math.sqrt(l0_sq)
+    last_norm = math.sqrt(last_sq)
+    l0_to_last = l0_norm / last_norm if last_norm > 1e-12 else 0.0
+    return trunk_norm, head_norm, l0_to_last
+
+
 def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明更清楚，拆函数会把状态切碎
     cfg: TrainConfig,
     *,
@@ -1245,17 +1333,13 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             "optim.train_head_only=True：已冻结 %d 个参数组，只训 model.head（诊断开关，勿用于生产）",
             frozen,
         )
-    optimizer = torch.optim.AdamW(
-        (p for p in model.parameters() if p.requires_grad),
-        lr=cfg.optim.lr,
-        weight_decay=cfg.optim.weight_decay,
-        betas=betas_of(cfg),
-    )
+    optimizer = _build_optimizer(model, cfg)
     start_step = 1
     if resume_from is not None:
         start_step = _apply_resume(
             model, optimizer, cfg, data_rev=data_rev, resume_from=resume_from, report=report
         )
+    model.loss_reduction = cast(Reduction, cfg.optim.loss_reduction)
     model.train()
     val = _resolve_val_source(cfg, source, val_source)
     val_every = max(0, int(cfg.optim.val_every)) if val is not None else 0
@@ -1334,6 +1418,9 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     try:
         for step in range(start_step, cfg.optim.max_steps + 1):
             started = time.perf_counter()
+            current_lr = _scheduled_lr(step, cfg.optim)
+            for group in optimizer.param_groups:
+                group["lr"] = current_lr
             raw = next(stream)
             # 数据侧到此为止（选桶 → 取窗口 → 解析谱面 → 建场 → collate）。这一段全在
             # **主进程单线程关键路径**上，此刻 GPU 是空的（plan 07 §9-42）。
@@ -1346,6 +1433,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             if loss is None:  # pragma: no cover - compute_loss 默认 True
                 raise RuntimeError("训练前向没有返回 loss")
             loss.backward()
+            grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = _component_grad_norms(model)
             grad_norm = float("nan")
             if cfg.optim.grad_clip_norm is not None:
                 grad_norm = float(
@@ -1384,8 +1472,12 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             # loss.detach() 取标量会**强制同步**：到这里 GPU 上的搬运/前向/反向/裁剪/更新
             # 都已落地，因此下面的 compute 才是真计算时间，而不是 kernel 排队时间。
             value = float(loss.detach())
-            # RFC-0037 R3：per_event 的除子 D（E=0 时 D=1）⇒ loss_sum_raw 还原旧 sum 口径。
-            d_norm = event_normalizer(batch)
+            # 损失归一化除子 ⇒ loss_sum_raw 还原总和口径。
+            d_norm = (
+                measure_normalizer(batch)
+                if cfg.optim.loss_reduction == "measure"
+                else event_normalizer(batch)
+            )
             computed = time.perf_counter()
             elapsed = computed - started
             data_time = drawn - started
@@ -1413,6 +1505,9 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 "data_time_s": data_time,
                 "compute_time_s": compute_time,
                 "grad_norm": grad_norm,
+                "grad_norm_trunk": grad_norm_trunk,
+                "grad_norm_head": grad_norm_head,
+                "grad_norm_l0_to_last": grad_norm_l0_to_last,
                 # 该步是否触发梯度裁剪（grad_norm 是**裁剪前**总范数）：归一化损失落地后
                 # 用它量化「clip=1.0 还在不在每一步生效」（RFC-0037 R3 / §6-1）。
                 "clip_active": float(
@@ -1425,7 +1520,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 "peak_vram_gib": _peak_vram_gib(),
                 # 分配器保留量（GiB）：与 peak 一起看才分得清「真需求」与「空闲占位」（§9-57）。
                 "vram_reserved_gib": vram_reserved_gib(),
-                "lr": float(cfg.optim.lr),
+                "lr": current_lr,
                 # 批的 K 与事件数：显存墙与「空批」两个老问题都靠它在线可见
                 # （plan 07 §9-23 / §9-35；步时 ∝ K²，K 必须和 loss 一起看）。
                 "batch_n_lines": float(batch.n_lines()),
@@ -1583,8 +1678,11 @@ class ManifestBatchSource:
                     x_bins=data.x_bins,
                     k_max=data.k_max,
                     occlusion_ratio=data.occlusion_ratio,
+                    occlusion_schedule=data.occlusion_schedule,
                     occlusion_granularity=data.occlusion_granularity,  # type: ignore[arg-type]
                     scorable_target=bool(data.scorable_target),
+                    clean_chart=bool(data.clean_chart),
+                    world_space_tracks=bool(data.world_space_tracks),
                     index_jobs=int(data.index_jobs),
                     seed=self.seed,
                     limit=data.max_samples,
@@ -2286,8 +2384,11 @@ class ManifestValSource:
                     x_bins=data.x_bins,
                     k_max=data.k_max,
                     occlusion_ratio=data.occlusion_ratio,
+                    occlusion_schedule="fixed",
                     occlusion_granularity=data.occlusion_granularity,  # type: ignore[arg-type]
                     scorable_target=bool(data.scorable_target),
+                    clean_chart=bool(data.clean_chart),
+                    world_space_tracks=bool(data.world_space_tracks),
                     index_jobs=int(data.index_jobs),
                     seed=self.seed,
                     limit=data.max_samples,

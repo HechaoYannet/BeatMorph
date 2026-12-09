@@ -21,7 +21,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, get_args
 
 from beatmorph.core.contracts import RPE_X_GRID_BINS
-from beatmorph.generation.model import DEFAULT_K_MAX, HeadMode, ModelConfig
+from beatmorph.generation.model import DEFAULT_K_MAX, GlobalMode, HeadMode, ModelConfig
 
 if TYPE_CHECKING:
     from beatmorph.data.phira.client import Provenance
@@ -112,6 +112,8 @@ class ModelSchema:
     mask_lambda: bool = _DEFAULT_MODEL.mask_lambda
     head_tau_bias: bool = _DEFAULT_MODEL.head_tau_bias
     head_cell_tau_bias: bool = _DEFAULT_MODEL.head_cell_tau_bias
+    global_mode: str = str(_DEFAULT_MODEL.global_mode)
+    track_dropout: float = _DEFAULT_MODEL.track_dropout
 
     def to_model_config(self) -> ModelConfig:
         """构造真正的 ModelConfig（其 __post_init__ 做架构级校验）。
@@ -122,6 +124,11 @@ class ModelSchema:
         allowed_heads = set(get_args(HeadMode))
         if self.head not in allowed_heads:
             raise ConfigError(f"model.head={self.head!r} 不在 {sorted(allowed_heads)} 中")
+        allowed_global = set(get_args(GlobalMode))
+        if self.global_mode not in allowed_global:
+            raise ConfigError(
+                f"model.global_mode={self.global_mode!r} 不在 {sorted(allowed_global)} 中"
+            )
         try:
             return ModelConfig(**dataclasses.asdict(self))
         except ValueError as exc:
@@ -231,17 +238,14 @@ class DataConfig:
     x_bins: int = RPE_X_GRID_BINS
     k_max: int = DEFAULT_K_MAX
     occlusion_ratio: float = 0.5
-    #: 遮盖粒度（translated to `generation.masks.Granularity`）。默认 "event"（契约路径）。
-    #: `"block"` = (τ, x) 小块遮盖（块内含空格）—— 让「被预测 token 内部的空间分布」重新可从输入推断
-    #: （plan 07 §9-76）。⚠️ 只有 `"event"` 与窗口缓存兼容：其它粒度必须同时把 `window_cache_dir` 设为 null。
+    #: 训练期遮盖比例调度："fixed"（固定 occlusion_ratio）/ "cosine"（MDLM 式余弦 [0.15, 0.95]）。
+    occlusion_schedule: str = "fixed"
     occlusion_granularity: str = "event"
-    #: 目标只入账**可计分** note（非 fake 且命中时刻线可见，见 plan 07 §9-79）。
-    #: 实测该口径会摘掉 train 的 **22.81%** / val 的 **18.68%** 事件；判据只此一份实现：
-    #: `beatmorph.decoder.events.note_is_scorable`。与 `window_cache_dir` 互斥（缓存按旧口径物化）。
     scorable_target: bool = False
-    #: 索引构建的进程数（1 = 串行，默认）。索引是**逐行解析全库**的，实测单核跑满、
-    #: 24 核里只用 1 个；按行并行后全量 train 从 30-40 min 降到分钟级。**不进任何指纹**：
-    #: 并行与串行产出逐位一致（`tests/unit/data/test_dataset_index_parallel.py`）。
+    #: 是否开启五层 Phira (prpr) 运行时清洗管线与右删失泊松域（RFC-0041）。
+    clean_chart: bool = False
+    #: 是否在样本事件轨输入中使用含 father 刚体旋转的世界系轨道（RFC-0041）。
+    world_space_tracks: bool = False
     index_jobs: int = 1
     max_samples: int | None = None
 
@@ -277,6 +281,11 @@ class OptimConfig:
 
     lr: float = 3e-4
     weight_decay: float = 0.01
+    warmup_steps: int = 0
+    lr_schedule: str = "constant"
+    min_lr_ratio: float = 0.1
+    loss_reduction: str = "per_event"
+    decouple_norm_wd: bool = False
     #: **只训输出头**（诊断开关，默认 False）：把解码器栈与输入嵌入全部冻结，只让 \`model.head\`
     #: 拿梯度。用途是把「头能不能解出这个任务」与「联合优化能不能解出」**分开**——
     #: plan 04 §9-17 早就记过「冻结解码器只训头部立刻到达下界，而全参训停在边际解」，
@@ -513,6 +522,10 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         problems.append(f"data.k_max 必须 >= 1，得到 {data.k_max}")
     if not 0.0 <= data.occlusion_ratio < 1.0:
         problems.append(f"data.occlusion_ratio 必须落在 [0, 1)，得到 {data.occlusion_ratio}")
+    if data.occlusion_schedule not in {"fixed", "cosine"}:
+        problems.append(
+            f"data.occlusion_schedule={data.occlusion_schedule!r} 不在 ['fixed', 'cosine'] 中"
+        )
     if data.max_samples is not None and data.max_samples < 1:
         problems.append(f"data.max_samples 必须 >= 1 或为 null，得到 {data.max_samples}")
     allowed_sources = {"manifest", "synthetic"}
@@ -534,6 +547,16 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if optim.lr <= 0.0:
         problems.append(f"optim.lr 必须为正，得到 {optim.lr}")
+    if optim.warmup_steps < 0:
+        problems.append(f"optim.warmup_steps 必须 >= 0，得到 {optim.warmup_steps}")
+    if optim.lr_schedule not in {"constant", "cosine"}:
+        problems.append(f"optim.lr_schedule={optim.lr_schedule!r} 不在 ['constant', 'cosine'] 中")
+    if not 0.0 < optim.min_lr_ratio <= 1.0:
+        problems.append(f"optim.min_lr_ratio 必须落在 (0, 1]，得到 {optim.min_lr_ratio}")
+    if optim.loss_reduction not in {"per_event", "measure"}:
+        problems.append(
+            f"optim.loss_reduction={optim.loss_reduction!r} 不在 ['per_event', 'measure'] 中"
+        )
     if optim.batch_size < 1:
         problems.append(f"optim.batch_size 必须 >= 1，得到 {optim.batch_size}")
     if optim.max_steps < 1:

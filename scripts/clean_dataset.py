@@ -313,15 +313,17 @@ def _audit_with_checkpoint(
 
     from beatmorph.data.dataset import ChartPairDataset, DatasetConfig, collate_field_batch
     from beatmorph.data.pipeline.embed import SPLIT_NAMES
-    from beatmorph.generation.losses import masked_poisson_loss, measure_normalizer
-    from beatmorph.generation.model import MaskedFieldModel
-    from beatmorph.infra.config.schema import dict_to_config
+    from beatmorph.field.grid import FieldGrid
+    from beatmorph.generation.losses import masked_poisson_loss
+    from beatmorph.infra.config.loading import config_from_mapping
+    from beatmorph.infra.train_loop import model_from_config
 
     payload = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     meta_cfg = payload["meta"]["config"]
-    cfg = dict_to_config(meta_cfg)
+    cfg = config_from_mapping(meta_cfg)
     device = torch.device(device_str)
-    model = MaskedFieldModel(cfg.model).to(device)
+    init_grid = FieldGrid(x_bins=cfg.data.x_bins, t_bins=cfg.data.t_window)
+    model = model_from_config(cfg, init_grid, seed=cfg.optim.seed).to(device)
     model.load_state_dict(dict(payload["model_state"]))
     model.eval()
 
@@ -359,9 +361,8 @@ def _audit_with_checkpoint(
                 sample = dataset[idx]
                 batch = collate_field_batch([sample], k_max=cfg.model.k_max).to(device)
                 out = model(batch, compute_loss=False)
-                d_norm = measure_normalizer(batch)
-                nll = masked_poisson_loss(batch, out.lam, reduction="none") / d_norm
-                val = float(nll.mean().item())
+                nll = masked_poisson_loss(out, batch, reduction="measure")
+                val = float(nll.item())
                 if math.isfinite(val):
                     scores.setdefault(key, []).append(val)
 

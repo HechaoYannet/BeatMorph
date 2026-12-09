@@ -60,6 +60,6 @@ def test_the_head_is_still_a_real_fraction_of_the_model() -> None:
     model = _model()
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     everything = sum(p.numel() for p in model.parameters())
-    assert (
-        trainable / everything > 0.05
-    ), f"head 只占 {trainable}/{everything}：实验臂几乎训不到任何东西"
+    assert trainable / everything > 0.05, (
+        f"head 只占 {trainable}/{everything}：实验臂几乎训不到任何东西"
+    )

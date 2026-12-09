@@ -61,9 +61,9 @@ def _assert_same_sample(original: object, cached: object, index: int) -> None:
         "audio_frame_start",
         "audio_padded_frames",
     ):
-        assert getattr(original, field) == getattr(
-            cached, field
-        ), f"index={index} 字段 {field} 不同"
+        assert getattr(original, field) == getattr(cached, field), (
+            f"index={index} 字段 {field} 不同"
+        )
 
 
 def _reader(tmp_path: Path, dataset: object) -> WindowCacheReader:

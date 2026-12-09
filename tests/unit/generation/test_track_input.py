@@ -51,9 +51,9 @@ def test_no_track_content_makes_the_output_invariant_to_the_tracks() -> None:
     tracks_b = torch.randn(1, K_LINES, T_BINS, 5)
     lam_a = _forward(_config(track_input=False), tracks_a)
     lam_b = _forward(_config(track_input=False), tracks_b)
-    assert torch.equal(
-        lam_a, lam_b
-    ), "track_input=false 时输出必须与事件轨内容无关（否则不是「拿掉答案」的实验臂）"
+    assert torch.equal(lam_a, lam_b), (
+        "track_input=false 时输出必须与事件轨内容无关（否则不是「拿掉答案」的实验臂）"
+    )
     _ = grid
 
 

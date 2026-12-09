@@ -74,9 +74,9 @@ def test_aligned_frame_index_matches_each_batch_time_base() -> None:
         free = index < n_frames - 1
         assert bool(free.any()), "全部被 clamp 说明音频长度与网格时长不自洽"
         offset = (index[free].to(torch.float32) / MERT_FRAME_RATE_HZ - seconds[free]).abs()
-        assert (
-            float(offset.max()) <= 0.5 / MERT_FRAME_RATE_HZ + 1e-6
-        ), f"bpm={grid.bpm_points[0].bpm} 的帧下标与 tau 时刻不符：最大偏差 {float(offset.max()):.6f} s"
+        assert float(offset.max()) <= 0.5 / MERT_FRAME_RATE_HZ + 1e-6, (
+            f"bpm={grid.bpm_points[0].bpm} 的帧下标与 tau 时刻不符：最大偏差 {float(offset.max()):.6f} s"
+        )
         assert bool(
             (seconds[~free] >= (n_frames - 1) / MERT_FRAME_RATE_HZ - 0.5 / MERT_FRAME_RATE_HZ).all()
         ), "被 clamp 的帧下标只允许出现在窗口末端"

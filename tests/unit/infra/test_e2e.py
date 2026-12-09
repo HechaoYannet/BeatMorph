@@ -154,9 +154,9 @@ def test_load_e2e_inputs_reads_required_and_optional_fields(tmp_path: Path) -> N
     inputs = load_e2e_inputs(root)
     assert inputs.audio.name == "fudahuang.mp3"
     assert inputs.feature.name == "song.npz"
-    assert (
-        inputs.feature_meta == (root / "feature" / "song.meta.json").resolve()
-    ), "没有显式指路时取同名的 <feature>.meta.json"
+    assert inputs.feature_meta == (root / "feature" / "song.meta.json").resolve(), (
+        "没有显式指路时取同名的 <feature>.meta.json"
+    )
     assert inputs.bpm == 120.0
     assert inputs.lines == 16
     assert inputs.difficulty == 15.0

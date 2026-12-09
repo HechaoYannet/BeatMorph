@@ -155,9 +155,18 @@ def test_sample_produces_a_field_on_the_chart_grid() -> None:
     assert bool(torch.isfinite(result.lam).all())
     revealed = result.diagnostics["revealed_fraction"].tolist()
     schedule = reveal_schedule(3, "cosine")
-    # 实际揭示比例按**格数**取整（ceil(目标比例 x 总格数)），因此只要求贴近 schedule
-    assert revealed == pytest.approx(list(schedule), rel=1e-3, abs=1e-3)
+    # 默认 token 粒度按 `(K, T)` token 数取整（量化步长 `1/(K*T)`）；cell 粒度下按格数贴近 `1e-3`
+    token_step = 1.0 / float(int(batch.line_mask.sum().item()) * batch.grid.t_bins)
+    assert revealed == pytest.approx(list(schedule), rel=1e-3, abs=max(1e-3, token_step))
     assert revealed[-1] == pytest.approx(1.0)
+    cell_result = sample(
+        model,
+        batch,
+        config=SamplingConfig(steps=3, reveal_granularity="cell"),
+    )
+    assert cell_result.diagnostics["revealed_fraction"].tolist() == pytest.approx(
+        list(schedule), rel=1e-3, abs=1e-3
+    )
 
 
 def test_channel_contract_is_five_channels() -> None:

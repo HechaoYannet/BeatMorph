@@ -58,9 +58,9 @@ def test_blind_model_ignores_the_visible_field_and_the_occlusion_channel() -> No
     model = _model(_config(visible_input=False), grid)
     lam_a = _forward(model, grid, counts.to(torch.float32), occl_a)
     lam_b = _forward(model, grid, torch.zeros(shape), occl_b)
-    assert torch.allclose(
-        lam_a, lam_b, rtol=0.0, atol=0.0
-    ), "visible_input=false 时可见场与遮盖通道都必须被忽略（否则不是生成制度）"
+    assert torch.allclose(lam_a, lam_b, rtol=0.0, atol=0.0), (
+        "visible_input=false 时可见场与遮盖通道都必须被忽略（否则不是生成制度）"
+    )
 
 
 def test_seeing_model_does_depend_on_the_visible_field() -> None:

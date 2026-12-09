@@ -74,9 +74,9 @@ def test_local_layers_see_only_their_own_line_tracks() -> None:
     assert local, "配置里必须至少有一个局部层，否则这条测试没测到东西"
     for _, batch_dim, kv_len in local:
         assert kv_len == T_LINE, f"局部层的 K/V 必须是本线轨（{T_LINE}），得到 {kv_len}"
-        assert (
-            batch_dim == K_LINES
-        ), f"局部层每条线一份 query，期望 batch={K_LINES}，得到 {batch_dim}"
+        assert batch_dim == K_LINES, (
+            f"局部层每条线一份 query，期望 batch={K_LINES}，得到 {batch_dim}"
+        )
 
 
 def test_global_layers_still_see_all_line_tracks() -> None:

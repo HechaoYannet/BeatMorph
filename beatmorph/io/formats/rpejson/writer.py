@@ -177,17 +177,39 @@ def _finite_tail_horizon(chart: PhigrosChart) -> int:
     return max(math.ceil(max_beat) + 1, 1)
 
 
+def _is_synthetic_gap_tail(prev: EventKeyframe, kf: EventKeyframe) -> bool:
+    """识别 `EventLayer.fill_gaps()` 在轨末尾自动追加的合成常量保持帧。"""
+    return (
+        kf.end_time.to_beats() >= RPE_EVENT_TAIL_BEATS
+        and kf.start_time == prev.end_time
+        and kf.start == prev.end
+        and kf.end == prev.end
+        and kf.easing_type == 1
+        and not kf.bezier
+        and kf.easing_left == 0.0
+        and kf.easing_right == 1.0
+        and kf.link_group == 0
+    )
+
+
 def _export_keyframes(
     keyframes: Sequence[EventKeyframe],
     *,
     track: str,
     tail_horizon_beats: int | None,
 ) -> list[dict[str, Any]]:
-    """导出事件关键帧列表；若 `tail_horizon_beats` 有限，截断 `RPE_EVENT_TAIL_BEATS` 合成尾帧。"""
+    """导出事件关键帧列表；去除 `fill_gaps` 合成尾哨兵并截断其余 `RPE_EVENT_TAIL_BEATS` 帧。"""
     exported: list[dict[str, Any]] = []
-    for keyframe in keyframes:
+    last_index = len(keyframes) - 1
+    for index, keyframe in enumerate(keyframes):
         kf_out = keyframe
         if tail_horizon_beats is not None:
+            if (
+                index == last_index
+                and index > 0
+                and _is_synthetic_gap_tail(keyframes[index - 1], keyframe)
+            ):
+                continue
             start_beats = keyframe.start_time.to_beats()
             end_beats = keyframe.end_time.to_beats()
             if start_beats >= RPE_EVENT_TAIL_BEATS:

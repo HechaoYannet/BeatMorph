@@ -1,6 +1,6 @@
 # RFC-0041 — 基于 Phira (prpr) 运行时权威的五层数据清洗与右删失积分域
 
-- 状态：**验证中** ｜ 提出日期：2026-12-10 ｜ 决定日期：待验证通过后确立
+- 状态：**已采纳** ｜ 提出日期：2026-12-10 ｜ 决定日期：2026-12-10
 - 提出者：主会话（依据 `RESEARCH-2026-11-08`、全库扫描与 `prpr` 运行时语义核查）
 - 影响模块：`beatmorph/core/contracts/phigros.py`、`beatmorph/data/parsers/rpejson.py`、`beatmorph/data/cleaning.py`、`beatmorph/data/audio_align_qc.py`、`beatmorph/data/dataset.py`、`beatmorph/data/tracks.py`、`beatmorph/decoder/events.py`、`beatmorph/generation/batch.py`、`beatmorph/generation/losses.py`、`scripts/fetch_phira.py`、`scripts/clean_dataset.py`
 
@@ -31,7 +31,7 @@
 - 解析层对非结构性异常（越界 `note.alpha`、非结构倒置关键帧）提供收敛式修复并记账 `warnings`，避免因微小编辑误差丢弃整张好谱。
 - 实现 `clean_chart_for_training` 逐 note 判定：
   - **Tier A（确定不可玩，剥离）**：`isFake`、`line.attachUI != None`、`note.alpha == 0`、`visibleTime < 0.05`、命中时刻**本线**（不含 father 继承）未钳位透明度 `self_alpha_raw < 0`（**显式保留 `self_alpha_raw == 0`**）、以及 `hold_time <= 0`。
-  - **Tier B（运动学表演元素，剥离）**：命中时刻世界坐标（经含 `father` 刚体变换）超出舞台触发区（`|sx| > 1.15 * 675` 或 `|sy| > 1.15 * 450`）；或利用 `RPE_SPEED_UNIT_Y_PER_SECOND`（`120` RPE-y/s）检验命中前接近位移，识别零下落/胶水悬停表演 note。
+  - **Tier B（运动学表演元素，剥离）**：命中时刻世界坐标（经含 `father` 刚体变换）超出舞台触发区（`|sx| > 1.15 * 675` 或 `|sy| > 1.15 * 450`）；或利用 `RPE_SPEED_UNIT_RPE_Y_PER_SEC` 检验命中前接近位移，识别零下落/胶水悬停表演 note。
 
 ### L3：世界系轨道编码与右删失泊松积分域（`valid_domain_mask`）
 - 移除无任何可玩音符且非保留线祖先的纯装饰线；保留的 `father`-only 驱动线将其整条线的 `valid_domain_mask[k, :] = False`。
@@ -51,6 +51,13 @@
 
 ---
 
-## 4. 关联
+## 4. 验证结果（2026-12-10）
+
+- 单元测试与派生常量红线（`tests/unit/data/` + `test_derived_constants.py` + `test_dataset_to_generation.py`）：**353 passed**（涵盖 `strict=False` 解析修复、L0 保留 `unstable` 作 `silver`、L1 +120ms/+160ms offset 对齐与 75Hz onset 检出、`self_alpha_raw == 0` 保留 vs `<0` 剥离、`valid_domain_mask` 混合线区间右删失与 `father` 刚体旋转轨迹对齐）。
+- 6 张真实 MERT 75Hz CUDA 微缩全链路端到端验证：`extract_features.py --device cuda` 5/5 提取成功；`scripts/clean_dataset.py` 保留全部 `gold (2)` 与 `silver/unstable (3)` 谱面、L0 精确隔离 `troll (1)`、保留 `5` 条 `driver_only_lines`、`1` 条 `strict=False` 警告修复、`160/167` 可玩音符与 `pairs.json`（`3/1/1`）齐备，`--audit-checkpoint` 审计正常产出 `outliers_z_gt_4`。
+
+---
+
+## 5. 关联
 
 - [BasePlan v3.0](../BasePlan.md)、[RFC-0029](RFC-0029-phigros-continuous-chart-generation.md)、[RFC-0031](RFC-0031-tau-axis-endpoint.md)、[RFC-0042](RFC-0042-peri-ln-adaln-zero-qknorm-axial-backbone.md)

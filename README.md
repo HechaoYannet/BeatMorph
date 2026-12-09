@@ -18,85 +18,23 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-10-06** ｜ 交接人：主会话（**第三十三~三十四轮：RFC-0040 采纳并落地（生成侧时间基准唯一化）+ 续训不恢复「(epoch, 槽位)」被查出**——
-> ① **产物侧三个缺陷**（决策者人工审阅触发）：装饰线**线轴错配**（e2e 拿整张模板喂模型，训练用的是去表演子谱面）/
-> IR 允许**格式表示不了的时间**（`duplicate_event` 只在读回来时才现形）/ **窗口本地 BPMList 单段化**在生成侧 2.44% 的跨速窗口上错到 **p99 2.44 拍、最大 14.4 拍**；
-> ② 三条都改的是**测量与产物**，**训练样本与 353 GB 窗口缓存逐位不变**（纯窗口的本地 BPMList 与旧写法逐位相同）；
-> ③ 两条 e2e 产物现在读回 **0 违规**、`beatmorph-export-phira` **EXIT=0**；
-> ④ **新查出**：续训不恢复 `(epoch, slot)` ⇒ 链每 2 万步把同一批 2 万窗**重放**一遍（198k→254k 共 5.6 万步），读数上就是 `epoch` 横跳 —— **待修**。见 plan 07 §9-85/§9-86）
+> 上次交接：**2026-12-10** ｜ 交接人：主会话（**RFC-0041~0044 已全部验证并采纳**：五层 `prpr` 数据清洗管线、Peri-LN + AdaLN-Zero + QK-Norm 轴向稳定主干、结构化条件空间头、无偏条件测度损失与合法导出护栏全部落地；架构/清洗/训练管线已处于“接通高速网络即刻拉全量数据开训”的就绪状态）
 
 ### 当前状态
 
-自检：`ruff check beatmorph tests` ✅ ｜ `mypy beatmorph` ✅（84 files）｜ `pytest -m "not slow and not gpu and not e2e"` → **1217 passed**。
-⚠️ `ruff check .` 会因**未跟踪的** `research/kipphi-rpejson/`（决策者另行加入）报错，与本仓代码无关。
+- **自检**：`ruff check beatmorph tests scripts` ✅ ｜ `mypy beatmorph` ✅（86 files）｜ `pytest -m "not slow and not gpu and not e2e"` → **1241 passed**；CUDA `G1/G3/G4` 门禁、`30` 步 `T=768, K=16` 长窗压力探针与 `6` 谱真实 MERT 微缩全链路（提取 → 五层清洗 → 门禁/训练 → `--resume latest` → `--audit-checkpoint` → E2E 合法导出往返）全部通过。
+- **已就绪能力（[RFC-0041](docs/decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md)–[RFC-0044](docs/decisions/RFC-0044-structured-spatial-and-hold-duration-heads.md)）**：
+  1. **五层 `prpr` 数据清洗与右删失积分域**：`scripts/fetch_phira.py`（L0 保留全部 `unstable`/未审常规谱作 `silver`、标注 `ranked/stable` 为 `gold`、仅隔离 `troll/visual/special`）+ `scripts/clean_dataset.py`（L1 75 Hz Onset 互相关对齐与 `t_audio = t_chart + META.offset/1000 + info.offset`、L2 保留 `self_alpha_raw == 0` 隐线真音符并剥离胶水/舞台外表演元素、L3 裁剪纯装饰线并产出 `valid_domain_mask` 屏蔽 `driver_only_lines` 与混合线被剥离区间、L4 密度筛选与 `--audit-checkpoint`）。
+  2. **训练稳定化与轴向主干**：修复 `band_mask` 浮点加性掩码符号；引入 `1D-RoPE`、拍内周期嵌入、`axial` 轴向全局注意力、`Peri-LN + 有界 AdaLN-Zero + QK-Norm`、无奇点物理/世界系轨道编码（`track_dropout=0.4`）、范数平衡 `FieldTokenEmbedding`、`>= 4096` token 自动激活检查点（`T=768, K=16` 峰值显存 `1.75 GiB`）、线性 warmup + cosine LR、多 epoch `(epoch, slot)` 与 `best_ratio` 持久化。
+  3. **无偏损失与结构化导出**：`loss_reduction="measure"`（消除 `per_event` `0.59–0.70×` 收缩偏差与空窗 `36×` 梯度尖峰）、连续余弦遮盖、`state_fill="counts"` 稀疏计数解码、结构化 `fp32` 空间条件头（`< 1e-6` 双路守恒）、`pair_holds` 容差配对、`HOLD_ZERO_LENGTH` 拦截与无 `31250000` 哨兵 RPEJSON 导出。
+- **阻塞边界**：当前本机未挂高速网络，尚未拉取 Phira 全量数据集，全库重拉/提取/训练排在高速网络环境执行（具体指令见 [docs/TRAINING.md](docs/TRAINING.md) §3）。
 
-**★★★ 本轮头条一：RFC-0040 采纳并落地 —— 生成侧时间基准唯一化**（plan 07 §9-86）
+### 下一步
 
-决策者人工审阅时导出被拒（`duplicate_event`），而产物自称「合法、0 违规」——**两个检查程序都没错**，
-错的是它们检查的不是同一张谱面。三个缺陷与修法：
+1. **高速网络下重建全量数据集**：依次执行 `scripts/fetch_phira.py meta`、`scripts/fetch_phira.py fetch --workers 8`、`scripts/extract_features.py --device cuda --npz-compression store` 与 `scripts/clean_dataset.py --root data/processed`。
+2. **门禁验证后启动全量训练**：运行 `beatmorph-train --config-name phigros_masked --gates --device cuda`，重点监控 `grad_norm_l0_to_last`、`skipped_nonfinite == 0`、`val/ratio` 与 `val/nll_shuffled_delta`（判读红线见 [RFC-0037](docs/decisions/RFC-0037-remove-g2-and-per-event-loss.md)）。
+3. **首轮后离群审计与产物人工复核**：训练 ~1 epoch 后执行 `scripts/clean_dataset.py --audit-checkpoint ...` 以 `gold` 谱为锚点复检残余梯度冲突样本，并在 Phira / PRPR 中打开生成的 RPEJSON 产物验收。
 
-1. **装饰线线轴错配**：`data.scorable_target=true` ⇒ 训练用去表演子谱面（真线 ∪ 祖先、**重编号**），
-   e2e 却把**整张模板**喂给模型 ⇒「第 k 条线」是训练里另一条线。本机资产：模板 34 线 / 可计分 note
-   只落在 **3 条线**（30/31/32）上。修法：`subchart_line_order` + `restore_full_lines`（导出前按原索引
-   逐字插回装饰线，**在校验之前**）。
-2. **IR 允许格式表示不了的时间**：解码时间是连续的（thinning 均匀采样、peaks 落格中心），RPE 只能表示
-   **1/48 拍** ⇒ IR 里合法的两条写出来可以**完全相同**。修法：`quantize_tau` = **格起点**（与训练装箱同口径）
-   + `chart_from_events` 在 IR 边界吸附（Hold 终点同步、时长 ≥ 0）。
-3. **窗口本地 BPMList（最严重）**：单段 `bpm_eff` 只在窗口 BPM 纯时对；训练窗口由规划保证纯，
-   而**生成侧窗口按 `t_window` 平铺、不能留空洞** ⇒ 真实语料 **2.44%** 的窗口跨换速点，误差
-   **p99 2.44 拍 / 最大 14.4 拍**且不报错。修法：`field.grid.local_bpm_points` = 谱面 BPMList 的**精确限制**
-   （纯窗口**逐位不变** ⇒ 窗口缓存**不需重建**）。修后同一探针最大误差 **2.2e-13 拍**。
-
-结果：两条 e2e 产物读回 **0 违规**、`export-phira` **EXIT=0**（此前被拒）；附带修掉 CLI 在 GBK 控制台
-`UnicodeEncodeError`（包已写完却以退出码 1 结束）。**训练侧与 353 GB 缓存逐位不变**。
-
-**★★★ 本轮头条二：续训不恢复「(epoch, 计划槽位)」⇒ 数据被重放**（plan 07 §9-85）
-
-`step-1` 超过 `plan.n_windows`（175 723）后，续训段在新进程里按 epoch 0 建计划、把游标直接置成 `step-1`
-（并行路径无越界检查）⇒ 采样器一个批次都不产出 ⇒ 循环翻页到 epoch 1、**从槽位 0 重新发牌**。
-读数就是 `windows_seen 20000 → 1`、`epoch 1.1138 → 1.0000`（178 001/198 001/218 001/238 001）。
-**198k→254k 的 5.6 万步喂的是同一批 2 万窗**。同步路径 `_seek` 越界会抛、并行路径 fail-open ⇒ 没暴露。
-
-**一夜实测的坏消息**：调制软钳位（S=8）把**非有限跳步**从 1 980/段压到 ~2/段 ✅，但**没有阻止跑飞**
-（梯度中位 3e7–4.8e8、p99 到 1e19）⇒ 上游还有**第三条通路**，抓凶方式同 §9-84（在活状态上定位到具体参数/层）。
-
-**仍然成立**：数据侧全库就绪（8551 RPE / train 634 952 + val 74 889 窗 / 353.6+41.7 GB 缓存）；门禁 G1/G3/G4；
-val 512 窗分层集（`f9d9f7d1068c`）；损失按事件归一；τ→秒表按窗口求值与判定线闸门（§9-64/§9-65）；
-`data.plan_window_shuffle`；`model.mask_lambda`；`model.head_tau_bias`（192 参数，`val_ratio` 0.6890 → 0.5571）；
-`optim.train_head_only`（诊断开关）；**对数域事件项（本轮修法）**。
-⚠️ 已知：`plan_window_shuffle` 只改取窗顺序却进了窗口缓存指纹 ⇒ train 缓存对不上、退回原路径（步时 ~0.5 s）；
-旧的四条无-skip 臂 + 三条 skip 臂**都训练在偏置切片上 ⇒ 作为「模型对比」全部作废**。
-
-### 下一步（按性价比排序，只留仍然有效的）
-
-1. ★ **修续训的 `(epoch, slot)` 恢复**（`epoch = (step-1)//n_windows`、`slot = (step-1)%n_windows`；并行路径同步 fail-closed）
-   **＋ `best_ratio` 落进 checkpoint meta**（现在每段第一次 val 都会覆盖 `best.pt`：本 run 的历史最好 0.6847 @88k 就是这样丢的，
-   而 88k 的 checkpoint 已被旋转删除）。两条都是小改、独立于训练动力学。
-2. ★ **从 `step-0254000.pt` 续训**：验收 = `epoch` 单调不回退、覆盖率不回退、`skipped_nonfinite` 归零、`val/ratio` 下降。
-3. ★ **梯度跑飞的第三条通路**：在活状态上抓凶（哪个参数/层带 1e18），再决定改什么（改语义 ⇒ 走 RFC）。
-3. ★ **空间轴照 τ 的办法修一遍**（`model.head_cell_tau_bias` 已实现、**未验证**）：`gap_space` = 58.58%
-   > `gap_tau` = 42.46%。**预登记判据**：`val_ratio` **< 0.55** + 空间轴命中率上升。
-4. **把「被遮盖内部组内 τ AUC」做成常驻读数**（它比 `val_ratio` 灵敏得多：τ AUC 0.5009 → 0.9522 时只动 0.077）。
-5. **臂对比纪律**：任何「A 比 B 好 0.0x」都要**至少 2 次同配置重复**（本轮 A1/A2 两臂的尾巴差 10× 就是本底）；
-   跨口径比较必须用 `runs/_probe_val_ratio.py` 在同一套 val 窗口、同一步数上复算。
-
-### 未决项（不阻塞「下一步」1–5）
-
-| 未决 | 出处 |
-|------|------|
-| **local 层把 τ 抹平的机制**（未定）：attention 低通平均 vs 条件注入主导 —— 已量到现象（rel 2.06 → 0.00000） | §9-77④ |
-| **`visible`/`occlusion` 的 134 倍尺度失衡**要不要修（归一化 / 换输入表示）；**遮盖逐 token 全有全无 ⇒ 被遮盖 slot 的空间信息在输入里不存在** | §9-72②、§9-71⑥ |
-| **同配置重跑差 0.051** ⇒ 历史单跑臂对比的哪些结论需要重估 | §9-72④ |
-| **onset 前端值不值得全库重提**（旧 +0.03 量的口径已作废，要重测）；**音频依赖为何在每个臂上都衰减**（4 臂复现）；§9-66 的「9 维打平 40M / top-N F1 上界」随 §9-77③ 一并作废、要重算 | §9-67 ⑤⑥、§9-77③ |
-| `seconds_position`；装饰线**模型侧**旁路；`val_windows` 抽样精度 / `val_every` A/B；RFC-0038/0039 重叠处置、`nll_shuffled_delta` margin、`grad_clip_norm` | §9-64③、§9-65、§9-63、RFC-0038/0039 §5 |
-
-**一次性探针（⚠️ `scripts/local_*` 与 `runs/_*` 均不入库，清理即丢）**：本轮 = `_probe_bpm_purity.py`（窗口本地 vs 全局换算，1107 窗）、
-`_probe_roundtrip_ok.py`/`_probe_duplicate.py`（写盘-读回一致性）、`_e2e_line_audit.py`（模板线轴审计）、`_e2e_checkpoint.py`（按 checkpoint 生成）；更早 = `_probe_grid_snap.py`/`_probe_window_phase.py`（语料 τ 表 0.9292）、
-`_probe_tau_layer_trace.py`（逐层定位）、`_probe_line_strip.py`/`_probe_scorable_share.py`（去表演规模）、`_probe_index_equiv.py`（并行索引逐位一致）、`_probe_val_ratio.py`（跨口径复算）；历史见 §9-70～§9-76。
-⚠️ **口径陷阱**：① `val.batches()` 前 40 批是稀疏层（跨 checkpoint 比较必须固定同一批）；
-② 罕见标签上拟合高维读出会欠拟合（§9-72①，`pos` 特征族那次就是被它掩盖的）；
-③ **探针不要一律丢 CPU**：真实批的全局层是 `O((K·T)²)`（K=104 ⇒ 25.5 GB）⇒ **fp32/CPU 会 OOM、fp32/GPU 会溢出 8 GB
-掉进 Windows 共享显存（GPU 空转、任务"还在跑"）**；正解 = 与训练同口径 `autocast_context(...)` + GPU + **同一时刻只跑一个作业**（§9-77⑧）。
 ## 系统架构
 
 ```

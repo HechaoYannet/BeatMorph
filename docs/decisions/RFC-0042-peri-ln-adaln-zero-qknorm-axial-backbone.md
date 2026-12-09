@@ -1,6 +1,6 @@
 # RFC-0042 — Peri-LN + AdaLN-Zero + QK-Norm 轴向主干与物理轨道重构
 
-- 状态：**验证中** ｜ 提出日期：2026-12-10 ｜ 决定日期：待 CUDA 稳定性探针与门禁验证后确立
+- 状态：**已采纳** ｜ 提出日期：2026-12-10 ｜ 决定日期：2026-12-10
 - 提出者：主会话（依据 `step-0254000.pt` / `quarantine-step-0060000.pt.bad` 实时取证剖析与前沿稳定性文献调研）
 - 影响模块：`beatmorph/field/grid.py`、`beatmorph/generation/model.py`、`beatmorph/infra/config/schema.py`、`beatmorph/infra/train_loop.py`、`beatmorph/infra/checkpoint.py`、`beatmorph/data/dataset.py`、`configs/phigros_masked.yaml`
 
@@ -28,9 +28,9 @@
 3. 增加轴向全局模式（`global_mode: "axial"`，默认写进 `phigros_masked.yaml`）：将昂贵的 $(K\cdot T)^2$ 全局注意力拆分为 **$\tau$ 轴内全窗自注意力 $O(KT^2)$** + **同刻跨线交叉注意力 $O(TK^2)$**，显存降低一个数量级以上（保留 `"joint"` 向后兼容）。
 
 ### B. Peri-LN + AdaLN-Zero + QK-Norm + fp32 输出头
-- 引入 **Peri-LN**（`sublayer` 前后各加独立 `_RMSNorm`，`residual` 保持恒等无缩放通路，兼顾深度梯度穿透与激活有界性，ICML 2025）与 **AdaLN-Zero**（条件路径先过 `_RMSNorm`，`ada_proj` 零初始化，`scale` 经 `2 * tanh` 有界，`gate` 经 `tanh` 有界且初值为 0）。
-- 所有自注意力（$\tau$ 与跨线）及交叉注意力（Audio、Track）的 Q / K 全部施加逐头 `QK-Norm`（`_RMSNorm(d_head)`），彻底杜绝 logits 爆炸与 Rank-1 塌缩；注意力调用不强制 `sdpa_kernel`（遵守 Windows GPU TDR 红线）。
-- 输出头 `FieldHead` 在 **`fp32`** 下运行，并对空间特征 logits 做柔和软顶封（softcap=15）防止 `exp` 溢出的同时保持 `rate_logit` 足够大动态范围以兼容 G1 `initial_head_bias=20.0`。
+- 引入 **Peri-LN**（`sublayer` 前后各加独立 `_RMSNorm`，`residual` 保持恒等无缩放通路，兼顾深度梯度穿透与激活有界性，ICML 2025）与 **AdaLN-Zero**（条件路径先过 `_RMSNorm`，`ada_proj` 零初始化，`scale` 经 `1.5 * tanh` 有界，`gate = tanh(atanh(0.2) + delta)` 有界且初值 `0.2` 保留首步条件梯度响应）。
+- 所有自注意力（$\tau$ 与跨线）及交叉注意力（Audio、Track）的 Q / K 全部施加逐头 `QK-Norm`（`_RMSNorm(d_head)`），彻底杜绝 logits 爆炸与 Rank-1 塌缩；对大窗口（`B·K·T >= 4096`）自动开启 `use_reentrant=False` 激活重计算，注意力调用不强制 `sdpa_kernel`（遵守 Windows GPU TDR 红线）。
+- 输出头 `FieldHead` 在 **`fp32`** 下运行，稀疏先验初始化 `cum_head.bias = -4.0`（`std = 0.02`），对空间特征 logits 做柔和软顶封（softcap=15）防止 `exp` 溢出的同时保持 `rate_logit` 上限仅单侧钳位以兼容 G1 `initial_head_bias=20.0`。
 
 ### C. 无奇点物理轨道编码 + 模态 Dropout + 平衡场嵌入
 - 废除 `nn.LayerNorm(5)`，用基于派生常量的有界物理编码器替代：
@@ -53,6 +53,14 @@
 
 ---
 
-## 4. 关联
+## 4. 验证结果（2026-12-10）
+
+- 门禁自检（`smoke --gates-only` CPU 与 `--device cuda`）：G1 / G3 / G4 全绿（CUDA 上 `479.38 -> 1.07`；G3 `1.57 vs 6.35`）。
+- CUDA `bf16-mixed` 30 步长窗极限压力探针（`T=768, K=16`，含全零静线与空窗）：`skipped_nonfinite = 0`（0 次 NaN/Inf），损失 `21.70 -> 1.21`，稳态 `grad_norm` 中位 `15.04`（原 `5301.1`），`grad_norm_l0_to_last` 中位 `1.52`（范围 `0.79..4.51`，彻底消除深层梯度下溢），激活检查点将峰值显存由 `5.72 GiB` 压至 **`1.75 GiB`**。
+- 真实 MERT 微缩全链路训练与断点续训：G1（`213.23 -> -2.12`，300 步 / 21.1s）/ G3（`-1.17 vs 7.96`）/ G4（150 帧）全绿，`step 2 -> 6` `--resume latest` 无缝续训，`val/ratio` 持续下降（`1.0493 -> 1.0442 -> 1.0358`）。
+
+---
+
+## 5. 关联
 
 - [RESEARCH-2026-11-08](../RESEARCH-2026-11-08-stability-sparsity-validity.md)、[RFC-0032](RFC-0032-local-layer-own-line-tracks.md)、[RFC-0039](RFC-0039-training-baseline-val-and-e2e-artifacts.md)、[RFC-0043](RFC-0043-unbiased-measure-loss-and-continuous-masking.md)

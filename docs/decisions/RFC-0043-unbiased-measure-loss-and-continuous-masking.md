@@ -1,6 +1,6 @@
 # RFC-0043 — 条件测度无偏 Poisson NLL 损失与连续时间计数掩码补全
 
-- 状态：**验证中** ｜ 提出日期：2026-12-10 ｜ 决定日期：待门禁与收敛探针验证后确立
+- 状态：**已采纳** ｜ 提出日期：2026-12-10 ｜ 决定日期：2026-12-10
 - 提出者：主会话（依据 `RFC-0037` 偏差推导与 `sampling.py` 审计）
 - 影响模块：`beatmorph/generation/losses.py`、`beatmorph/generation/masks.py`、`beatmorph/generation/sampling.py`、`beatmorph/infra/config/schema.py`、`beatmorph/infra/train_loop.py`、`configs/phigros_masked.yaml`
 
@@ -42,6 +42,13 @@
 
 ---
 
-## 4. 关联
+## 4. 验证结果（2026-12-10）
+
+- `tests/unit/generation/test_stability_and_structured_head.py` 等 55 项生成层测试全绿：验证了 `loss_reduction="measure"` 在 `Poisson(lambda*=2.0)` 合成目标上的无偏收敛（无 `per_event` 0.68× 收缩偏差）与 `valid_domain_mask` 删失交集、`sample_cosine_occlusion_ratio` 范围分布，以及 `state_fill="counts"` 稀疏计数回填与合法导出。
+- 与 RFC-0042 联合通过 CPU/CUDA `G1/G3/G4` 门禁及真实 MERT `bf16-mixed` 训练/验证全链路。
+
+---
+
+## 5. 关联
 
 - [RFC-0037](RFC-0037-remove-g2-and-per-event-loss.md)、[RFC-0041](RFC-0041-phira-runtime-cleaning-and-censored-domain.md)、[RFC-0042](RFC-0042-peri-ln-adaln-zero-qknorm-axial-backbone.md)

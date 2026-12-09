@@ -150,7 +150,33 @@ uv run python scripts/verify_mert_frame_rate.py --model-dir models/pretrained/m-
 
 ---
 
-## 3. 数据获取：Phira API ✅（`scripts/fetch_phira.py`）
+## 3. 数据获取、MERT 特征与五层清洗（RFC-0041 一键端到端流程）✅
+
+> **高速网络就绪后的一键生产指令（PowerShell）**：
+> `fetch_phira.py`（L0 自动保留全部 `unstable`/未审常规谱作 `silver`，仅隔离 `troll/visual/special`） → `extract_features.py`（75 Hz CUDA MERT） → `clean_dataset.py`（L0–L4 `prpr` 可玩性清洗、75 Hz Onset 对齐质检、右删失域统计与 `pairs.json` 重建） → `beatmorph-train`（Peri-LN + AdaLN-Zero + QK-Norm 轴向主干 + 无偏测度损失）。
+>
+> ```powershell
+> # 1) 全量枚举与选择性下载（8 并发直连 Phira CDN；已入库/已隔离条目自动断点续传）
+> uv run python scripts/fetch_phira.py meta --root data/processed
+> uv run python scripts/fetch_phira.py fetch --root data/processed --workers 8
+>
+> # 2) 离线提取 75Hz MERT-v1-330M 特征（优先读本地 models/pretrained/m-a-p/MERT-v1-330M）
+> #    注：单卡建议单独跑完；若显存充裕亦可按 3 分片 + store 提速，分片间 sha1 键集互不相交
+> uv run python scripts/extract_features.py --root data/processed --device cuda --npz-compression store --log-every 200
+>
+> # 3) 五层 prpr 清洗 + L1 75Hz Onset 互相关对齐质检 + 重建 train/val/test pairs.json
+> uv run python scripts/clean_dataset.py --root data/processed
+>
+> # 4) 先跑 G1/G3/G4 门禁并正式开训（需先设置 worker BLAS 线程上限防止 CPU 过订阅）
+> $env:OMP_NUM_THREADS = "1"; $env:MKL_NUM_THREADS = "1"
+> uv run beatmorph-train --config-name phigros_masked --gates --device cuda
+>
+> # 5) 断点续训（精确恢复 (epoch, slot) 与 best_ratio）及首轮后 gold 锚点离线冲突审计
+> uv run beatmorph-train --config-name phigros_masked --resume latest --device cuda
+> uv run python scripts/clean_dataset.py --root data/processed --audit-checkpoint runs/phigros_masked/<run_timestamp>/checkpoints/best.pt --device cuda
+> ```
+
+### 3.0 数据获取说明：`scripts/fetch_phira.py` ✅
 
 驱动脚本已落地（2026-09-27）。三段式：**枚举** → **预筛**（HTTP Range 取中央目录 + 24 KB 前缀嗅探）
 → **选择性下载**（只取 `info.yml` 指名的谱面条目与音频条目）。数据落 `data/processed/**`

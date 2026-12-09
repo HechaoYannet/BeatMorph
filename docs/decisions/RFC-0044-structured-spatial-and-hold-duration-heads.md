@@ -1,6 +1,6 @@
 # RFC-0044 — 结构化条件空间分布头、Hold 容差配对与合法导出护栏
 
-- 状态：**验证中** ｜ 提出日期：2026-12-10 ｜ 决定日期：待双路积分契约与导出验证后确立
+- 状态：**已采纳** ｜ 提出日期：2026-12-10 ｜ 决定日期：2026-12-10
 - 提出者：主会话（依据历史 `e2e` 产物审计与 `integrate.py` 严格守恒要求）
 - 影响模块：`beatmorph/generation/model.py`、`beatmorph/core/contracts/legality.py`、`beatmorph/decoder/events.py`、`beatmorph/decoder/pipeline.py`、`beatmorph/decoder/postprocess/legality.py`、`beatmorph/io/formats/rpejson/writer.py`
 
@@ -27,7 +27,7 @@ $$\log p(s, c, x \mid h_{k,\tau}) = \log p(s \mid h) + \log p(c \mid s, h) + \lo
 ### B. 容差 Hold 配对、零时长 Hold 拦截与无哨兵导出
 1. **配对容差**：`pair_holds` 新增可选 `hold_pair_x_tol_bins: int = 0`（`DecodeConfig` 默认开启 `2` 格容差），允许同一 `(line_id, side)` 上 `hold_end` 在局部合理宽度内配对到前序 `hold`；所有未配对或退化产生 `hold_time_s <= 0.0` 的 Hold 由后处理统一清理并留痕。
 2. **红线 6 新增 `HOLD_ZERO_LENGTH`**：在 `contracts/legality.py` 新增 `ViolationKind.HOLD_ZERO_LENGTH` 与 `EditKind.DROP_HOLD_ZERO_LENGTH`，在 `check_events` / `fix_events` 与 `check_chart` / `fix_chart` 对 `type == HOLD` 且 `hold_time <= 0` 强制检出并留痕丢弃（`TAP`/`DRAG`/`FLICK` 的 `hold_time == 0` 保持合法）。
-3. **无哨兵导出（`writer.py`）**：写出 RPEJSON 前计算谱面有效拍界 `tail_horizon_beats = max(ceil(max_chart_beats) + 1, 1)`，将 `fill_gaps` 填充的 `RPE_EVENT_TAIL_BEATS`（`31250000`）常值尾帧截断钳位到 `tail_horizon_beats`，确保写出谱面行为在有效播放区间内逐位等价且导出文件不含任何 `31250000` 哨兵。
+3. **无哨兵导出（`writer.py`）**：识别并略去 `fill_gaps` 自动追加的末尾常量保持哨兵（读回时由 `fill_gaps` 确定性无损重建），对其余 `RPE_EVENT_TAIL_BEATS`（`31250000`）关键帧钳位到有效拍界 `tail_horizon_beats = max(ceil(max_chart_beats) + 1, 1)`，兼顾导出无 `31250000` 哨兵与字节级往返幂等（`write -> parse -> write`）。
 
 ---
 
@@ -38,6 +38,14 @@ $$\log p(s, c, x \mid h_{k,\tau}) = \log p(s \mid h) + \log p(c \mid s, h) + \lo
 
 ---
 
-## 4. 关联
+## 4. 验证结果（2026-12-10）
+
+- 结构化条件空间头 `log_p_side + log_p_chan + log_p_x`（含 `X` 轴 1D 空间卷积）满足概率归一化与双路积分恒等式（`test_stability_and_structured_head.py` 与 `field/integrate` 误差 `< 1e-6`）。
+- 合法性与导出测试：`HOLD_ZERO_LENGTH` 100% 检出清理；`pair_holds` x 容差 `2` 格配对通过；`writer.py` 导出实测 `0` 个 `31250000` 哨兵且往返 `pose_at` 无损。
+- 端到端 CUDA 生成 + 导出往返验证（`step-0000006.pt` + 装饰线复原）：`is_legal=True`、`violations=0`、`roundtrip_legal=True`。
+
+---
+
+## 5. 关联
 
 - [RFC-0030](RFC-0030-decoder-export-contract-ownership.md)、[RFC-0040](RFC-0040-time-base-and-format-grid.md)、[RFC-0042](RFC-0042-peri-ln-adaln-zero-qknorm-axial-backbone.md)

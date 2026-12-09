@@ -25,7 +25,7 @@ import math
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Sized
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
@@ -595,10 +595,23 @@ def evaluate_val(
                         contrasts[name] = masked_nll(
                             perturbed, perturbed_output.lam, reweight=reweight
                         )
+                full_lam = output.lam
+                if (
+                    bool(getattr(getattr(model, "config", None), "mask_lambda", False))
+                    and batch.occlusion is not None
+                ):
+                    from dataclasses import replace
+
+                    all_occluded = replace(
+                        batch, occlusion=torch.ones_like(batch.occlusion, dtype=torch.bool)
+                    )
+                    with autocast_context(precision, device):
+                        full_output = model(all_occluded, compute_loss=False)
+                    full_lam = full_output.lam
                 accumulator.add(
                     readout,
                     nll_shuffled=shuffled_nll,
-                    nll_full_event=full_event_nll(batch, output.lam),
+                    nll_full_event=full_event_nll(batch, full_lam),
                     contrasts=contrasts,
                 )
     finally:
@@ -776,6 +789,8 @@ class TrainReport:
     #: 续训起点（checkpoint 路径与已完成步数）；None = 从头训练。
     resumed_from: str | None = None
     resumed_step: int = 0
+    resumed_best_ratio: float | None = None
+    resumed_best_ratio_step: int = 0
 
     def to_metrics(self) -> dict[str, Any]:
         """metrics.json 的载荷（**不含**权重；plan 07 §3.2）。"""
@@ -1044,6 +1059,13 @@ def _apply_resume(
             raise RuntimeError(f"优化器状态无法恢复（{exc}）：拒绝从半个状态续训") from exc
     report.resumed_from = str(resume_from)
     report.resumed_step = loaded.meta.step
+    raw_best_ratio = loaded.extra.get("best_ratio")
+    if isinstance(raw_best_ratio, int | float) and math.isfinite(float(raw_best_ratio)):
+        report.resumed_best_ratio = float(raw_best_ratio)
+        raw_best_step = loaded.extra.get("best_ratio_step", 0)
+        report.resumed_best_ratio_step = (
+            int(raw_best_step) if isinstance(raw_best_step, int | float) else 0
+        )
     start_step = loaded.meta.step + 1
     logger.info(
         "续训：%s 已完成 %d 步，从第 %d 步跑到 %d",
@@ -1064,6 +1086,7 @@ def _save_best(
     data_rev: str,
     gates_green: bool,
     reason: str,
+    extra: Mapping[str, Any] | None = None,
 ) -> Path:
     """刷新最优快照 `best.pt`（**判据由调用方给出**，本函数只负责写盘与留痕）。
 
@@ -1086,6 +1109,7 @@ def _save_best(
         data_rev=data_rev,
         git_rev=git_rev(artifacts.root),
         gates_green=gates_green,
+        extra=extra,
     )
     logger.info("最优快照 best.pt @step %d（%s）", step, reason)
     return path
@@ -1101,6 +1125,7 @@ def _save_step(
     data_rev: str,
     gates_green: bool,
     report: TrainReport,
+    extra: Mapping[str, Any] | None = None,
 ) -> Path:
     """存一个步级 checkpoint（**先写后删**），然后旋转旧文件。
 
@@ -1117,6 +1142,7 @@ def _save_step(
         git_rev=git_rev(artifacts.root),
         gates_green=gates_green,
         optimizer=optimizer,
+        extra=extra,
     )
     report.checkpoints.append(path.name)
     best_path = artifacts.checkpoints / BEST_CHECKPOINT_NAME
@@ -1298,8 +1324,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     #: 训练损失的最优（`metrics.json` 的 best_loss，**语义不变**）。
     best = float("inf")
     #: `val/ratio` 的最优（**模型选择判据**，A8）；None = 尚未测过或没有 val。
-    best_ratio: float | None = None
-    best_ratio_step = 0
+    best_ratio: float | None = report.resumed_best_ratio
+    best_ratio_step = report.resumed_best_ratio_step
     #: 因非有限损失/梯度被**跳过**的步数（plan 07 §9-83；不改 lr、不改配置，故不进续训指纹）。
     skipped_nonfinite = 0
     log_every = max(1, int(cfg.run.log_every))
@@ -1461,6 +1487,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                         data_rev=data_rev,
                         gates_green=gates_green,
                         reason=f"val/ratio={ratio:.6f}（{previous}）",
+                        extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
                     )
             e2e_due = e2e_every > 0 and step % e2e_every == 0
             if e2e_due:
@@ -1481,6 +1508,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     data_rev=data_rev,
                     gates_green=gates_green,
                     report=report,
+                    extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
                 )
                 if val is None and value <= best:
                     # 无 val（val_every=0 / 合成来源）：沿用训练损失口径的旧行为。
@@ -1689,17 +1717,31 @@ class ManifestBatchSource:
         else:
             yield from self._batches_parallel(start_step=start_step, first=first, workers=workers)
 
+    def _seek_steps(self, skip_steps: int, *, batch_size: int) -> tuple[WindowPlan, int]:
+        """按**跨 epoch 步数**定位续训起点 `(当前 plan, epoch 内从 1 起的批序号)`（O(epoch)）。"""
+        remaining = max(0, int(skip_steps))
+        while True:
+            plan = self.plan(chunk=batch_size)
+            starts = plan.batch_starts(batch_size)
+            batches_in_epoch = int(starts.shape[0])
+            if batches_in_epoch <= 0:
+                raise ValueError("索引里有 0 个批次：无法定位续训位置")
+            if remaining < batches_in_epoch:
+                self._cursor = int(starts[remaining])
+                return plan, remaining + 1
+            remaining -= batches_in_epoch
+            self._start_next_epoch()
+
     def _seek(self, consumed: int) -> None:
-        """把游标定位到本 epoch 的第 `consumed` 个槽位（续训 O(1)）。"""
-        plan = self.plan()
-        if consumed >= plan.n_windows:  # pragma: no cover - 续训步数不会超过一个 epoch
-            raise ValueError(f"续训定位超出本 epoch（consumed={consumed} >= {plan.n_windows}）")
-        self._cursor = max(0, int(consumed))
+        """把游标定位到第 `consumed` 个已消费批之后（兼容入口，支持跨 epoch）。"""
+        batch_size = max(1, int(self.cfg.optim.batch_size))
+        self._seek_steps(consumed, batch_size=batch_size)
 
     def _batches_sync(self, *, start_step: int, first: FieldBatch | None) -> Iterator[FieldBatch]:
-        """同步路径（workers=0；门禁、冒烟与默认 CI 走它，行为与重构前一致）。"""
+        """同步路径（workers=0；门禁、冒烟与默认 CI 走它，支持跨 epoch 续训）。"""
+        batch_size = max(1, int(self.cfg.optim.batch_size))
         if first is None and start_step > 1:
-            self._seek(start_step - 1)
+            self._seek_steps(start_step - 1, batch_size=batch_size)
         if first is not None:
             yield first
         while True:
@@ -1747,19 +1789,14 @@ class ManifestBatchSource:
                 workers,
             )
         dataset = self._ensure()
-        step = int(start_step)
         if first is not None:
-            # 探测批已在主进程取走 ⇒ 计划槽位 0 已消费，本轮从槽位 1 所在的批次继续。
-            self._cursor = 1
+            # 探测批已在主进程取走 ⇒ 计划第 1 批已消费，本轮从 epoch 0 第 2 批继续。
+            self._cursor = len(first) if isinstance(first, Sized) else int(first.batch_size())
             yield first
-            step += 1
+            epoch_step = 2
         else:
-            self._cursor = step - 1
-        # ⚠️ 外层循环 = **跨 epoch 的无限流**（plan 07 §9-82）。旧写法在 loader 排空后直接
-        # return ⇒ 训练循环的 next(stream) 抛 StopIteration 把整个 run 打断（实测：
-        # limit=2 的小切片在第 53 步、正好一个 epoch 处崩）。全量 train 有 175 723 窗，
-        # 20 万步的 run 会在 epoch 边界上踩到同一条路 —— 所以这里必须是无限流。
-        epoch_step = step
+            _, epoch_step = self._seek_steps(int(start_step) - 1, batch_size=batch_size)
+        # ⚠️ 外层循环 = **跨 epoch 的无限流**（plan 07 §9-82）。
         while True:
             plan = self.plan(chunk=batch_size)
             sampler = PlanBatchSampler(plan, batch_size=batch_size, start_step=epoch_step)
@@ -2147,6 +2184,7 @@ def _assemble_selection(
     quotas: Sequence[int],
     taken: Sequence[int],
     k_values: Sequence[int] | None,
+    density_source: str | None = None,
 ) -> ValSelection:
     """把「选了什么」固化成 :class:`ValSelection`（含**集合指纹**与分位）。
 
@@ -2176,7 +2214,11 @@ def _assemble_selection(
         batches=len(chunks),
         val_batch=batch,
         stratified=counts is not None,
-        density_source="window_cache" if counts is not None else "unavailable",
+        density_source=(
+            density_source
+            if density_source is not None
+            else ("window_cache" if counts is not None else "unavailable")
+        ),
         strata=strata,
         event_quantiles=None
         if counts is None
@@ -2386,6 +2428,11 @@ class ManifestValSource:
         population = [int(np.count_nonzero(labels == index)) for index in range(len(bounds))]
         quotas = _top_up(_largest_remainder(population, total), population, total)
         chunks, taken = _stratified_chunks(per_bucket, buckets, labels, quotas, batch=batch)
+        density_source = (
+            "plan_index"
+            if (counts is not None and getattr(density, "_window_cache", object()) is None)
+            else ("window_cache" if counts is not None else "unavailable")
+        )
         return _assemble_selection(
             requested=requested,
             batch=batch,
@@ -2397,6 +2444,7 @@ class ManifestValSource:
             quotas=quotas,
             taken=taken,
             k_values=[int(density.window_line_count(index) or 0) for index in _flat(chunks)],
+            density_source=density_source,
         )
 
     def batches(self) -> Iterator[FieldBatch]:

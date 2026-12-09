@@ -204,3 +204,89 @@ def test_open_existing_rejects_missing_dir(tmp_path: Path) -> None:
     """续训目标不存在时报错（不悄悄新建一个空目录）。"""
     with pytest.raises(FileNotFoundError):
         RunArtifacts.open_existing(tmp_path / "nope")
+
+
+def test_resume_persists_best_ratio_and_mask_lambda_val_full_event_is_finite(
+    tmp_path: Path,
+) -> None:
+    """续训必须保留历史 `best_ratio` 不被更差 val 覆盖；`mask_lambda=True` 下 `val_nll_full_event` 有限。"""
+    import math
+
+    import torch
+
+    from beatmorph.infra.checkpoint import load_checkpoint
+    from beatmorph.infra.train_loop import evaluate_val
+    from tests.unit.generation._builders import make_batch, make_counts, make_grid
+
+    cfg = _cfg(
+        model={"mask_lambda": True},
+        optim={"val_every": 1, "max_steps": 2},
+        run={"save_every": 2, "keep_last": 2, "log_every": 1},
+    )
+    grid = make_grid(t_bins=32)
+    counts = make_counts(batch=1, k=2, grid=grid, events=4, holds=0, seed=0)
+    from beatmorph.generation.masks import build_occlusion_batch
+
+    occ, _ = build_occlusion_batch(counts, ratio=0.5, seed=0)
+    fixed_batch = make_batch(batch=1, k=2, grid=grid, counts=counts, occlusion=occ, audio_dim=16)
+
+    class _StubVal:
+        def describe(self) -> str:
+            return "stub-val"
+
+        def windows(self) -> int:
+            return 1
+
+        def batches(self):
+            yield fixed_batch
+
+    artifacts = _artifacts(tmp_path)
+    val_stub = _StubVal()
+    train(
+        cfg,
+        source=SmokeBatchSource(cfg, seed=0, k_lines=2),
+        artifacts=artifacts,
+        data_rev="rev-1",
+        gates_green=True,
+        val_source=val_stub,
+    )
+    best_before = load_checkpoint(
+        artifacts.checkpoints / BEST_CHECKPOINT_NAME,
+        cfg=cfg,
+        data_rev="rev-1",
+    )
+    # 读出 val_nll_full_event：即使 mask_lambda=True 也不应是 +inf
+    from beatmorph.infra.train_loop import model_from_config
+
+    probe_model = model_from_config(cfg, grid, seed=0)
+    scalars, _ = evaluate_val(probe_model, val_stub, device=torch.device("cpu"))
+    assert math.isfinite(scalars["val_nll_full_event"])
+
+    # 人为将已存 best_ratio 设成极优（0.01）后注入 step checkpoint 并续训，不应被新 val 覆盖 best.pt
+    step_ckpt = list_checkpoints(artifacts.root)[-1][1]
+    payload = torch.load(step_ckpt, map_location="cpu", weights_only=True)
+    payload["extra"] = {"best_ratio": 0.01, "best_ratio_step": 1}
+    torch.save(payload, step_ckpt)
+    best_step_before = best_before.meta.step
+    resume_cfg = _cfg(
+        model={"mask_lambda": True},
+        optim={"val_every": 1, "max_steps": 3},
+        run={"save_every": 2, "keep_last": 2, "log_every": 1},
+    )
+    report2 = train(
+        resume_cfg,
+        source=SmokeBatchSource(resume_cfg, seed=0, k_lines=2),
+        artifacts=artifacts,
+        data_rev="rev-1",
+        gates_green=True,
+        resume_from=step_ckpt,
+        val_source=val_stub,
+    )
+    assert report2.resumed_best_ratio == pytest.approx(0.01)
+    assert report2.resumed_best_ratio_step == 1
+    best_after = load_checkpoint(
+        artifacts.checkpoints / BEST_CHECKPOINT_NAME,
+        cfg=resume_cfg,
+        data_rev="rev-1",
+    )
+    assert best_after.meta.step == best_step_before

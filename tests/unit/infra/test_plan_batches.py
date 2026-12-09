@@ -147,3 +147,15 @@ def test_batches_stream_is_lazy(monkeypatch: pytest.MonkeyPatch) -> None:
     assert source.coverage()["windows_seen"] == 0.0
     next(stream)
     assert source.coverage()["windows_seen"] == 1.0
+
+
+def test_resume_seeks_across_multiple_epochs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`start_step` 超过单 epoch 批数时正确翻 epoch（同步与并行口径逐位一致）。"""
+    total_per_epoch = sum(rows * per_row for rows, per_row in BUCKETS)
+    assert total_per_epoch == 136
+    full_sync = _take(_source(monkeypatch, workers=0), total_per_epoch + 5)
+    for workers in (0, 2):
+        resumed = _source(monkeypatch, workers=workers)
+        tail = _take(resumed, 5, start_step=total_per_epoch + 1)
+        assert tail == full_sync[total_per_epoch : total_per_epoch + 5]
+        assert resumed.coverage()["epoch"] > 1.0

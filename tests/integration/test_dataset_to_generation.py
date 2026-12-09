@@ -185,6 +185,13 @@ def test_dataset_pickle_round_trip_drops_derived_state(tmp_path: Path) -> None:
     assert torch.equal(after.counts, before.counts)
     assert torch.equal(after.audio_emb, before.audio_emb)
     assert torch.equal(after.line_tracks, before.line_tracks)
+    # 无 window_cache 时索引期即可 O(1) 回答每窗事件数与判定线数（含重开缓存读回）
+    assert dataset._window_cache is None
+    assert dataset.window_event_count(0) == int(before.counts.sum())
+    assert dataset.window_line_count(0) == K_LINES
+    reloaded = _dataset(tmp_path)
+    assert reloaded.window_event_count(0) == int(before.counts.sum())
+    assert reloaded.window_line_count(0) == K_LINES
 
 
 def test_dataset_window_trains_generation_on_cpu(tmp_path: Path) -> None:

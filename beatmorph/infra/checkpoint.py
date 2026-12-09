@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -152,6 +152,7 @@ class LoadedCheckpoint:
     meta: CheckpointMeta
     model_state: Mapping[str, Any]
     optimizer_state: Mapping[str, Any] | None
+    extra: Mapping[str, Any] = field(default_factory=dict)
 
 
 def save_checkpoint(
@@ -298,8 +299,11 @@ def load_checkpoint(
     if problems:
         raise ResumeMismatchError("拒绝恢复 " + str(target) + "：\n  - " + "\n  - ".join(problems))
     logger.info("恢复 checkpoint %s（step=%d，git=%s）", target, meta.step, meta.git_rev)
+    raw_extra = payload.get("extra")
+    extra = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
     return LoadedCheckpoint(
         meta=meta,
         model_state=dict(payload.get("model_state", {})),
         optimizer_state=payload.get("optimizer_state"),
+        extra=extra,
     )

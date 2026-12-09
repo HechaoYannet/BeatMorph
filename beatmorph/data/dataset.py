@@ -181,7 +181,7 @@ class DatasetManifestError(ValueError):
 
 
 #: 索引缓存的格式版本：**改了窗口规划口径就要 +1**（否则旧缓存会被当成新口径复用）。
-_PLAN_CACHE_VERSION: int = 1
+_PLAN_CACHE_VERSION: int = 2
 #: 索引缓存默认目录名（放在清单旁边；`data/processed/` 不入库）。
 _PLAN_CACHE_DIRNAME: str = ".dataset_index"
 
@@ -692,7 +692,7 @@ class DatasetIndexStats:
 
 @dataclass(frozen=True, slots=True)
 class _WindowEntry:
-    """索引项：一个窗口的定位信息。
+    """索引项：一个窗口的定位信息与轻量统计。
 
     `bpm_eff` 是该窗口局部网格的等效 BPM（= 60 / J(tau_start)），与 `(x_bins, t_window)`
     一起构成**网格身份**（:meth:`ChartPairDataset.grid_key`）——只有身份相同的窗口
@@ -703,6 +703,8 @@ class _WindowEntry:
     window_index: int
     tau_start_bins: int
     bpm_eff: float
+    n_events: int = -1
+    n_lines: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -725,6 +727,8 @@ class _RowPlan:
     skipped_no_context: int
     dropped_events_no_context: int
     shifted: int
+    n_events: tuple[int, ...] = ()
+    n_lines: int = 0
 
 
 @dataclass(slots=True)
@@ -918,6 +922,8 @@ def save_plan_cache(path: Path, plan: _DatasetPlan, *, fingerprint: str) -> None
             window_index=np.asarray([e.window_index for e in entries], dtype=np.int32),
             tau_start_bins=np.asarray([e.tau_start_bins for e in entries], dtype=np.int32),
             bpm_eff=np.asarray([e.bpm_eff for e in entries], dtype=np.float64),
+            n_events=np.asarray([e.n_events for e in entries], dtype=np.int32),
+            n_lines=np.asarray([e.n_lines for e in entries], dtype=np.int32),
             fingerprint=np.asarray(fingerprint),
             stats=np.asarray(json.dumps(dataclasses.asdict(plan.stats), ensure_ascii=False)),
         )
@@ -944,12 +950,16 @@ def load_plan_cache(path: Path, *, fingerprint: str) -> _DatasetPlan | None:
                     window_index=int(window),
                     tau_start_bins=int(start),
                     bpm_eff=float(bpm),
+                    n_events=int(n_ev),
+                    n_lines=int(n_ln),
                 )
-                for row, window, start, bpm in zip(
+                for row, window, start, bpm, n_ev, n_ln in zip(
                     data["row_index"],
                     data["window_index"],
                     data["tau_start_bins"],
                     data["bpm_eff"],
+                    data["n_events"],
+                    data["n_lines"],
                     strict=True,
                 )
             )
@@ -1105,36 +1115,40 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         """
         return self._no_context_fallbacks
 
-    # ── 廉价密度读数（RFC-0039 R2：val 分层抽样用）──────────────
+    # ── 廉价密度读数（RFC-0039 R2 / RFC-0042：索引与缓存双通路）──────────────
     def window_event_count(self, index: int) -> int | None:
-        """第 `index` 个窗口的**事件数**；不可廉价取得时返回 None（**不静默取 0**）。
-
-        为什么要有「None」这条：事件数只能从**窗口预切缓存**的稀疏计数里廉价读到；
-        无缓存时唯一的办法是物化整个样本（含音频，0.85 s/窗）。把「拿不到」与
-        「真的是 0 事件」混成一个数（0）会让分层抽样把全体窗口塞进「空窗层」——
-        那正是本机制要修的偏差，所以这里必须显式区分。
-        """
+        """第 `index` 个窗口的**事件数**：优先读索引期记录，其次窗口预切缓存；不可得返回 None。"""
         reader = self._window_cache
-        if reader is None:
-            return None
-        total = len(reader)
-        if index < 0:
-            index += total
-        if not 0 <= index < total:
+        if reader is not None:
+            total = len(reader)
+            pos = index + total if index < 0 else index
+            if not 0 <= pos < total:
+                raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
+            return reader.event_count(pos)
+        plan = self._ensure_plan()
+        total = len(plan.entries)
+        pos = index + total if index < 0 else index
+        if not 0 <= pos < total:
             raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
-        return reader.event_count(index)
+        count = int(plan.entries[pos].n_events)
+        return None if count < 0 else count
 
     def window_line_count(self, index: int) -> int | None:
-        """第 `index` 个窗口的 **K**（判定线条数）；同 :meth:`window_event_count`：缓存才有。"""
+        """第 `index` 个窗口的 **K**（判定线条数）：优先读索引期记录，其次窗口预切缓存。"""
         reader = self._window_cache
-        if reader is None:
-            return None
-        total = len(reader)
-        if index < 0:
-            index += total
-        if not 0 <= index < total:
+        if reader is not None:
+            total = len(reader)
+            pos = index + total if index < 0 else index
+            if not 0 <= pos < total:
+                raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
+            return reader.line_count(pos)
+        plan = self._ensure_plan()
+        total = len(plan.entries)
+        pos = index + total if index < 0 else index
+        if not 0 <= pos < total:
             raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
-        return reader.line_count(index)
+        lines = int(plan.entries[pos].n_lines)
+        return None if lines < 0 else lines
 
     def grid_key(self, index: int) -> tuple[int, int, float]:
         """第 `index` 个窗口的**网格身份** `(x_bins, t_window, bpm_eff)`。
@@ -1419,8 +1433,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             counters.dropped_events_no_visible_context += planned.dropped_events_no_context
             counters.shifted_windows += planned.shifted
             counters.dropped_tail_bins += planned.dropped_tail_bins
-            for window_index, (start, bpm_eff) in enumerate(
-                zip(planned.starts, planned.bpm_effs, strict=True),
+            for window_index, (start, bpm_eff, win_events) in enumerate(
+                zip(planned.starts, planned.bpm_effs, planned.n_events, strict=True),
             ):
                 entries.append(
                     _WindowEntry(
@@ -1428,6 +1442,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                         window_index=window_index,
                         tau_start_bins=int(start),
                         bpm_eff=float(bpm_eff),
+                        n_events=int(win_events),
+                        n_lines=int(planned.n_lines),
                     ),
                 )
         if not serial:
@@ -1720,6 +1736,7 @@ def _plan_windows(
     points = _event_points(chart, grid.bpm_points, t_bins, grid.spec(len(chart.lines)))
     starts: list[int] = []
     bpm_effs: list[float] = []
+    window_events: list[int] = []
     skipped_hold = 0
     skipped_bpm = 0
     skipped_no_context = 0
@@ -1750,9 +1767,12 @@ def _plan_windows(
             shifted += 1
         starts.append(chosen)
         bpm_effs.append(_effective_bpm(grid.bpm_points, chosen * TAU_GRID_DT))
+        window_events.append(int(n_events))
     return _RowPlan(
         starts=tuple(starts),
         bpm_effs=tuple(bpm_effs),
+        n_events=tuple(window_events),
+        n_lines=len(chart.lines),
         dropped_tail_bins=t_bins - n_nominal * width,
         skipped_hold=skipped_hold,
         skipped_bpm=skipped_bpm,

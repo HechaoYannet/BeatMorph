@@ -43,7 +43,7 @@ from torch import Tensor
 from beatmorph.core.contracts import RPE_TRACK_FIELDS, EventKeyframe, PhigrosChart
 from beatmorph.field.grid import FieldGrid
 
-__all__ = ["line_tracks_at", "line_tracks_tensor"]
+__all__ = ["line_tracks_at", "line_tracks_tensor", "sample_world_tracks"]
 
 #: 普通轨通道数 = len(RPE_TRACK_FIELDS)（派生量，**不得**写死 5）
 N_TRACK_CHANNELS: int = len(RPE_TRACK_FIELDS)
@@ -170,13 +170,61 @@ def _track_values_many(
     return out
 
 
-def line_tracks_at(chart: PhigrosChart, taus: NDArray[np.float64] | Sequence[float]) -> Tensor:
+def _compose_world_poses(
+    chart: PhigrosChart,
+    local64: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """沿 father 链在全部 tau 点上同步刚体合成世界系 `(x, y, rotate_deg)`（与 `JudgeLine.pose_at` 逐位一致）。"""
+    out = local64.copy()
+    if all(line.father == -1 for line in chart.lines):
+        return out
+    cached: dict[int, tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]] = {}
+
+    def _resolve(
+        index: int,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+        if index in cached:
+            return cached[index]
+        line = chart.lines[index]
+        dx = local64[index, :, 0]
+        dy = local64[index, :, 1]
+        drot = local64[index, :, 2]
+        if line.father == -1:
+            pose = (dx.copy(), dy.copy(), drot.copy())
+        else:
+            px, py, prot = _resolve(line.father)
+            rad = np.deg2rad(prot)
+            cos_a = np.cos(rad)
+            sin_a = np.sin(rad)
+            wx = px + dx * cos_a - dy * sin_a
+            wy = py + dx * sin_a + dy * cos_a
+            wrot = (prot + drot) if line.rotate_with_father else drot.copy()
+            pose = (wx, wy, wrot)
+        cached[index] = pose
+        return pose
+
+    for line_index in range(len(chart.lines)):
+        wx, wy, wrot = _resolve(line_index)
+        out[line_index, :, 0] = wx
+        out[line_index, :, 1] = wy
+        out[line_index, :, 2] = wrot
+    return out
+
+
+def line_tracks_at(
+    chart: PhigrosChart,
+    taus: NDArray[np.float64] | Sequence[float],
+    *,
+    world_space: bool = False,
+) -> Tensor:
     """在给定的 **绝对 tau**（拍）序列上求值：返回 `(K, T, len(RPE_TRACK_FIELDS))` float32。
 
     Args:
         chart: 谱面 IR（判定线事件轨的唯一来源）。
         taus: 求值点（**拍**，绝对 tau 轴；窗口样本必须传
             `窗口起点 + grid.tau_centers()`，否则事件轨会整体平移）。
+        world_space: True 时将 `(move_x, move_y, rotate)` 沿 father 链合成为世界舞台系，
+            同时保留本线自身的 `alpha` 与 `speed`。
 
     Returns:
         `(K, T, F)` float32 张量；通道顺序 == :data:`RPE_TRACK_FIELDS`，
@@ -188,9 +236,9 @@ def line_tracks_at(chart: PhigrosChart, taus: NDArray[np.float64] | Sequence[flo
         （窗口局部网格的 tau 轴从 0 起），因此分成两层 API——两者**不复制**任何逻辑。
     """
     points = np.asarray(taus, dtype=np.float64).reshape(-1)
-    values: NDArray[np.float32] = np.empty(
+    values64: NDArray[np.float64] = np.empty(
         (len(chart.lines), points.shape[0], N_TRACK_CHANNELS),
-        dtype=np.float32,
+        dtype=np.float64,
     )
     for line_index, line in enumerate(chart.lines):
         for field_index, field_name in enumerate(RPE_TRACK_FIELDS):
@@ -199,11 +247,26 @@ def line_tracks_at(chart: PhigrosChart, taus: NDArray[np.float64] | Sequence[flo
             total = np.zeros(points.shape, dtype=np.float64)
             for layer in line.event_layers:
                 total += _track_values_many(getattr(layer, field_name), points)
-            values[line_index, :, field_index] = total
-    return torch.from_numpy(values)
+            values64[line_index, :, field_index] = total
+    if world_space:
+        values64 = _compose_world_poses(chart, values64)
+    return torch.from_numpy(values64.astype(np.float32))
 
 
-def line_tracks_tensor(chart: PhigrosChart, grid: FieldGrid) -> Tensor:
+def sample_world_tracks(
+    chart: PhigrosChart,
+    taus: NDArray[np.float64] | Sequence[float],
+) -> Tensor:
+    """在绝对 tau 上求世界舞台系判定线轨迹（含 father 刚体旋转复合，保留自线 alpha/speed）。"""
+    return line_tracks_at(chart, taus, world_space=True)
+
+
+def line_tracks_tensor(
+    chart: PhigrosChart,
+    grid: FieldGrid,
+    *,
+    world_space: bool = False,
+) -> Tensor:
     """在 `grid.tau_centers()` 上求值：返回 `(K, T, len(RPE_TRACK_FIELDS))` float32。
 
     这是 plan 04 §3.2 输入契约里 `line_tracks` 的**单样本**形式
@@ -212,6 +275,7 @@ def line_tracks_tensor(chart: PhigrosChart, grid: FieldGrid) -> Tensor:
     Args:
         chart: 谱面 IR。
         grid: 已绑定 tau 轴的网格（`t_bins > 0`）；求值点是 `grid.tau_centers()`。
+        world_space: True 时沿 father 链合成为世界系轨迹。
 
     Raises:
         ValueError: `grid.t_bins <= 0`（未绑定时间轴）。
@@ -222,7 +286,7 @@ def line_tracks_tensor(chart: PhigrosChart, grid: FieldGrid) -> Tensor:
     """
     if grid.t_bins <= 0:
         raise ValueError(f"line_tracks_tensor 需要已绑定 tau 轴的网格，得到 t_bins={grid.t_bins}")
-    tracks = line_tracks_at(chart, grid.tau_centers())
+    tracks = line_tracks_at(chart, grid.tau_centers(), world_space=world_space)
     expected = (len(chart.lines), grid.t_bins, N_TRACK_CHANNELS)
     if tuple(tracks.shape) != expected:
         raise AssertionError(f"line_tracks 形状必须是 {expected}，得到 {tuple(tracks.shape)}")

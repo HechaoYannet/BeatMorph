@@ -249,6 +249,7 @@ def find_corpus_row(
                     "chart_path": row.chart_path,
                     "difficulty": row.difficulty,
                     "song_key": row.song_key,
+                    "info_offset_s": row.info_offset_s,
                 }
     logger.info("e2e 清单查找：%d 行里没有 feature_key=%s", rows_seen, audio_key[:12])
     return None
@@ -265,7 +266,11 @@ def resolve_template(
     from beatmorph.data.parsers.rpejson import parse_rpejson
 
     if inputs.chart is not None:
-        chart = parse_rpejson(inputs.chart.read_bytes(), ChartSource(sniff_evidence="e2e"))
+        chart = parse_rpejson(
+            inputs.chart.read_bytes(),
+            ChartSource(sniff_evidence="e2e"),
+            strict=False,
+        )
         return chart, {
             "source": "meta.json",
             "path": str(inputs.chart),
@@ -277,13 +282,14 @@ def resolve_template(
         path = Path(chart_dir) / str(payload["chart_path"])
         if not path.exists():
             raise E2EInputError(f"清单里的谱面不存在：{path}")
-        chart = parse_rpejson(path.read_bytes(), ChartSource(sniff_evidence="e2e"))
+        chart = parse_rpejson(path.read_bytes(), ChartSource(sniff_evidence="e2e"), strict=False)
         return chart, {
             "source": f"manifest:{split}",
             "path": str(path),
             "sha1": sha1_file(path),
             "chart_id": payload["chart_id"],
             "song_key": payload["song_key"],
+            "info_offset_s": float(payload.get("info_offset_s") or 0.0),
         }
     logger.warning(
         "e2e：清单里找不到这首曲子的谱面 ⇒ 退化为**无条件生成**（合成模板 bpm=%g / K=%d）",
@@ -587,17 +593,40 @@ def _resolve_line_axis(
     template_info: dict[str, Any],
     cfg: TrainConfig,
 ) -> tuple[PhigrosChart, dict[str, Any], list[int] | None]:
-    """按训练口径决定**生成用的线轴**（RFC-0040 §3 / plan 07 §9-86）。
+    """按训练口径决定**生成用的线轴**（RFC-0040 §3 / RFC-0041）。
 
-    `data.scorable_target=True` 时训练用的是去表演子谱面（真线 ∪ 祖先、**重编号**），生成侧若直接
-    喂整张模板，「模型的第 k 条线」就是训练里另一条线 —— line embedding 全错配而**不报错**。
+    `data.clean_chart=True` 或 `data.scorable_target=True` 时训练用的是去表演子谱面（真线 ∪ 祖先、
+    **重编号**），生成侧若直接喂整张模板，「模型的第 k 条线」就是训练里另一条线。
     做法：在子谱面上生成，导出前把装饰线按原索引原样插回（`restore_full_lines`）。
 
     Returns:
         `(生成用的模板, 补齐了 line_axis 的 template_info, 原索引列表或 None)`。
     """
-    if not bool(cfg.data.scorable_target):
+    use_clean = bool(getattr(cfg.data, "clean_chart", False))
+    use_scorable = bool(getattr(cfg.data, "scorable_target", False))
+    if not (use_clean or use_scorable):
         return template_full, template_info, None
+    if use_clean:
+        if not template_full.notes and str(template_info.get("source") or "") == "synthetic":
+            return template_full, template_info, None
+        from beatmorph.data.cleaning import clean_chart_for_training
+
+        try:
+            cleaned = clean_chart_for_training(template_full)
+        except ValueError as exc:
+            raise E2EInputError(
+                "模板谱面经 L2/L3 清洗后没有任何可玩 note——换模板，或关掉 data.clean_chart",
+            ) from exc
+        template = cleaned.chart
+        line_order: list[int] = list(cleaned.kept_line_ids)
+        info = dict(template_info)
+        info["line_axis"] = {
+            "clean_chart": True,
+            "playable_lines": len(template.lines),
+            "restored_lines": len(template_full.lines),
+        }
+        return template, info, line_order
+
     line_order = subchart_line_order(template_full)
     if not line_order:
         raise E2EInputError(
@@ -662,6 +691,9 @@ def generate_chart(
     if tau_end <= 0.0:
         raise E2EInputError(f"τ 轴终点为 {tau_end}s（谱面与音频都没有时长？）")
     grid = FieldGrid(x_bins=int(cfg.data.x_bins)).for_chart(template, tau_end_s=tau_end)
+    total_offset_s = float(template.meta.offset_ms) / 1000.0 + float(
+        template_info.get("info_offset_s", 0.0),
+    )
     windows = SongWindows(
         chart=template,
         embedding=embedding,
@@ -669,6 +701,8 @@ def generate_chart(
         difficulty=float(inputs.difficulty),
         x_bins=int(cfg.data.x_bins),
         t_window=int(cfg.data.t_window),
+        world_space=bool(getattr(cfg.data, "world_space_tracks", False)),
+        offset_s=total_offset_s,
     )
     if windows.n_lines() > int(cfg.model.k_max):
         raise E2EInputError(

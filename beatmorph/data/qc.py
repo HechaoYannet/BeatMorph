@@ -51,9 +51,11 @@ KNOWN_TYPE_RAW_VALUES: frozenset[int] = frozenset(int(member) for member in Note
 class QuarantineStage(StrEnum):
     """样本被拒收的阶段（**拒收必须显式记账**，plan 02 §偏离 2）。"""
 
+    META = "meta"
     SNIFF = "sniff"
     PARSE = "parse"
     QC = "qc"
+    CLEAN = "clean"
     PACKAGE = "package"
 
 

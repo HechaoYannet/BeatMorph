@@ -36,6 +36,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from beatmorph.core.contracts import (
+    RPE_ALPHA_MAX,
     RPE_EXTENDED_TRACKS,
     RPE_MAX_EVENT_LAYERS,
     RPE_NORMAL_TRACKS,
@@ -245,7 +246,13 @@ def _parse_bezier_points(value: object, what: str) -> tuple[float, float, float,
     )
 
 
-def _parse_keyframe(raw: object, what: str) -> EventKeyframe:
+def _parse_keyframe(
+    raw: object,
+    what: str,
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
+) -> EventKeyframe:
     """解析一个事件关键帧（普通轨与特殊轨共用；speedEvents 无贝塞尔字段）。"""
     if not isinstance(raw, Mapping):
         raise RpeSchemaError(f"{what} 必须是对象，得到 {type(raw).__name__}")
@@ -253,9 +260,16 @@ def _parse_keyframe(raw: object, what: str) -> EventKeyframe:
     end_raw = raw.get("endTime")
     end_time = start_time if end_raw is None else _parse_beat(end_raw, f"{what}.endTime")
     if end_time.to_beats() < start_time.to_beats():
-        raise RpeSchemaError(
-            f"{what} 的 endTime {end_time.to_beats()} < startTime {start_time.to_beats()}",
-        )
+        if strict:
+            raise RpeSchemaError(
+                f"{what} 的 endTime {end_time.to_beats()} < startTime {start_time.to_beats()}",
+            )
+        if warnings_out is not None:
+            warnings_out.append(
+                f"{what}: reversed keyframe endTime {end_time.to_beats()} < "
+                f"startTime {start_time.to_beats()} clamped to startTime",
+            )
+        end_time = start_time
     payload: dict[str, Any] = {
         "start_time": start_time,
         "end_time": end_time,
@@ -274,16 +288,31 @@ def _parse_keyframe(raw: object, what: str) -> EventKeyframe:
         raise RpeSchemaError(f"{what} 违约：{exc}") from exc
 
 
-def _parse_track(raw: object, what: str) -> list[EventKeyframe]:
+def _parse_track(
+    raw: object,
+    what: str,
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
+) -> list[EventKeyframe]:
     """解析一条事件轨（`None`/缺失 → 空轨，即三态归一的一部分）。"""
     if raw is None:
         return []
     if not isinstance(raw, list):
         raise RpeSchemaError(f"{what} 必须是数组，得到 {type(raw).__name__}")
-    return [_parse_keyframe(item, f"{what}[{i}]") for i, item in enumerate(raw)]
+    return [
+        _parse_keyframe(item, f"{what}[{i}]", strict=strict, warnings_out=warnings_out)
+        for i, item in enumerate(raw)
+    ]
 
 
-def _parse_event_layers(raw: object, what: str) -> list[Any]:
+def _parse_event_layers(
+    raw: object,
+    what: str,
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
+) -> list[Any]:
     """§3.4-4 三态归一：`null` 层 / 缺字段 / 缺整段 `eventLayers` → 同一「空轨列表」。
 
     长度**原样保留**（契约上限 `RPE_MAX_EVENT_LAYERS`）；整段缺失时补一个空层，
@@ -306,12 +335,23 @@ def _parse_event_layers(raw: object, what: str) -> list[Any]:
             raise RpeSchemaError(f"{what}[{index}] 必须是对象或 null")
         payload: dict[str, Any] = {"layer_index": index}
         for rpe_name, field_name in _NORMAL_TRACK_FIELDS:
-            payload[field_name] = _parse_track(item.get(rpe_name), f"{what}[{index}].{rpe_name}")
+            payload[field_name] = _parse_track(
+                item.get(rpe_name),
+                f"{what}[{index}].{rpe_name}",
+                strict=strict,
+                warnings_out=warnings_out,
+            )
         layers.append(payload)
     return layers or [{}]
 
 
-def _parse_extended(raw: object, what: str) -> dict[str, Any]:
+def _parse_extended(
+    raw: object,
+    what: str,
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
+) -> dict[str, Any]:
     """解析第 5 层 `extended`（独立字段，不参与 eventLayers 的跨层求和）。"""
     if raw is None:
         return {}
@@ -319,7 +359,12 @@ def _parse_extended(raw: object, what: str) -> dict[str, Any]:
         raise RpeSchemaError(f"{what} 必须是对象或 null，得到 {type(raw).__name__}")
     payload: dict[str, Any] = {}
     for rpe_name, field_name in _EXTENDED_TRACK_FIELDS:
-        payload[field_name] = _parse_track(raw.get(rpe_name), f"{what}.{rpe_name}")
+        payload[field_name] = _parse_track(
+            raw.get(rpe_name),
+            f"{what}.{rpe_name}",
+            strict=strict,
+            warnings_out=warnings_out,
+        )
     return payload
 
 
@@ -354,6 +399,8 @@ def _parse_note(
     line_id: int,
     note_index: int,
     bpm_points: Sequence[BpmPoint],
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> PhigrosNote:
     """解析一个 note（§3.4-2/3）。"""
     what = f"judgeLineList[{line_id}].notes[{note_index}]"
@@ -404,7 +451,16 @@ def _parse_note(
     if raw.get("visibleTime") is not None:
         payload["visible_time"] = _as_float(raw.get("visibleTime"), f"{what}.visibleTime")
     if raw.get("alpha") is not None:
-        payload["alpha"] = _as_int(raw.get("alpha"), f"{what}.alpha")
+        alpha_val = _as_int(raw.get("alpha"), f"{what}.alpha")
+        alpha_max = int(RPE_ALPHA_MAX)
+        if not strict and not 0 <= alpha_val <= alpha_max:
+            clamped_alpha = max(0, min(alpha_max, alpha_val))
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"{what}.alpha={alpha_val} out of [0, {alpha_max}], clamped to {clamped_alpha}",
+                )
+            alpha_val = clamped_alpha
+        payload["alpha"] = alpha_val
     try:
         return PhigrosNote.model_validate(payload)
     except ValidationError as exc:
@@ -414,6 +470,9 @@ def _parse_note(
 def _parse_lines_and_notes(
     raw_lines: object,
     bpm_points: Sequence[BpmPoint],
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
 ) -> tuple[list[JudgeLine], list[PhigrosNote]]:
     """逐线解析判定线与其 notes（`line_id` = `judgeLineList` 索引）。"""
     if raw_lines is None:
@@ -432,7 +491,14 @@ def _parse_lines_and_notes(
         if not isinstance(raw_notes, list):
             raise RpeSchemaError(f"{what}.notes 必须是数组")
         notes.extend(
-            _parse_note(note, line_id=line_id, note_index=index, bpm_points=bpm_points)
+            _parse_note(
+                note,
+                line_id=line_id,
+                note_index=index,
+                bpm_points=bpm_points,
+                strict=strict,
+                warnings_out=warnings_out,
+            )
             for index, note in enumerate(raw_notes)
         )
 
@@ -449,8 +515,18 @@ def _parse_lines_and_notes(
                 _as_float(anchor_raw[0], f"{what}.anchor[0]"),
                 _as_float(anchor_raw[1], f"{what}.anchor[1]"),
             ),
-            "event_layers": _parse_event_layers(raw_line.get("eventLayers"), f"{what}.eventLayers"),
-            "extended": _parse_extended(raw_line.get("extended"), f"{what}.extended"),
+            "event_layers": _parse_event_layers(
+                raw_line.get("eventLayers"),
+                f"{what}.eventLayers",
+                strict=strict,
+                warnings_out=warnings_out,
+            ),
+            "extended": _parse_extended(
+                raw_line.get("extended"),
+                f"{what}.extended",
+                strict=strict,
+                warnings_out=warnings_out,
+            ),
             "father": _as_int(raw_line.get("father", -1), f"{what}.father"),
             "rotate_with_father": _as_flag(
                 raw_line.get("rotateWithFather"),
@@ -499,12 +575,20 @@ def _parse_meta(root: Mapping[str, Any]) -> ChartMeta:
 # ══════════════════════════════════════════════════════════════
 
 
-def parse_rpejson(data: bytes, source: ChartSource) -> PhigrosChart:
+def parse_rpejson(
+    data: bytes,
+    source: ChartSource,
+    *,
+    strict: bool = True,
+    warnings_out: list[str] | None = None,
+) -> PhigrosChart:
     """RPEJSON 字节 → :class:`PhigrosChart` 契约（plan 02 §3.4）。
 
     Args:
         data: 谱面文件字节（**内容**必须确实是 RPEJSON；本函数不做格式嗅探）。
         source: 来源留痕；返回值的 `source` 会补上 `format=RPE`、`chart_sha1`。
+        strict: True 时严格按 schema 拒收；False 时对非结构性越界做可逆修复并写入 `warnings_out`。
+        warnings_out: 可选列表，接收 `strict=False` 时的修复警告文本。
 
     Raises:
         RpeParseError: 不是合法 JSON / 顶层不是对象。
@@ -518,7 +602,12 @@ def parse_rpejson(data: bytes, source: ChartSource) -> PhigrosChart:
         raise RpeParseError(f"RPEJSON 顶层必须是对象，得到 {type(root).__name__}")
 
     bpm_points = _parse_bpm_list(root.get("BPMList"))
-    lines, notes = _parse_lines_and_notes(root.get("judgeLineList"), bpm_points)
+    lines, notes = _parse_lines_and_notes(
+        root.get("judgeLineList"),
+        bpm_points,
+        strict=strict,
+        warnings_out=warnings_out,
+    )
     meta = _parse_meta(root)
 
     resolved_source = source.model_copy(

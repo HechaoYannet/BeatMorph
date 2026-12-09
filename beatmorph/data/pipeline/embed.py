@@ -436,6 +436,8 @@ def chart_row(
     chart_path: str = "",
     feature_key: str | None = None,
     qc: QcReport | None = None,
+    info_offset_s: float = 0.0,
+    tier: str = "silver",
 ) -> dict[str, Any]:
     """构造一行清单记录（切分与统计的输入；`song_key` 是切分单位）。"""
     distribution = None if qc is None else qc.distribution
@@ -449,6 +451,8 @@ def chart_row(
         "format": str(fmt),
         "chart_path": chart_path,
         "feature_key": feature_key,
+        "info_offset_s": float(info_offset_s),
+        "tier": str(tier),
         "qc_passed": None if qc is None else qc.passed,
         "n_lines": None if qc is None else qc.n_lines,
         "n_notes": None if qc is None else qc.n_notes,
@@ -483,6 +487,8 @@ class PairRow:
     #: 曲名 / 曲师（`song_key` 的两个组成分量，便于人工核对与分组）
     name: str = ""
     composer: str = ""
+    info_offset_s: float = 0.0
+    tier: str = "silver"
 
     def to_dict(self) -> dict[str, Any]:
         """清单行。"""
@@ -496,6 +502,8 @@ class PairRow:
             "feature_key": self.feature_key,
             "difficulty": self.difficulty,
             "format": self.fmt,
+            "info_offset_s": self.info_offset_s,
+            "tier": self.tier,
         }
 
 
@@ -649,6 +657,8 @@ def build_pairs(
                     fmt=str(row.get("format") or ChartFormat.RPE),
                     name=str(row.get("name") or ""),
                     composer=str(row.get("composer") or ""),
+                    info_offset_s=float(_optional_float(row.get("info_offset_s")) or 0.0),
+                    tier=str(row.get("tier") or "silver"),
                 ),
             ),
         )
@@ -669,6 +679,8 @@ def build_pairs(
                 fmt=pair.fmt,
                 name=pair.name,
                 composer=pair.composer,
+                info_offset_s=pair.info_offset_s,
+                tier=pair.tier,
             ),
         )
     for name in SPLIT_NAMES:

@@ -392,6 +392,46 @@ def _write_chart_file(
     return dest, payload
 
 
+_L0_REJECT_DIVISIONS: frozenset[str] = frozenset({"troll", "visual"})
+_L0_REJECT_TAGS: frozenset[str] = frozenset({"troll", "观赏", "观赏谱", "storyboard", "动画"})
+_L0_SPECIAL_TYPE: int = 1
+_L0_GOLD_TYPE: int = 0
+
+
+def classify_phira_meta_l0(meta_row: Mapping[str, Any]) -> tuple[bool, str, str]:
+    """RFC-0041 L0 元数据预筛与分层（保留全部 `unstable`/未审常规谱作 `silver`）。
+
+    仅隔离显式非玩法类别（`division in {troll, visual}`、`type == 1` [special]、
+    或标签含 troll/观赏/storyboard/动画）。
+    """
+    division = str(meta_row.get("division") or "").strip().lower()
+    if division in _L0_REJECT_DIVISIONS:
+        return False, "quarantine", f"L0 隔离：division={division!r} 属非玩法分类"
+    raw_type = meta_row.get("type")
+    if (
+        isinstance(raw_type, int)
+        and not isinstance(raw_type, bool)
+        and raw_type == _L0_SPECIAL_TYPE
+    ):
+        return False, "quarantine", f"L0 隔离：type={raw_type}（special）属非玩法分类"
+    raw_tags = meta_row.get("tags") or []
+    if isinstance(raw_tags, Sequence) and not isinstance(raw_tags, str):
+        for tag in raw_tags:
+            normalized = str(tag).strip().lower()
+            if normalized in _L0_REJECT_TAGS:
+                return False, "quarantine", f"L0 隔离：tag={tag!r} 命中非玩法标签"
+    is_gold = (
+        bool(meta_row.get("ranked"))
+        or bool(meta_row.get("stable"))
+        or (
+            isinstance(raw_type, int)
+            and not isinstance(raw_type, bool)
+            and raw_type == _L0_GOLD_TYPE
+        )
+    )
+    return True, ("gold" if is_gold else "silver"), "ok"
+
+
 def _manifest_row(
     meta_row: Mapping[str, Any],
     package: ChartPackage,
@@ -400,6 +440,9 @@ def _manifest_row(
     dest: Path,
     paths: Paths,
     audio: AudioOutcome,
+    *,
+    tier: str = "silver",
+    parse_warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
     """构造清单行（`chart_row` + 音频/来源留痕列）。"""
     info = package.info
@@ -418,11 +461,19 @@ def _manifest_row(
         chart_path=str(dest.relative_to(paths.charts_dir)).replace("\\", "/"),
         feature_key=audio.key,
         qc=qc,
+        info_offset_s=float(info.offset),
+        tier=tier,
     )
     row.update(
         {
             "level": info.level,
             "charter": info.charter or str(meta_row.get("charter") or ""),
+            "division": meta_row.get("division"),
+            "phira_type": meta_row.get("type"),
+            "tags": list(meta_row.get("tags") or []),
+            "ranked": meta_row.get("ranked"),
+            "stable": meta_row.get("stable"),
+            "parse_warnings": list(parse_warnings),
             "chart_file": package.chart_file,
             "music_file": package.music_file,
             "chart_source_url": str(meta_row.get("file") or ""),
@@ -442,28 +493,28 @@ def _manifest_row(
     return row
 
 
-def ingest_chart(
+def _ingest_package(
     client: PhiraClient,
     meta_row: Mapping[str, Any],
     paths: Paths,
     *,
-    with_audio: bool,
-) -> IngestResult:
-    """预筛 → 选择性下载 → 解析 → 质检 → 清单行（单张谱面的完整流水线）。"""
-    chart_id = int(meta_row["id"])
+    chart_id: int,
+) -> tuple[ChartPackage, ChartFormat, str, bytes, Path] | IngestResult:
+    """L0 校验、Range 预筛与谱面下载（失败时直接返回拒收结果）。"""
+    keep_l0, _tier, l0_reason = classify_phira_meta_l0(meta_row)
+    if not keep_l0:
+        return _reject(chart_id, QuarantineStage.META, ChartFormat.UNKNOWN, [l0_reason])
     url = str(meta_row.get("file") or "")
     if not url:
         return _reject(
             chart_id, QuarantineStage.PACKAGE, ChartFormat.UNKNOWN, ["元数据缺 file 直链"]
         )
-
     index = client.fetch_zip_index(url)
     reader = RangeEntryReader(client, url, index)
     try:
         package = ChartPackage.from_index(index, reader)
     except ChartPackageError as exc:
         return _reject(chart_id, QuarantineStage.PACKAGE, ChartFormat.UNKNOWN, [str(exc)])
-
     fmt, evidence, full = _sniff_chart(client, url, package, reader)
     if fmt is not ChartFormat.RPE:
         return _reject(
@@ -473,8 +524,26 @@ def ingest_chart(
             [f"内容嗅探判定 {fmt}（v1 主路径只收 RPE，plan 02 §偏离 2）"],
             evidence=evidence,
         )
-
     dest, payload = _write_chart_file(client, url, package, paths, chart_id, full)
+    return package, fmt, evidence, payload, dest
+
+
+def ingest_chart(
+    client: PhiraClient,
+    meta_row: Mapping[str, Any],
+    paths: Paths,
+    *,
+    with_audio: bool,
+) -> IngestResult:
+    """预筛 → 选择性下载 → 解析 → 质检 → 清单行（单张谱面的完整流水线）。"""
+    chart_id = int(meta_row["id"])
+    _, tier, _ = classify_phira_meta_l0(meta_row)
+    pre = _ingest_package(client, meta_row, paths, chart_id=chart_id)
+    if isinstance(pre, IngestResult):
+        return pre
+    package, fmt, evidence, payload, dest = pre
+    url = str(meta_row.get("file") or "")
+
     source = ChartSource(
         chart_id=chart_id,
         format=fmt,
@@ -483,8 +552,9 @@ def ingest_chart(
         music_file=package.music_file,
         chart_sha1=sha1_hex(payload),
     )
+    parse_warnings: list[str] = []
     try:
-        chart = parse_rpejson(payload, source)
+        chart = parse_rpejson(payload, source, strict=False, warnings_out=parse_warnings)
     except RpeParseError as exc:
         return _reject(
             chart_id, QuarantineStage.PARSE, fmt, [f"RPE 解析失败：{exc}"], evidence=evidence
@@ -513,7 +583,17 @@ def ingest_chart(
 
     return IngestResult(
         status="ok",
-        row=_manifest_row(meta_row, package, chart, qc, dest, paths, audio),
+        row=_manifest_row(
+            meta_row,
+            package,
+            chart,
+            qc,
+            dest,
+            paths,
+            audio,
+            tier=tier,
+            parse_warnings=parse_warnings,
+        ),
         audio=audio,
         fmt=fmt,
         chart_bytes=len(payload),

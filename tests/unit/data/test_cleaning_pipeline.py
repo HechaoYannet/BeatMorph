@@ -1,0 +1,255 @@
+"""RFC-0041 L0/L2/L3 清洗管线与世界系轨道单元测试（无网络 / 无权重 / 无 GPU）。"""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+from beatmorph.core.contracts import (
+    RPE_ALPHA_MAX,
+    RPE_STAGE_HALF_WIDTH,
+    RPE_X_GRID_BINS,
+    SUBDIVISIONS_PER_BEAT,
+    ChartSource,
+    NoteType,
+)
+from beatmorph.data.cleaning import build_valid_domain_mask, clean_chart_for_training
+from beatmorph.data.parsers.rpejson import RpeSchemaError, parse_rpejson
+from beatmorph.data.tracks import line_tracks_at, sample_world_tracks
+from beatmorph.field.grid import FieldGrid
+from scripts.fetch_phira import classify_phira_meta_l0
+from tests.unit.data._helpers import build_rpe, keyframe, note
+
+
+def _beat(value: float) -> list[int]:
+    whole = math.floor(value)
+    rem = round((value - whole) * SUBDIVISIONS_PER_BEAT)
+    if rem == SUBDIVISIONS_PER_BEAT:
+        whole += 1
+        rem = 0
+    return [whole, rem, SUBDIVISIONS_PER_BEAT]
+
+
+def _make_line(
+    *,
+    notes: list[dict[str, Any]],
+    name: str = "line",
+    father: int = -1,
+    rotate_with_father: int = 1,
+    attach_ui: str | None = None,
+    alpha: float = RPE_ALPHA_MAX,
+    speed: float = 10.0,
+    move_x: float = 0.0,
+    move_y: float = 0.0,
+    rotate: float = 0.0,
+    alpha_events: list[dict[str, Any]] | None = None,
+    move_x_events: list[dict[str, Any]] | None = None,
+    speed_events: list[dict[str, Any]] | None = None,
+    end_beat: float = 16.0,
+) -> dict[str, Any]:
+    layer: dict[str, Any] = {
+        "moveXEvents": move_x_events
+        if move_x_events is not None
+        else [keyframe(_beat(0), _beat(end_beat), move_x, move_x)],
+        "moveYEvents": [keyframe(_beat(0), _beat(end_beat), move_y, move_y)],
+        "rotateEvents": [keyframe(_beat(0), _beat(end_beat), rotate, rotate)],
+        "alphaEvents": alpha_events
+        if alpha_events is not None
+        else [keyframe(_beat(0), _beat(end_beat), alpha, alpha)],
+        "speedEvents": speed_events
+        if speed_events is not None
+        else [keyframe(_beat(0), _beat(end_beat), speed, speed)],
+    }
+    raw: dict[str, Any] = {
+        "Name": name,
+        "father": father,
+        "rotateWithFather": rotate_with_father,
+        "notes": notes,
+        "eventLayers": [layer],
+    }
+    if attach_ui is not None:
+        raw["attachUI"] = attach_ui
+    return raw
+
+
+def test_parse_rpejson_salvage_mode_clamps_non_structural_fields() -> None:
+    """strict=False 修复 note.alpha 越界与事件关键帧倒置并记录 warnings；strict=True 仍拒收。"""
+    raw_line = _make_line(
+        notes=[
+            note(int(NoteType.TAP), _beat(1), alpha=-15),
+            note(int(NoteType.TAP), _beat(2), alpha=400),
+        ],
+        move_x_events=[keyframe(_beat(4), _beat(2), 10.0, 20.0)],
+    )
+    payload = json.dumps(build_rpe(lines=[raw_line], chart_time=8.0)).encode("utf-8")
+    source = ChartSource(sniff_evidence="unit")
+
+    with pytest.raises(RpeSchemaError):
+        parse_rpejson(payload, source, strict=True)
+
+    warnings: list[str] = []
+    salvaged = parse_rpejson(payload, source, strict=False, warnings_out=warnings)
+    assert len(warnings) == 3
+    assert salvaged.notes[0].alpha == 0
+    assert salvaged.notes[1].alpha == int(RPE_ALPHA_MAX)
+
+
+def test_l0_retains_unstable_charts_as_silver_and_rejects_non_gameplay() -> None:
+    """保留全部 unstable / 未审常规谱（silver），仅隔离 troll / visual / special。"""
+    keep_u, tier_u, _ = classify_phira_meta_l0(
+        {"id": 1, "division": "regular", "type": 2, "ranked": False, "stable": False, "tags": []}
+    )
+    assert keep_u is True
+    assert tier_u == "silver"
+
+    keep_g, tier_g, _ = classify_phira_meta_l0(
+        {"id": 2, "division": "regular", "type": 0, "ranked": True, "stable": True, "tags": []}
+    )
+    assert keep_g is True
+    assert tier_g == "gold"
+
+    for bad in (
+        {"id": 3, "division": "troll", "type": 2, "tags": []},
+        {"id": 4, "division": "visual", "type": 2, "tags": []},
+        {"id": 5, "division": "regular", "type": 1, "tags": []},
+        {"id": 6, "division": "regular", "type": 2, "tags": ["观赏"]},
+    ):
+        keep_bad, tier_bad, _ = classify_phira_meta_l0(bad)
+        assert keep_bad is False
+        assert tier_bad == "quarantine"
+
+
+def test_l2_l3_cleaning_keeps_hidden_line_notes_and_censors_mixed_domain() -> None:
+    """`self_alpha_raw == 0` 隐线真音符保留；<0/胶水/舞台外剥离；driver 祖先线与混合线区间置 False。"""
+    # line 0: driver-only parent translated off-center & rotated 90 deg, 0 own notes
+    line0 = _make_line(notes=[], name="driver", move_x=200.0, move_y=0.0, rotate=90.0)
+    # line 1: child of line 0 (`father=0`) with mixed gameplay + performance notes:
+    # - beat 1: hidden-line real tap (self_alpha_raw == 0.0) -> KEPT
+    # - beat 3: invisible note (self_alpha_raw < 0) -> STRIPPED (censored)
+    # - beat 5: note_alpha_zero -> STRIPPED (censored)
+    # - beat 7: glued stationary zero-fall note (speed == 0, motionless line) -> STRIPPED (censored)
+    # - beat 9: off-stage world note (world y = 0 + 900 * sin(90) = 900 > 1.15*450) -> STRIPPED
+    # - beat 11: real tap -> KEPT
+    line1 = _make_line(
+        notes=[
+            note(int(NoteType.TAP), _beat(1.0), position_x=0.0),
+            note(int(NoteType.TAP), _beat(3.0), position_x=0.0),
+            note(int(NoteType.TAP), _beat(5.0), position_x=0.0, alpha=0),
+            note(int(NoteType.TAP), _beat(7.0), position_x=0.0),
+            note(int(NoteType.TAP), _beat(9.0), position_x=RPE_STAGE_HALF_WIDTH + 225.0),
+            note(int(NoteType.TAP), _beat(11.0), position_x=50.0),
+        ],
+        name="mixed_child",
+        father=0,
+        alpha_events=[
+            keyframe(_beat(0.0), _beat(2.5), 0.0, 0.0),  # alpha_raw == 0 -> keep
+            keyframe(_beat(2.5), _beat(4.0), -10.0, -10.0),  # alpha_raw < 0 -> strip
+            keyframe(_beat(4.0), _beat(16.0), RPE_ALPHA_MAX, RPE_ALPHA_MAX),
+        ],
+        speed_events=[
+            keyframe(_beat(0.0), _beat(6.0), 10.0, 10.0),
+            keyframe(_beat(6.0), _beat(8.0), 0.0, 0.0),  # glued zero-fall at beat 7
+            keyframe(_beat(8.0), _beat(16.0), 10.0, 10.0),
+        ],
+    )
+    # line 2: sweeping line (speed=0 note, line itself moves rapidly -> must KEEP)
+    line2 = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(2.0), position_x=0.0)],
+        name="sweeping_line",
+        speed=0.0,
+        move_x_events=[keyframe(_beat(0.0), _beat(4.0), -400.0, 400.0)],
+    )
+    # line 3: pure decorative line -> pruned completely
+    line3 = _make_line(notes=[note(int(NoteType.TAP), _beat(2.0), is_fake=1)], name="decor_only")
+    # line 4: HUD attachUI line -> pruned completely
+    line4 = _make_line(notes=[note(int(NoteType.TAP), _beat(2.0))], name="hud", attach_ui="combo")
+
+    raw = build_rpe(
+        lines=[line0, line1, line2, line3, line4],
+        bpm_list=[{"bpm": 120.0, "startTime": [0, 0, 1]}],
+        chart_time=8.0,
+    )
+    chart = parse_rpejson(json.dumps(raw).encode("utf-8"), ChartSource(sniff_evidence="unit"))
+    res = clean_chart_for_training(chart)
+
+    # Kept lines: original [0, 1, 2] -> remapped to [0, 1, 2]; lines 3 and 4 dropped
+    assert res.kept_line_ids == (0, 1, 2)
+    assert res.driver_only_lines == frozenset({0})
+    assert res.n_notes_kept == 3
+    assert res.stripped_by_reason == {
+        "line_alpha_negative": 1,
+        "note_alpha_zero": 1,
+        "stationary_zero_fall": 1,
+        "off_stage_world": 1,
+        "fake": 1,
+        "attach_ui": 1,
+    }
+    # Meta duration preserved (so tail pruning cannot shrink tau axis)
+    assert res.chart.meta.chart_time_s == pytest.approx(8.0)
+
+    grid = FieldGrid(x_bins=RPE_X_GRID_BINS).for_chart(res.chart)
+    mask = build_valid_domain_mask(res, grid, tau_start_beats=0.0, censor_radius_beats=0.5)
+    assert mask.shape == (3, grid.t_bins)
+    assert not bool(mask[0].any())  # driver-only line completely masked out
+    # Mixed child (line 1): beat 1 (hidden line playable) & beat 11 kept; beat 3/5/7/9 censored
+    assert bool(mask[1, 1 * SUBDIVISIONS_PER_BEAT]) is True
+    assert bool(mask[1, 11 * SUBDIVISIONS_PER_BEAT]) is True
+    assert bool(mask[1, 3 * SUBDIVISIONS_PER_BEAT]) is False
+    assert bool(mask[1, 5 * SUBDIVISIONS_PER_BEAT]) is False
+    assert bool(mask[1, 7 * SUBDIVISIONS_PER_BEAT]) is False
+    assert bool(mask[1, 9 * SUBDIVISIONS_PER_BEAT]) is False
+    # Sweeping line (line 2): fully unmasked & kept
+    assert bool(mask[2].all()) is True
+
+
+def test_sample_world_tracks_matches_judge_line_pose_at() -> None:
+    """sample_world_tracks 与 JudgeLine.pose_at 对齐 father 旋转复合（含 rotateWithFather 开关）。"""
+    parent = _make_line(
+        notes=[],
+        move_x_events=[keyframe(_beat(0.0), _beat(4.0), 0.0, 120.0)],
+        move_y=50.0,
+        rotate=90.0,
+    )
+    child_rot = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(1.0))],
+        father=0,
+        rotate_with_father=1,
+        move_x=30.0,
+        move_y=-40.0,
+        rotate=45.0,
+        alpha=180.0,
+        speed=12.0,
+    )
+    child_norot = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(2.0))],
+        father=0,
+        rotate_with_father=0,
+        move_x=10.0,
+        move_y=20.0,
+        rotate=30.0,
+    )
+    chart = parse_rpejson(
+        json.dumps(build_rpe(lines=[parent, child_rot, child_norot], chart_time=4.0)).encode(
+            "utf-8"
+        ),
+        ChartSource(sniff_evidence="unit"),
+    )
+    taus = np.asarray([0.5, 1.5, 2.5, 3.5], dtype=np.float64)
+    local = line_tracks_at(chart, taus, world_space=False)
+    world = sample_world_tracks(chart, taus)
+    assert world.shape == local.shape == (3, 4, 5)
+    for t_idx, b in enumerate(taus):
+        for k, line in enumerate(chart.lines):
+            pose = line.pose_at(float(b), chart)
+            assert float(world[k, t_idx, 0]) == pytest.approx(pose.x, abs=1e-4)
+            assert float(world[k, t_idx, 1]) == pytest.approx(pose.y, abs=1e-4)
+            assert float(world[k, t_idx, 2]) == pytest.approx(pose.rotate_deg, abs=1e-4)
+            # Own alpha and speed unchanged vs local tracks
+            assert torch.allclose(world[k, t_idx, 3:], local[k, t_idx, 3:])
+    # Sanity check Hold zero-length rejection via NoteType import
+    assert int(NoteType.HOLD) == 2

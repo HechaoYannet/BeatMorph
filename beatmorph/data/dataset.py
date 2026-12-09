@@ -110,6 +110,11 @@ from beatmorph.core.contracts import (
 )
 from beatmorph.core.contracts.tensors import MERT_FRAME_RATE_HZ
 from beatmorph.core.logging import get_logger
+from beatmorph.data.cleaning import (
+    CleanChartResult,
+    build_valid_domain_mask,
+    clean_chart_for_training,
+)
 from beatmorph.data.parsers.rpejson import RpeParseError, parse_rpejson
 from beatmorph.data.parsers.sniff import sniff_format_with_evidence
 from beatmorph.data.pipeline.embed import (
@@ -182,7 +187,9 @@ class DatasetManifestError(ValueError):
 
 
 #: 索引缓存的格式版本：**改了窗口规划口径就要 +1**（否则旧缓存会被当成新口径复用）。
-_PLAN_CACHE_VERSION: int = 2
+_PLAN_CACHE_VERSION: int = 3
+#: 秒到毫秒换算常量。
+_MS_PER_SECOND: float = 1000.0
 #: 索引缓存默认目录名（放在清单旁边；`data/processed/` 不入库）。
 _PLAN_CACHE_DIRNAME: str = ".dataset_index"
 
@@ -1018,6 +1025,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         self._meta_cache: dict[str, FeatureCacheMeta] = {}
         #: 已解析谱面的 LRU（plan 02 §9 ④：`__getitem__` 曾对同一行重复解析）。
         self._chart_cache: OrderedDict[int, PhigrosChart | _SkipRow] = OrderedDict()
+        #: `clean_chart=True` 时缓存 L2/L3 清洗结果（含 `driver_only_lines` / 删失区间）。
+        self._clean_cache: OrderedDict[int, CleanChartResult] = OrderedDict()
         #: 已载入特征数组的 LRU（同上；单首 (T, 1024) fp16 约 40-50 MB）。
         self._feature_cache: OrderedDict[str, NDArray[Dynamic]] = OrderedDict()
         #: 本次索引是否来自落盘缓存（诊断用；**不影响**任何结果）。
@@ -1040,6 +1049,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
     _WORKER_LOCAL_STATE: ClassVar[tuple[str, ...]] = (
         "_plan",
         "_chart_cache",
+        "_clean_cache",
         "_feature_cache",
         "_plan_from_cache",
         "_no_context_fallbacks",
@@ -1063,6 +1073,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         self.__dict__.update(state)
         self._plan = None
         self._chart_cache = OrderedDict()
+        self._clean_cache = OrderedDict()
         self._feature_cache = OrderedDict()
         self._plan_from_cache = False
         self._no_context_fallbacks = 0
@@ -1308,34 +1319,43 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         """取该行的谱面（带 LRU；`__getitem__` 不再重复解析同一行）。"""
         size = self.config.chart_cache_size
         if size <= 0:
-            return self._read_chart_or_skip(row)
+            raw_chart = self._read_chart_or_skip(row)
+            return self._apply_clean_or_scorable(row_index, raw_chart)
         cached = self._chart_cache.get(row_index)
         if cached is not None:
             self._chart_cache.move_to_end(row_index)
+            if row_index in self._clean_cache:
+                self._clean_cache.move_to_end(row_index)
             return cached
         chart = self._read_chart_or_skip(row)
-        chart = self._apply_scorable_target(row_index, chart)
+        chart = self._apply_clean_or_scorable(row_index, chart)
         self._chart_cache[row_index] = chart
         if len(self._chart_cache) > size:
-            self._chart_cache.popitem(last=False)
+            evicted, _ = self._chart_cache.popitem(last=False)
+            self._clean_cache.pop(evicted, None)
         return chart
 
-    def _apply_scorable_target(
+    def _apply_clean_or_scorable(
         self,
         row_index: int,
         chart: PhigrosChart | _SkipRow,
     ) -> PhigrosChart | _SkipRow:
-        """按 `config.scorable_target` 把**不可计分**的 note 从目标谱面里摘掉（plan 07 §9-79）。
-
-        为什么在这里做：`_chart_for` 是**唯一的**谱面入口，因此 `_note_bins`（窗口规划与
-        Hold 配对）、`_hold_blocked_boundaries`、`_count_events_beyond_axis`、`build_target`
-        四条镜像口径**自动**一致——在别处各滤一次就一定会分叉。
-
-        ⚠️ `chart_time_s` 被**补回到原来的 `duration_s()`**：否则摘掉末尾的 note 会把 τ 轴
-        缩短，于是「目标口径变了」和「窗口集合变了」会同时发生，A/B 无法归因。
-        配对统计记在 `self._dropped_non_scorable[row_index]`（幂等赋值，供索引台账汇总）。
-        """
-        if not self.config.scorable_target or isinstance(chart, _SkipRow):
+        """按 `config.clean_chart`（RFC-0041）或 `config.scorable_target` 清洗目标谱面与删失域。"""
+        if isinstance(chart, _SkipRow):
+            return chart
+        if self.config.clean_chart:
+            total_notes = len(chart.notes)
+            try:
+                cleaned = clean_chart_for_training(chart)
+            except ValueError:
+                self._dropped_non_scorable[row_index] = total_notes
+                return _SkipRow("no_playable_lines")
+            self._dropped_non_scorable[row_index] = cleaned.n_notes_original - cleaned.n_notes_kept
+            if self.config.chart_cache_size <= 0:
+                self._clean_cache.clear()
+            self._clean_cache[row_index] = cleaned
+            return cleaned.chart
+        if not self.config.scorable_target:
             return chart
         dropped = len(chart.notes)
         try:
@@ -1346,6 +1366,22 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             return _SkipRow("no_playable_lines")
         self._dropped_non_scorable[row_index] = dropped - len(playable.notes)
         return playable
+
+    def _clean_result_for(self, row_index: int, row: PairRow) -> CleanChartResult | None:
+        """获取当前行的 `CleanChartResult`（未启用 `clean_chart` 时返回 None）。"""
+        if not self.config.clean_chart:
+            return None
+        cached = self._clean_cache.get(row_index)
+        if cached is not None:
+            return cached
+        raw_chart = self._read_chart_or_skip(row)
+        if isinstance(raw_chart, _SkipRow):
+            return None
+        cleaned = clean_chart_for_training(raw_chart)
+        if self.config.chart_cache_size <= 0:
+            self._clean_cache.clear()
+        self._clean_cache[row_index] = cleaned
+        return cleaned
 
     def _embedding(self, row: PairRow) -> NDArray[Dynamic]:
         """取该行的特征数组（带 LRU；同一谱面的相邻窗口取批时命中率高）。"""
@@ -1479,7 +1515,11 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             # 非主路径格式（PEC / 官谱 / UNKNOWN）只记账不解析（plan 02 §偏离 2）
             return _SkipRow("format", str(fmt))
         try:
-            return parse_rpejson(data, self._chart_source(row, fmt, evidence, path))
+            return parse_rpejson(
+                data,
+                self._chart_source(row, fmt, evidence, path),
+                strict=not bool(self.config.clean_chart),
+            )
         except RpeParseError:
             return _SkipRow("parse_error")
 
@@ -1610,12 +1650,25 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         tracks = line_tracks_at(
             chart,
             np.asarray(window_grid.tau_centers() + tau_start, dtype=np.float64),
+            world_space=bool(config.world_space_tracks),
         )
+        offset_s = float(chart.meta.offset_ms) / _MS_PER_SECOND + float(row.info_offset_s)
         audio, frame_start, padded = _slice_audio(
             embedding,
             grid.bpm_points,
             tau_start,
             tau_end,
+            offset_s=offset_s,
+        )
+        clean_res = self._clean_result_for(row_index, row)
+        valid_domain_mask = (
+            None
+            if clean_res is None
+            else build_valid_domain_mask(
+                clean_res,
+                window_grid,
+                tau_start_beats=float(tau_start),
+            )
         )
         difficulty = row.difficulty
         if difficulty is None:  # 索引期已排除（同上）
@@ -1647,6 +1700,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             feature_key=row.feature_key,
             audio_frame_start=frame_start,
             audio_padded_frames=padded,
+            valid_domain_mask=valid_domain_mask,
             tau_start_bins=start,
         )
 
@@ -1801,32 +1855,41 @@ def _slice_audio(
     bpm_points: Sequence[BpmPoint],
     tau_start: float,
     tau_end: float,
+    *,
+    offset_s: float = 0.0,
 ) -> tuple[NDArray[np.float32], int, int]:
-    """按窗口的**秒区间**切片 MERT 特征（帧率经 `MERT_FRAME_RATE_HZ` 派生，不写字面量）。
+    """按窗口的**秒区间**切片 MERT 特征（含 `prpr` 时钟偏移 `offset_s` 补零，帧率经 `MERT_FRAME_RATE_HZ` 派生）。
 
     Args:
         embedding: `(T_full, D)` 特征缓存。
         bpm_points: 秒 <-> tau 换算的唯一依据（谱面 BPMList）。
         tau_start / tau_end: 窗口的**绝对** tau 区间（拍）。
+        offset_s: 总时钟偏移秒数（`META.offset/1000 + info.offset`），按 `t_audio = t_chart + offset_s` 对齐。
 
     Returns:
         `(窗口数组 (frames, D) float32, 起始帧下标, 补零帧数)`。
 
     Note:
-        特征缓存覆盖不到窗口尾部时**补零**并如实报出补零帧数（不静默截断）；
-        窗口在 MERT 帧率下不足一帧时至少取 1 帧（由帧率派生，不是字面量）。
+        特征缓存前导不足（`frame_start < 0`）或尾部覆盖不到时**补零**并如实报出补零帧数，
+        同时保证输出总帧数恒等于 ``max(1, frame_end - frame_start)``（G4 契约）。
     """
-    frame_start = round(float(tau_to_seconds(tau_start, bpm_points)) * MERT_FRAME_RATE_HZ)
-    frame_end = round(float(tau_to_seconds(tau_end, bpm_points)) * MERT_FRAME_RATE_HZ)
+    t0_audio = float(tau_to_seconds(tau_start, bpm_points)) + float(offset_s)
+    t1_audio = float(tau_to_seconds(tau_end, bpm_points)) + float(offset_s)
+    frame_start = round(t0_audio * MERT_FRAME_RATE_HZ)
+    frame_end = round(t1_audio * MERT_FRAME_RATE_HZ)
     frames = max(1, frame_end - frame_start)
     total_frames = int(embedding.shape[0])
     feature_dim = int(embedding.shape[1])
-    source_start = min(frame_start, total_frames)
-    source_end = min(frame_start + frames, total_frames)
+    source_start = max(0, min(frame_start, total_frames))
+    source_end = max(0, min(frame_start + frames, total_frames))
+    dest_start = source_start - frame_start
     copied = max(0, source_end - source_start)
     window = np.zeros((frames, feature_dim), dtype=np.float32)
     if copied > 0:
-        window[:copied] = np.asarray(embedding[source_start:source_end], dtype=np.float32)
+        window[dest_start : dest_start + copied] = np.asarray(
+            embedding[source_start:source_end],
+            dtype=np.float32,
+        )
     return window, frame_start, frames - copied
 
 
@@ -2030,6 +2093,8 @@ def _pair_row(raw: Dynamic, split: str, position: int) -> PairRow:
         fmt=str(raw.get("format") or str(ChartFormat.RPE)),
         name=name,
         composer=composer,
+        info_offset_s=float(_optional_float(raw.get("info_offset_s")) or 0.0),
+        tier=str(raw.get("tier") or "silver"),
     )
 
 
@@ -2063,6 +2128,8 @@ class SongWindows:
     difficulty: float
     x_bins: int
     t_window: int
+    world_space: bool = False
+    offset_s: float = 0.0
 
     def n_lines(self) -> int:
         """K：判定线条数（模板谱面给出；R3 不生成线）。"""
@@ -2099,12 +2166,14 @@ class SongWindows:
         tracks = line_tracks_at(
             self.chart,
             np.asarray(grid.tau_centers() + self.tau_start(index), dtype=np.float64),
+            world_space=bool(self.world_space),
         )
         audio, _frame_start, padded = _slice_audio(
             self.embedding,
             self.grid.bpm_points,
             self.tau_start(index),
             float(start + int(self.t_window)) * TAU_GRID_DT,
+            offset_s=float(self.offset_s),
         )
         if padded > 0:
             logger.warning(
@@ -2120,6 +2189,7 @@ class SongWindows:
             line_mask=torch.ones(1, self.n_lines(), dtype=torch.bool),
             difficulty=torch.tensor([float(self.difficulty)], dtype=torch.float32),
             grid=grid,
+            tau_start_bins=torch.tensor([start], dtype=torch.int64),
         )
         batch.assert_shapes()
         return batch

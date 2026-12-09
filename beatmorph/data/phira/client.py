@@ -334,6 +334,8 @@ class PhiraChartMeta(BaseModel):
     uploader: int | None = None
     stable: bool | None = None
     ranked: bool | None = None
+    division: str | None = None
+    type: int | None = None
 
     @property
     def difficulty_round(self) -> float | None:

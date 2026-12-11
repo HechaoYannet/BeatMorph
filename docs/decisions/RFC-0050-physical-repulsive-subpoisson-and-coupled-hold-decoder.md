@@ -1,6 +1,6 @@
 # RFC-0050 — 物理可玩硬核排斥解码、MCAR 信息中性双分支遮盖与舞台时间片分层采样
 
-- 状态：**已采纳（实现落地，待 600 谱面 `batch_size=2` 2-Epoch 训练验证）** ｜ 提出日期：2026-12-11 ｜ 更新日期：2026-12-11
+- 状态：**已采纳（实现与 600 谱面 `batch_size=2` 2-Epoch 全链路实测通过）** ｜ 提出日期：2026-12-11 ｜ 更新日期：2026-12-11
 - 提出者：主会话（依据 600 谱面 2-Epoch CUDA E2E 试玩诊断、梯度尖峰审计与 569 首清洗语料实证统计）
 - 影响模块：`beatmorph/core/contracts/phigros.py`、`beatmorph/core/contracts/__init__.py`、`beatmorph/decoder/events.py`、`beatmorph/decoder/thinning.py`、`beatmorph/decoder/pipeline.py`、`beatmorph/generation/masks.py`、`beatmorph/generation/sampling.py`、`beatmorph/data/dataset.py`、`beatmorph/data/window_cache.py`、`beatmorph/infra/e2e.py`
 - 关联前置：[RFC-0029](RFC-0029-phigros-continuous-chart-generation.md)、[RFC-0030](RFC-0030-decoder-export-contract-ownership.md)、[RFC-0040](RFC-0040-time-base-and-format-grid.md)、[RFC-0044](RFC-0044-structured-spatial-and-hold-duration-heads.md)、[RFC-0047](RFC-0047-token-level-count-fill-and-reveal-commit.md)、[RFC-0048](RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md)
@@ -108,4 +108,10 @@
 - **2026-12-11（仅 R1 解码器阶段 @旧权重 `step 13000`）**：
   - 静态与单元 CI：`161 passed`、`mypy --strict` 0 报错、`tests/e2e-val/outputs/20261211-112444-step13000`；
   - 《赴大荒》同权重仅升级 R1 解码器：音符数 `720 -> 751`，独立时间戳 `538 -> 715`（`+32.9%`），合法 Hold `1 -> 52`（`0` 无终点 / `0` 孤儿终点 / `0` 零长），同线 `<177.9` RPE 贴图重叠 `76 -> 0`，舞台 `<35` RPE 重叠 `13 -> 0`，`>=3` 蓝键横条 `16 -> 0`，红线 6 `violations=[]`。
-- **完整 RFC-0050（R1 + R2 + R3）`batch_size=2` 600 谱面 2-Epoch 重训实测**：待本轮训练完成后回填。
+- **完整 RFC-0050（R1 + R2 + R3）`batch_size=2` 600 谱面 2-Epoch 重训实测（2026-12-11，`runs/verify_600charts_rfc0050/20261211-051644`，`git_rev=82b37a2`）**：
+  - **门禁与运行健康**：`gates.txt` G1/G3/G4 全绿；全部 13,500 步（`epoch=2.0612`，覆盖 `451/453` 谱）`skipped_nonfinite=0`，27 个 val 点全部满足 RFC-0037（`val_ratio < 1`、`val_nll_shuffled_delta > 0`）。
+  - **吞吐与显存**：`batch_size=2, grad_accum_steps=4` 均步耗时 **`0.504 s`**（中位 `0.491 s`，较 `B=1` 基线 `0.795 s` 加速 **`1.58×`**），`data_share=1.94%`，峰值显存 `2.095 GiB`。
+  - **零上下文校准与音频依赖**：`best.pt @step 13000` 在同 128 窗固定验证集下：`@r=1.0` 零上下文 `pred_over_true` 从 `0.6502` 升至 **`0.6995`**（`+7.6%`），`@r=0.5` `val_ratio=0.3969`、`pred_over_true=0.7886`；音频置零边际增益 `cond_audio_zero_delta` 从 `+0.6811` 大幅提升至 **`+1.0447`**（`+53.4%`，`cond_audio_perm_delta=+0.2366`）。
+  - **《赴大荒》E2E 全链路四联对比（`tests/e2e-val/outputs/20261211-152614-step13000`，`.pez` `11,715,983` B）**：
+    - 场期望事件 $\int\lambda\,dV = \mathbf{1,274.0}$（vs 清洗真谱 `1,277` = **`99.77%`**），总导出音符 **`1,234`**（**`96.6%`**，较基线 `720` 提升 **`+71.4%`**），主线 `L30` 音符 **`1,042`**（vs 清洗真谱 `1,122` = **`92.9%`**，较基线 `614` 提升 **`+69.7%`**），独立时间戳 **`1,008`**（`TAP=1052, HOLD=49, FLICK=27, DRAG=106`）；
+    - Hold 配对 **`49/49`**（`0` 无终点、`0` 孤儿终点、`0` 零长 Hold）；同侧非复合 `<177.9` RPE 重叠 = **`0`**、舞台 `<35` RPE 重叠 = **`0`**、`>=3` 蓝键横条 = **`0`**、红线 6 `violations=[]`。

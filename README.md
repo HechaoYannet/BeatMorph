@@ -18,20 +18,20 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0048](docs/decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) 与修订版 [RFC-0049](docs/decisions/RFC-0049-portable-compact-window-cache-v3-and-amd-training.md) 已采纳并在代码与单元测试全量落地）
+> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0050](docs/decisions/RFC-0050-physical-repulsive-subpoisson-and-coupled-hold-decoder.md) 落地并通过 600 谱 `batch_size=2` 双 Epoch 训练与 E2E 试玩验证）
 
 ### 当前状态
 
 - **可运行流水线**：
-  - 数据清洗与 `window_cache v3`（`CLEANING_VERSION=2` 叠线宿主重绑 + 定数归因 + `uint8_chan` 时序保真量化 + 无损 `float32` 轨道 + `packbits` 掩码 + 便携 `standalone` 加载）：`scripts/clean_dataset.py`、`beatmorph.cli.build_windows`。
-  - 训练与验证（分层均匀抖动发牌 + $\Omega_{\text{occ}}$ 1:1 测度对齐 + 输入茎稳幅 + 线轴槽位置换 + 舞台守恒跨线竞争路由头 + `run.max_wall_hours` / `SIGTERM` 优雅停机）：`configs/phigros_masked.yaml`、`configs/phigros_masked_amd.yaml`。
-- **静态检查与门禁**：`mypy --strict beatmorph scripts/clean_dataset.py` 通过（87 文件）；启用 `stage_routing=true` + `mask_lambda=true` 的冒烟门禁 `G1/G3/G4` 全绿；`tests/unit` 全部 fast 单测（排除宿主环境 `.venv` 校验 `E1` 与 `slow/gpu` 实权重用例）通过。
-- **本地未改动数据**：`data/processed/`（572 谱面 `v2` 缓存）与 `runs/verify_600charts_rfc0045/` 保留原样。
+  - 数据清洗与 `v3` 缓存：`scripts/clean_dataset.py`（支持 24 核 `--clean-jobs`）已建成 `pairs_600_v3.json` 紧凑缓存（`data/processed/window_cache`，`uint8_chan`）；
+  - 训练与门禁：`beatmorph.cli.train`（G1/G3/G4 全绿，`batch_size=2, grad_accum_steps=4` 均步 `0.504 s`、峰值显存 `2.095 GiB`，`runs/verify_600charts_rfc0050/20261211-051644/checkpoints/best.pt` 已就绪）；
+  - 采样与解码导出：`SamplingConfig.phigros_stage` + `ThinningConfig.phigros_physical` + `beatmorph.cli.export_phira` 端到端产出合法可玩 `.pez`（《赴大荒》`1,234` 音符、`0` 非复合贴图重叠、`0` 横条、`49` 条全配对 Hold）。
+- **静态与测试（Windows 环境注意）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行时，`pre-commit`（`ruff` / `ruff-format`）、`mypy --strict` 及 fast 单测全绿（`test_real_repository_env_is_usable` `E1` 因 `.venv\Scripts\python.exe` 触发 `0xC0000142` 除外，实跑训练传 `--skip-env-doctor`）。
 
 ### 下一步
 
-1. **重建 `v3` 缓存并执行 Stage 1 验证**：用 `scripts/clean_dataset.py` 重建 600 谱面（或全库 `~8,800` 张）`v3` `uint8_chan` 缓存，在本地重跑 `G1/G3/G4` 门禁与 1-Epoch 训练，核验 `grad_norm` 尾部尖峰、叠线漏音消除与 E2E `.pez` 出谱质量。
-2. **AMD Stage 0 冒烟与分级上云（RFC-0049）**：打包 `~1 GB` 迷你包至 AMD 55G VRAM 实例，使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 实测 ROCm / `bf16-mixed` / 拉取带宽并验真 `G1/G3/G4` + `--resume latest`，通过后再按流式/分片即删策略推进 `3,000` 张（`~40 GB`）与全库（`~117 GB`）训练。
+1. **全库扩展与多尺度验证**：将 `scripts/clean_dataset.py`（`uint8_chan` v3，预估全库 `~117 GB`）扩跑至 `3,000` 谱与全库 `~8,800` 谱，或使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 在 AMD 55G VRAM 实例执行长程训练（`val/ratio` 仍呈下降趋势，未达平台期）。
+2. **模型与采样继续打磨（按需立项 RFC-0051）**：优化验证集静态构造使 `val` 与 MCAR 训练分布对齐，并进一步收敛全遮盖 `@r=1.0` `pred_over_true`（当前 `0.6995`）与长程微调精度。
 
 ## 系统架构
 

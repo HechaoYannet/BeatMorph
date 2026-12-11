@@ -178,6 +178,7 @@ def test_dataset_clean_chart_world_tracks_and_offset(tmp_path: Path) -> None:
             clean_chart=True,
             world_space_tracks=True,
             occlusion_schedule="cosine",
+            allow_full_mask=True,
             index_cache=False,
         )
     )

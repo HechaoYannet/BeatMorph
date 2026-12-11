@@ -166,7 +166,7 @@ def test_load_config_reports_available_names(tmp_path: Path) -> None:
 def test_repository_configs_are_valid(tmp_path: Path) -> None:
     """仓库自带的配置必须永远是合法的（否则 README 的快速开始就是错的）。"""
     root = Path(__file__).resolve().parents[3]
-    for name in ("smoke", "phigros_masked"):
+    for name in ("smoke", "phigros_masked", "phigros_masked_amd"):
         cfg = load_config(config_name=name, directory=root / "configs")
         assert cfg.run.experiment
 

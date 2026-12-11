@@ -326,16 +326,18 @@ def note_is_scorable(
     *,
     opacity_threshold: float = 0.0,
     unknown_alpha_is_visible: bool = True,
+    strict_positive_alpha: bool = False,
 ) -> bool:
-    """**唯一**的「这个 note 算不算可计分」判据（prpr 运行时 A 级语义）。
+    """**唯一**的「这个 note 算不算可计分」判据（prpr 运行时 A 级语义 / RFC-0048 严格在场模式）。
 
     可计分条件：
     1. `not note.is_fake`；
     2. 所属 `line.attach_ui is None`（非 UI 挂载装饰线）；
     3. `note.alpha > 0` 且若 `visible_time` 有限则 `>= 0.05`；
-    4. 命中时刻本线未钳位透明度 `self_alpha_raw_at(beats) >= 0.0`
-       （prpr `line.rs:237, 365-367`：`alpha_raw == 0` 仅隐藏线贴图，note 仍可判；
-       只有 `< 0` 隐藏 note；仅当显式传入 `opacity_threshold > 0` 时按阈值检查）。
+    4. 命中时刻本线未钳位透明度满足：
+       - 默认 (`strict_positive_alpha=False`, `opacity_threshold <= 0`): `raw_alpha >= 0.0`；
+       - `strict_positive_alpha=True` (RFC-0048 R4，在且仅在带 `alphaEvents` 的线上检查): `raw_alpha > 0.0`；
+       - `opacity_threshold > 0`: `(raw_alpha / RPE_ALPHA_MAX) > opacity_threshold`。
     """
     _ = unknown_alpha_is_visible  # prpr 下无 alphaEvents 求和为 0.0 >= 0.0，两侧统一无需分支
     line_id = int(note.line_id)
@@ -351,9 +353,11 @@ def note_is_scorable(
         return False
     beats = float(seconds_to_tau(note.t, chart.bpm_points))
     raw_alpha = float(line.self_alpha_raw_at(beats))
-    if opacity_threshold <= 0.0:
-        return raw_alpha >= 0.0
-    return (raw_alpha / RPE_ALPHA_MAX) > float(opacity_threshold)
+    if opacity_threshold > 0.0:
+        return (raw_alpha / RPE_ALPHA_MAX) > float(opacity_threshold)
+    if strict_positive_alpha and line.has_self_alpha_track():
+        return raw_alpha > 0.0
+    return raw_alpha >= 0.0
 
 
 def scorable_note_mask(
@@ -361,6 +365,7 @@ def scorable_note_mask(
     *,
     opacity_threshold: float = 0.0,
     unknown_alpha_is_visible: bool = True,
+    strict_positive_alpha: bool = False,
 ) -> list[bool]:
     """与 `chart.notes` **等长同序**的可计分掩码（目标过滤与台账都用它）。"""
     return [
@@ -369,12 +374,18 @@ def scorable_note_mask(
             note,
             opacity_threshold=opacity_threshold,
             unknown_alpha_is_visible=unknown_alpha_is_visible,
+            strict_positive_alpha=strict_positive_alpha,
         )
         for note in chart.notes
     ]
 
 
-def scorable_lines(chart: PhigrosChart, *, opacity_threshold: float = 0.0) -> frozenset[int]:
+def scorable_lines(
+    chart: PhigrosChart,
+    *,
+    opacity_threshold: float = 0.0,
+    strict_positive_alpha: bool = False,
+) -> frozenset[int]:
     """允许承载 note 的判定线集合 = 「**有可计分 note**」的线（决策者 2026-09-30 裁定的口径）。
 
     为什么不是「有 note 的线」：旧口径是
@@ -394,7 +405,11 @@ def scorable_lines(chart: PhigrosChart, *, opacity_threshold: float = 0.0) -> fr
     口径与 :func:`filter_field_events_by_line` 逐条一致：fake 不计分；线**没有 alpha 轨**时
     「可见性未知」⇒ **不因可见性剔除**（理由见 :func:`_has_alpha_track`）。
     """
-    mask = scorable_note_mask(chart, opacity_threshold=opacity_threshold)
+    mask = scorable_note_mask(
+        chart,
+        opacity_threshold=opacity_threshold,
+        strict_positive_alpha=strict_positive_alpha,
+    )
     return frozenset(int(note.line_id) for note, ok in zip(chart.notes, mask, strict=True) if ok)
 
 
@@ -526,6 +541,7 @@ def filter_field_events_by_line(
     origin_s: float,
     allowed_lines: frozenset[int] | None = None,
     opacity_threshold: float = 0.0,
+    strict_positive_alpha: bool = False,
 ) -> tuple[list[FieldEvent], dict[str, float]]:
     """丢掉「**此刻不该承载 note**」的判定线上的场事件（在配对之前）。
 
@@ -567,9 +583,9 @@ def filter_field_events_by_line(
                 raw_alpha = float(chart.lines[line_id].self_alpha_raw_at(beats))
                 opacity[key] = raw_alpha
             invisible = (
-                raw_alpha < 0.0
-                if opacity_threshold <= 0.0
-                else (raw_alpha / RPE_ALPHA_MAX) <= float(opacity_threshold)
+                (raw_alpha / RPE_ALPHA_MAX) <= float(opacity_threshold)
+                if opacity_threshold > 0.0
+                else (raw_alpha <= 0.0 if strict_positive_alpha else raw_alpha < 0.0)
             )
             if invisible:
                 dropped_invisible += 1

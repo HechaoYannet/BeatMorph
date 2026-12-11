@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -34,14 +35,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from beatmorph.core.logging import get_logger
+from beatmorph.data.cleaning import CLEANING_VERSION
 from beatmorph.data.window_cache import (
     DEFAULT_SHARD_WINDOWS,
+    AudioEncoding,
     WindowCacheError,
     WindowCacheIndex,
     WindowCacheWriter,
+    portable_window_cache_fingerprint,
     window_cache_directory,
     window_cache_fingerprint,
     windows_on_disk,
+    write_cache_manifest,
     write_index,
 )
 from beatmorph.field.grid import N_CHANNELS, N_SIDES
@@ -55,9 +60,7 @@ logger = get_logger(__name__)
 
 __all__ = ["WindowCacheBuildReport", "build_window_cache"]
 
-#: 落盘音频 dtype。**恒为 float32**，不做 fp16 压缩：源特征缓存若是 fp16，先升到 float32
-#: 再存是精确的；反过来（把 float32 压成 fp16）会**静默丢精度**，而省下的 122 GiB
-#: 换一个「样本可能不再逐位一致」的风险不划算。
+#: 音频落盘源精度上限（float32 为无损上界，编码由 `AudioEncoding` 控制）。
 AUDIO_DTYPE: str = "float32"
 
 
@@ -96,6 +99,9 @@ class _ShardJob:
     sides: int
     channels: int
     feature_dim: int
+    has_valid_domain: bool = False
+    audio_encoding: AudioEncoding = "float32"
+    has_static_occlusion: bool = True
 
 
 def _run_shard_job(job: _ShardJob) -> tuple[int, int]:
@@ -115,19 +121,25 @@ def _run_shard_job(job: _ShardJob) -> tuple[int, int]:
         audio_dtype=AUDIO_DTYPE,
         shard_windows=job.shard_windows,
         start_shard=job.first_shard,
+        has_valid_domain=job.has_valid_domain,
+        audio_encoding=job.audio_encoding,
+        valid_domain_packed=True,
+        has_static_occlusion=job.has_static_occlusion,
     )
     for index in range(job.window_start, job.window_stop):
         writer.add(dataset[index])
     return writer.close(), dataset.no_visible_context_fallbacks()
 
 
-def build_window_cache(
+def build_window_cache(  # noqa: PLR0915
     config: DatasetConfig,
     *,
     root: Path,
     seed: int,
     shard_windows: int = DEFAULT_SHARD_WINDOWS,
     jobs: int = 1,
+    audio_encoding: AudioEncoding | None = None,
+    store_static_occlusion: bool | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> WindowCacheBuildReport:
     """把一个 split 的窗口物化到 `root` 下（返回落盘报告）。
@@ -138,6 +150,8 @@ def build_window_cache(
         seed: 运行种子——遮盖种子由 `(seed, row_index, window_index)` 派生，因此它进指纹。
         shard_windows: 每个 shard 的窗口数。
         jobs: 并行进程数（1 = 本进程直接跑）。
+        audio_encoding: `uint8_chan` / `float16` / `float32`；None 时读 `config.window_cache_audio_encoding`。
+        store_static_occlusion: 是否落盘静态 `occl_tok.npy`；None 时固定遮盖为 True、动态余弦+event 为 False。
         progress: `(已完成窗口, 总窗口)` 回调（只用于打印进度）。
 
     Raises:
@@ -148,17 +162,37 @@ def build_window_cache(
 
     if shard_windows < 1:
         raise ValueError(f"shard_windows 必须 >= 1，得到 {shard_windows}")
-    rows = load_pairs(config.manifest_path, config.split)
-    if config.limit is not None:
-        rows = rows[: config.limit]
-    fingerprint = window_cache_fingerprint(config, rows, seed=seed)
-    directory = window_cache_directory(root, config.split, fingerprint)
+    build_config = dataclasses.replace(config, permute_lines=False)
+    resolved_encoding: AudioEncoding = (
+        audio_encoding if audio_encoding is not None else build_config.window_cache_audio_encoding  # type: ignore[assignment]
+    )
+    has_static_occl = (
+        bool(store_static_occlusion)
+        if store_static_occlusion is not None
+        else not (
+            build_config.occlusion_schedule == "cosine"
+            and build_config.occlusion_granularity == "event"
+        )
+    )
+    rows = load_pairs(build_config.manifest_path, build_config.split)
+    if build_config.limit is not None:
+        rows = rows[: build_config.limit]
+    fingerprint = window_cache_fingerprint(build_config, rows, seed=seed)
+    portable_fp = portable_window_cache_fingerprint(
+        build_config,
+        rows,
+        seed=seed,
+        has_static_occlusion=has_static_occl,
+    )
+    directory = window_cache_directory(root, build_config.split, fingerprint)
 
-    probe = ChartPairDataset(config)
+    probe = ChartPairDataset(build_config)
     n_windows = len(probe)
     if n_windows <= 0:
         raise ValueError("索引里有 0 个窗口：无法构建窗口缓存")
-    feature_dim = int(probe[0].audio_emb.shape[1])
+    probe0 = probe[0]
+    feature_dim = int(probe0.audio_emb.shape[1])
+    has_valid_domain = probe0.valid_domain_mask is not None
     n_shards = (n_windows + shard_windows - 1) // shard_windows
 
     staging = directory.with_name(directory.name + ".partial")
@@ -173,22 +207,27 @@ def build_window_cache(
         last = min(first + chunk, n_shards)
         plan.append(
             _ShardJob(
-                config=config,
+                config=build_config,
                 directory=staging,
                 fingerprint=fingerprint,
                 first_shard=first,
                 window_start=first * shard_windows,
                 window_stop=min(last * shard_windows, n_windows),
                 shard_windows=int(shard_windows),
-                t_bins=int(config.t_window),
-                x_bins=int(config.x_bins),
+                t_bins=int(build_config.t_window),
+                x_bins=int(build_config.x_bins),
                 sides=int(N_SIDES),
                 channels=int(N_CHANNELS),
                 feature_dim=feature_dim,
+                has_valid_domain=has_valid_domain,
+                audio_encoding=resolved_encoding,
+                has_static_occlusion=has_static_occl,
             )
         )
     logger.info(
-        "构建窗口缓存：%d 个窗口 / %d 个 shard / %d 个进程 ⇒ %s",
+        "构建窗口缓存 v3（%s / static_occl=%s）：%d 窗 / %d shard / %d 进程 ⇒ %s",
+        resolved_encoding,
+        has_static_occl,
         n_windows,
         n_shards,
         len(plan),
@@ -212,16 +251,22 @@ def build_window_cache(
                     progress(written, n_windows)
 
     index = WindowCacheIndex(
-        split=config.split,
+        split=build_config.split,
         fingerprint=fingerprint,
+        portable_fingerprint=portable_fp,
         n_windows=n_windows,
         shard_windows=int(shard_windows),
-        t_bins=int(config.t_window),
-        x_bins=int(config.x_bins),
+        t_bins=int(build_config.t_window),
+        x_bins=int(build_config.x_bins),
         sides=int(N_SIDES),
         channels=int(N_CHANNELS),
         feature_dim=feature_dim,
-        audio_dtype=AUDIO_DTYPE,
+        audio_dtype="uint8" if resolved_encoding == "uint8_chan" else resolved_encoding,
+        audio_encoding=resolved_encoding,
+        has_valid_domain=has_valid_domain,
+        valid_domain_packed=bool(has_valid_domain),
+        has_static_occlusion=has_static_occl,
+        cleaning_version=CLEANING_VERSION,
     )
     on_disk = windows_on_disk(staging, index)
     if on_disk != n_windows or written != n_windows:
@@ -233,6 +278,7 @@ def build_window_cache(
         shutil.rmtree(directory)
     staging.rename(directory)
     write_index(directory, index)
+    write_cache_manifest(directory, index)
     return WindowCacheBuildReport(
         directory=directory,
         fingerprint=fingerprint,

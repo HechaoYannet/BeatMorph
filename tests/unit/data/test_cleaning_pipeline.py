@@ -18,7 +18,11 @@ from beatmorph.core.contracts import (
     ChartSource,
     NoteType,
 )
-from beatmorph.data.cleaning import build_valid_domain_mask, clean_chart_for_training
+from beatmorph.data.cleaning import (
+    build_valid_domain_mask,
+    clean_chart_for_training,
+    impute_missing_difficulties,
+)
 from beatmorph.data.parsers.rpejson import RpeSchemaError, parse_rpejson
 from beatmorph.data.tracks import line_tracks_at, sample_world_tracks
 from beatmorph.field.grid import FieldGrid
@@ -175,7 +179,7 @@ def test_l2_l3_cleaning_keeps_hidden_line_notes_and_censors_mixed_domain() -> No
         chart_time=8.0,
     )
     chart = parse_rpejson(json.dumps(raw).encode("utf-8"), ChartSource(sniff_evidence="unit"))
-    res = clean_chart_for_training(chart)
+    res = clean_chart_for_training(chart, rebind_invisible=False)
 
     # Kept lines: original [0, 1, 2] -> remapped to [0, 1, 2]; lines 3 and 4 dropped
     assert res.kept_line_ids == (0, 1, 2)
@@ -253,3 +257,70 @@ def test_sample_world_tracks_matches_judge_line_pose_at() -> None:
             assert torch.allclose(world[k, t_idx, 3:], local[k, t_idx, 3:])
     # Sanity check Hold zero-length rejection via NoteType import
     assert int(NoteType.HOLD) == 2
+
+
+def test_rfc0048_shadow_note_rebind_and_diamond_line_pruning() -> None:
+    """RFC-0048 R4：alpha<=1 叠线真音符重绑到在场可见宿主（含 180° 法向翻转与 Hold），孤立装饰线全剪。"""
+    # line 0: 模拟《赴大荒》装饰菱形线，全程 alpha=0，只在 beat 4.0 借道塞了一枚在主线处的 HOLD
+    diamond_line = _make_line(
+        notes=[note(int(NoteType.HOLD), _beat(4.0), end=_beat(5.0), position_x=50.0, above=1)],
+        name="diamond_decor",
+        alpha=0.0,
+        move_x=10.0,
+        move_y=100.0,
+        rotate=180.0,
+        speed=20.0,
+    )
+    # line 1: 真实主判定线，全程可见（alpha=255），同处 y=100、rot=0，主 note + unhosted 测试
+    main_line = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(2.0), position_x=0.0)],
+        name="main_visible",
+        alpha=RPE_ALPHA_MAX,
+        move_x=10.0,
+        move_y=100.0,
+        rotate=0.0,
+        speed=10.0,
+    )
+    # line 2: 远处纯透明未命中任何主线的孤立假借道线（alpha=0，distance=300 > 25）
+    far_shadow = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(6.0), position_x=0.0)],
+        name="far_unhosted",
+        alpha=0.0,
+        move_x=0.0,
+        move_y=-200.0,
+        rotate=0.0,
+    )
+    chart = parse_rpejson(
+        json.dumps(build_rpe(lines=[diamond_line, main_line, far_shadow], chart_time=8.0)).encode(
+            "utf-8"
+        ),
+        ChartSource(sniff_evidence="unit"),
+    )
+    res = clean_chart_for_training(chart, rebind_invisible=True)
+    # 菱形线 0（全部音符已重绑）与远处幽灵线 2（无宿主被剥离）均被彻底清除，只剩可见真线 1 -> 0
+    assert res.kept_line_ids == (1,)
+    assert res.n_notes_rebound == 1
+    assert res.n_notes_kept == 2
+    assert res.stripped_by_reason.get("unhosted_invisible_note") == 1
+    rebound_hold = next(n for n in res.chart.notes if int(n.type) == int(NoteType.HOLD))
+    assert rebound_hold.line_id == 0
+    # 180° 反向叠加：原 x=10 + 50*(-1) = -40 -> 在 rot=0, x=10 宿主上投影为 -50；above 从 1 翻成 2
+    assert rebound_hold.position_x == pytest.approx(-50.0, abs=1e-4)
+    assert rebound_hold.above_raw == 2
+    assert rebound_hold.speed == pytest.approx(2.0 * float(res.chart.notes[0].speed), rel=1e-4)
+
+
+def test_rfc0048_difficulty_imputation_from_nps() -> None:
+    """RFC-0048 R2：定数 <= 0 或缺失时按有效定数单调分位数映射回填，且不改动有效定数。"""
+    rated = [(float(4 + i), float(1 + i) * 0.8) for i in range(12)]
+    rows = [*rated, (0.0, 8.5), (None, 1.0)]
+    out = impute_missing_difficulties(rows)
+    assert len(out) == len(rows)
+    for idx in range(len(rated)):
+        assert out[idx][1] is False
+        assert out[idx][0] == pytest.approx(rated[idx][0])
+    high_imp, flag_hi = out[-2]
+    low_imp, flag_lo = out[-1]
+    assert flag_hi is True
+    assert flag_lo is True
+    assert 1.0 <= low_imp < high_imp <= 18.0

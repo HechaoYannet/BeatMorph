@@ -17,6 +17,7 @@ from beatmorph.generation.sampling import (
     DEFAULT_STEPS,
     MIN_STEPS,
     SamplingConfig,
+    _token_counts_fill,
     assert_schedule_monotone,
     confidence_map,
     expected_counts,
@@ -226,3 +227,44 @@ def test_confidence_map_variance_needs_the_variance_tensor() -> None:
         variance=torch.zeros_like(out.lam),
     )
     assert torch.equal(provided, torch.zeros_like(out.lam))
+
+
+def test_token_counts_fill_preserves_diffuse_spatial_events_and_commits_on_reveal() -> None:
+    """RFC-0047：单格 < 0.5 但 token 总期望 >= 0.5 时不得清零，且 mask_lambda=True 揭示期提交输出一致。"""
+    from beatmorph.field.integrate import integrate_cumulative, integrate_grid, relative_error
+
+    # 单格期望全部 <= 0.11（远低于 0.5），但整 token 和 = 1.15 -> 必须回填恰好 1 个事件到最大期望格
+    ec = torch.zeros(1, K_LINES, T_BINS, X_BINS, 2, 5, dtype=torch.float32)
+    ec[0, 0, 2, :, 0, 0] = 0.055  # 8 * 0.055 = 0.44
+    ec[0, 0, 2, :, 1, 0] = 0.08875  # + 8 * 0.08875 = 0.71 -> sum = 1.15
+    ec[0, 0, 2, 5, 1, 0] = 0.11  # 明确唯一最大值（sum = 1.17125）
+    filled = _token_counts_fill(ec)
+    assert float(filled.sum().item()) == 1.0
+    assert float(filled[0, 0, 2, 5, 1, 0].item()) == 1.0
+
+    # mask_lambda=True + reveal_granularity="token"：揭示期提交保留非零概率与双路积分恒等
+    grid = make_grid(t_bins=T_BINS, x_bins=X_BINS)
+    counts = make_counts(k=K_LINES, grid=grid, events=5, holds=1, seed=6)
+    occ, _ = build_occlusion_batch(counts, ratio=0.5, seed=6)
+    batch = make_batch(k=K_LINES, grid=grid, counts=counts, occlusion=occ, audio_dim=TEST_AUDIO_DIM)
+    cfg_mask = ModelConfig(
+        d_model=16,
+        n_heads=2,
+        n_layers=2,
+        window=2,
+        global_period=2,
+        k_max=8,
+        audio_dim=TEST_AUDIO_DIM,
+        dropout=0.0,
+        mask_lambda=True,
+    )
+    model = MaskedFieldModel(cfg_mask, grid).eval()
+    result = sample(model, batch, config=SamplingConfig(steps=3, state_fill="counts"))
+    assert result.cell_prob is not None
+    assert result.cum is not None
+    prob_sums = result.cell_prob.sum(dim=(3, 4, 5))
+    assert torch.allclose(prob_sums, torch.ones_like(prob_sums), atol=1e-6)
+    a = integrate_grid(result.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b = integrate_cumulative(result.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a, b).max().item()) < 1e-6
+    assert float(result.diagnostics["final_state_sparsity"].item()) > 0.90

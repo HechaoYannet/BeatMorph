@@ -283,11 +283,9 @@ def _fetch_audio(
             status="absent", reason=f"info.yml.music={package.music_file!r} 不在包内"
         )
     audio_dir.mkdir(parents=True, exist_ok=True)
-    # 临时名带上条目名的短哈希：同目录内的并发/残留 .part 不会互相续传错数据
-    temp = (
-        audio_dir
-        / f"download-{sha1_hex(entry.name.encode('utf-8'))[:8]}{_safe_suffix(package.music_file)}.part"
-    )
+    # 临时名绑定 url + 条目名的短哈希：并发抓取常见同名音频（如 music.ogg）不会互相撞车
+    temp_key = sha1_hex(f"{url}\0{entry.name}".encode())[:12]
+    temp = audio_dir / f"download-{temp_key}{_safe_suffix(package.music_file)}.part"
     try:
         client.download_entry(url, entry, temp)
         payload = temp.read_bytes()
@@ -308,6 +306,7 @@ def _fetch_audio(
         # 残留的 .part 会被下一次 download_entry 当成断点续传的起点；失败即清掉，
         # 避免「一次坏下载污染后续所有重试」（大小校验能发现，但会一直失败下去）。
         temp.unlink(missing_ok=True)
+        temp.with_name(temp.name + ".part").unlink(missing_ok=True)
         logger.warning("音频下载失败 %s:%s：%s", url, package.music_file, exc)
         return AudioOutcome(status="failed", reason=str(exc))
 

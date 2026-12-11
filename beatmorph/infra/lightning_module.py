@@ -92,6 +92,7 @@ def build_trainer(cfg: TrainConfig, *, max_steps: int | None = None) -> Any:
         accelerator="auto",
         devices=1,
         precision=precision,
+        accumulate_grad_batches=max(1, int(cfg.optim.grad_accum_steps)),
         gradient_clip_val=cfg.optim.grad_clip_norm,
         logger=False,
         enable_checkpointing=False,

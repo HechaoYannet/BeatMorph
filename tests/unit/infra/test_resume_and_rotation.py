@@ -200,6 +200,43 @@ def test_rotate_checkpoints_keeps_requested_paths(tmp_path: Path) -> None:
     assert [step for step, _path in list_checkpoints(tmp_path)] == [4, 5]
 
 
+def test_max_wall_hours_triggers_graceful_stop_and_resumes_cleanly(tmp_path: Path) -> None:
+    """RFC-0049 D4：达到 run.max_wall_hours 时保存完整断点退出，并支持无损覆盖运维字段续训。"""
+    cfg = _cfg(
+        optim={"max_steps": 100},
+        run={"save_every": 50, "log_every": 1, "max_wall_hours": 1e-9},
+    )
+    artifacts = _artifacts(tmp_path)
+    report = train(
+        cfg,
+        source=SmokeBatchSource(cfg, seed=0, k_lines=2),
+        artifacts=artifacts,
+        data_rev="rev-1",
+        gates_green=True,
+    )
+    # 第一步完成并刷盘 checkpoint 后立即触发 max_wall_hours 优雅停机
+    assert report.steps == 1
+    ckpts = list_checkpoints(artifacts.root)
+    assert [step for step, _p in ckpts] == [1]
+
+    # 改运维字段（max_wall_hours / window_cache_standalone / window_cache_audio_encoding）续训不报错
+    resumed_cfg = _cfg(
+        data={"window_cache_audio_encoding": "float16"},
+        optim={"max_steps": 3},
+        run={"save_every": 1, "log_every": 1, "max_wall_hours": None},
+    )
+    resumed = train(
+        resumed_cfg,
+        source=SmokeBatchSource(resumed_cfg, seed=0, k_lines=2),
+        artifacts=artifacts,
+        data_rev="rev-1",
+        gates_green=True,
+        resume_from=ckpts[-1][1],
+    )
+    assert resumed.resumed_step == 1
+    assert resumed.steps == 2
+
+
 def test_open_existing_rejects_missing_dir(tmp_path: Path) -> None:
     """续训目标不存在时报错（不悄悄新建一个空目录）。"""
     with pytest.raises(FileNotFoundError):

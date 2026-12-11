@@ -18,22 +18,20 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-10** ｜ 交接人：主会话（**RFC-0041~0044 已全部验证并采纳**：五层 `prpr` 数据清洗管线、Peri-LN + AdaLN-Zero + QK-Norm 轴向稳定主干、结构化条件空间头、无偏条件测度损失与合法导出护栏全部落地；架构/清洗/训练管线已处于“接通高速网络即刻拉全量数据开训”的就绪状态）
+> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0048](docs/decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) 与修订版 [RFC-0049](docs/decisions/RFC-0049-portable-compact-window-cache-v3-and-amd-training.md) 已采纳并在代码与单元测试全量落地）
 
 ### 当前状态
 
-- **自检**：`ruff check beatmorph tests scripts` ✅ ｜ `mypy beatmorph` ✅（86 files）｜ `pytest -m "not slow and not gpu and not e2e"` → **1241 passed**；CUDA `G1/G3/G4` 门禁、`30` 步 `T=768, K=16` 长窗压力探针与 `6` 谱真实 MERT 微缩全链路（提取 → 五层清洗 → 门禁/训练 → `--resume latest` → `--audit-checkpoint` → E2E 合法导出往返）全部通过。
-- **已就绪能力（[RFC-0041](docs/decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md)–[RFC-0044](docs/decisions/RFC-0044-structured-spatial-and-hold-duration-heads.md)）**：
-  1. **五层 `prpr` 数据清洗与右删失积分域**：`scripts/fetch_phira.py`（L0 保留全部 `unstable`/未审常规谱作 `silver`、标注 `ranked/stable` 为 `gold`、仅隔离 `troll/visual/special`）+ `scripts/clean_dataset.py`（L1 75 Hz Onset 互相关对齐与 `t_audio = t_chart + META.offset/1000 + info.offset`、L2 保留 `self_alpha_raw == 0` 隐线真音符并剥离胶水/舞台外表演元素、L3 裁剪纯装饰线并产出 `valid_domain_mask` 屏蔽 `driver_only_lines` 与混合线被剥离区间、L4 密度筛选与 `--audit-checkpoint`）。
-  2. **训练稳定化与轴向主干**：修复 `band_mask` 浮点加性掩码符号；引入 `1D-RoPE`、拍内周期嵌入、`axial` 轴向全局注意力、`Peri-LN + 有界 AdaLN-Zero + QK-Norm`、无奇点物理/世界系轨道编码（`track_dropout=0.4`）、范数平衡 `FieldTokenEmbedding`、`>= 4096` token 自动激活检查点（`T=768, K=16` 峰值显存 `1.75 GiB`）、线性 warmup + cosine LR、多 epoch `(epoch, slot)` 与 `best_ratio` 持久化。
-  3. **无偏损失与结构化导出**：`loss_reduction="measure"`（消除 `per_event` `0.59–0.70×` 收缩偏差与空窗 `36×` 梯度尖峰）、连续余弦遮盖、`state_fill="counts"` 稀疏计数解码、结构化 `fp32` 空间条件头（`< 1e-6` 双路守恒）、`pair_holds` 容差配对、`HOLD_ZERO_LENGTH` 拦截与无 `31250000` 哨兵 RPEJSON 导出。
-- **阻塞边界**：当前本机未挂高速网络，尚未拉取 Phira 全量数据集，全库重拉/提取/训练排在高速网络环境执行（具体指令见 [docs/TRAINING.md](docs/TRAINING.md) §3）。
+- **可运行流水线**：
+  - 数据清洗与 `window_cache v3`（`CLEANING_VERSION=2` 叠线宿主重绑 + 定数归因 + `uint8_chan` 时序保真量化 + 无损 `float32` 轨道 + `packbits` 掩码 + 便携 `standalone` 加载）：`scripts/clean_dataset.py`、`beatmorph.cli.build_windows`。
+  - 训练与验证（分层均匀抖动发牌 + $\Omega_{\text{occ}}$ 1:1 测度对齐 + 输入茎稳幅 + 线轴槽位置换 + 舞台守恒跨线竞争路由头 + `run.max_wall_hours` / `SIGTERM` 优雅停机）：`configs/phigros_masked.yaml`、`configs/phigros_masked_amd.yaml`。
+- **静态检查与门禁**：`mypy --strict beatmorph scripts/clean_dataset.py` 通过（87 文件）；启用 `stage_routing=true` + `mask_lambda=true` 的冒烟门禁 `G1/G3/G4` 全绿；`tests/unit` 全部 fast 单测（排除宿主环境 `.venv` 校验 `E1` 与 `slow/gpu` 实权重用例）通过。
+- **本地未改动数据**：`data/processed/`（572 谱面 `v2` 缓存）与 `runs/verify_600charts_rfc0045/` 保留原样。
 
 ### 下一步
 
-1. **高速网络下重建全量数据集**：依次执行 `scripts/fetch_phira.py meta`、`scripts/fetch_phira.py fetch --workers 8`、`scripts/extract_features.py --device cuda --npz-compression store` 与 `scripts/clean_dataset.py --root data/processed`。
-2. **门禁验证后启动全量训练**：运行 `beatmorph-train --config-name phigros_masked --gates --device cuda`，重点监控 `grad_norm_l0_to_last`、`skipped_nonfinite == 0`、`val/ratio` 与 `val/nll_shuffled_delta`（判读红线见 [RFC-0037](docs/decisions/RFC-0037-remove-g2-and-per-event-loss.md)）。
-3. **首轮后离群审计与产物人工复核**：训练 ~1 epoch 后执行 `scripts/clean_dataset.py --audit-checkpoint ...` 以 `gold` 谱为锚点复检残余梯度冲突样本，并在 Phira / PRPR 中打开生成的 RPEJSON 产物验收。
+1. **重建 `v3` 缓存并执行 Stage 1 验证**：用 `scripts/clean_dataset.py` 重建 600 谱面（或全库 `~8,800` 张）`v3` `uint8_chan` 缓存，在本地重跑 `G1/G3/G4` 门禁与 1-Epoch 训练，核验 `grad_norm` 尾部尖峰、叠线漏音消除与 E2E `.pez` 出谱质量。
+2. **AMD Stage 0 冒烟与分级上云（RFC-0049）**：打包 `~1 GB` 迷你包至 AMD 55G VRAM 实例，使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 实测 ROCm / `bf16-mixed` / 拉取带宽并验真 `G1/G3/G4` + `--resume latest`，通过后再按流式/分片即删策略推进 `3,000` 张（`~40 GB`）与全库（`~117 GB`）训练。
 
 ## 系统架构
 

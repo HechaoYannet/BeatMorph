@@ -174,6 +174,7 @@ class ModelConfig:
     head_cum_skip: bool | None = None
     head_tau_bias: bool = False
     head_cell_tau_bias: bool = False
+    stage_routing: bool = False
     global_mode: GlobalMode = "axial"
     track_dropout: float = 0.0
 
@@ -601,6 +602,9 @@ class FieldTokenEmbedding(nn.Module):
         self.n_lines_embeddings = config.k_max
         self.subdivisions_per_beat = grid.subdivisions_per_beat
         self.visible = nn.Linear(self.cells, config.d_model, bias=False)
+        # RFC-0048 R3.3：1-hot 稀疏输入只激活 1 列权重，按列 RMS=O(1) 初始化并抬高 RMSNorm eps
+        # 防止反向穿过 _RMSNorm 时局部雅可比按 1/rms 放大 50-90×。
+        nn.init.normal_(self.visible.weight, mean=0.0, std=1.0)
         self.vis_spatial_conv = nn.Conv1d(
             grid.sides * grid.channels,
             grid.sides * grid.channels,
@@ -610,7 +614,7 @@ class FieldTokenEmbedding(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.vis_spatial_conv.weight)
-        self.visible_norm = _RMSNorm(config.d_model)
+        self.visible_norm = _RMSNorm(config.d_model, eps=1e-2)
         self.occlusion = nn.Linear(self.cells, config.d_model, bias=False)
         self.occlusion_norm = _RMSNorm(config.d_model)
         self.line_embedding = nn.Embedding(config.k_max, config.d_model)
@@ -724,6 +728,7 @@ class FieldHead(nn.Module):
         self.channels = grid.channels
         self.cells = grid.x_bins * grid.sides * grid.channels
         self.t_bins = grid.t_bins
+        self.stage_routing: bool = bool(config.stage_routing)
         enabled = config.head == "factorized"
         self.tau_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros(self.t_bins)) if enabled and config.head_tau_bias else None
@@ -738,6 +743,12 @@ class FieldHead(nn.Module):
             self.cum_head = nn.Linear(config.d_model, 1)
             nn.init.normal_(self.cum_head.weight, mean=0.0, std=0.02)
             nn.init.constant_(self.cum_head.bias, _SPARSE_RATE_PRIOR_BIAS)
+            self.route_head: nn.Linear | None = (
+                nn.Linear(config.d_model, 1) if self.stage_routing else None
+            )
+            if self.route_head is not None:
+                nn.init.normal_(self.route_head.weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.route_head.bias)
             self.side_head = nn.Linear(config.d_model, self.sides)
             self.chan_head = nn.Linear(config.d_model + self.sides, self.channels)
             self.x_head = nn.Linear(config.d_model, self.cells)
@@ -755,7 +766,7 @@ class FieldHead(nn.Module):
         self.cum_skip = nn.Linear(2 * self.cells, 1)
         self.cell_skip = nn.Linear(2 * self.cells, self.cells)
 
-    def forward(
+    def forward(  # noqa: PLR0915
         self,
         tokens: Tensor,
         grid: FieldGrid,
@@ -771,13 +782,55 @@ class FieldHead(nn.Module):
             h = tokens.float()
             feats_f = None if input_features is None else input_features.float()
             if self.mode == "factorized":
-                delta_logits = self.cum_head(h).squeeze(-1)
-                if feats_f is not None and self.use_cum_skip:
-                    delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
-                if self.tau_bias is not None:
-                    delta_logits = delta_logits + self.tau_bias.float().reshape(1, 1, self.t_bins)
-                delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
-                delta = F.softplus(delta_logits)
+                if self.stage_routing and self.route_head is not None:
+                    lm_f = line_mask.to(dtype=torch.float32).unsqueeze(-1).unsqueeze(-1)
+                    k_active = lm_f.sum(dim=1).clamp_min(1.0)
+                    h_mean = (h * lm_f).sum(dim=1) / k_active
+                    all_padded = (~line_mask.any(dim=1)).reshape(batch_size, 1, 1)
+                    h_masked_max = h.masked_fill(~line_mask.unsqueeze(-1).unsqueeze(-1), -1e9).amax(
+                        dim=1
+                    )
+                    h_max = torch.where(all_padded, torch.zeros_like(h_mean), h_masked_max)
+                    h_pool = 0.5 * (h_mean + h_max)  # (B, T, d)
+
+                    stage_logits = self.cum_head(h_pool).squeeze(-1)  # (B, T)
+                    if feats_f is not None and self.use_cum_skip:
+                        skip_vals = self.cum_skip(feats_f).squeeze(-1)
+                        stage_logits = stage_logits + (
+                            skip_vals * line_mask.unsqueeze(-1).to(dtype=torch.float32)
+                        ).sum(dim=1) / line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
+                    if self.tau_bias is not None:
+                        stage_logits = stage_logits + self.tau_bias.float().reshape(1, self.t_bins)
+                    stage_logits = stage_logits.clamp(max=_CUM_LOGIT_CLAMP)
+                    delta_stage = F.softplus(stage_logits)  # (B, T)
+                    log_delta_stage = log_softplus_lambda(stage_logits)  # (B, T)
+
+                    raw_route = _softcap(
+                        self.route_head(h).squeeze(-1), _HEAD_LOGIT_SOFTCAP
+                    )  # (B, K, T)
+                    has_any_line = line_mask.any(dim=1, keepdim=True).unsqueeze(-1)
+                    safe_route = torch.where(
+                        line_mask.unsqueeze(-1) | (~has_any_line),
+                        raw_route,
+                        torch.full_like(raw_route, float("-inf")),
+                    )
+                    p_line = torch.softmax(safe_route, dim=1) * line_mask.unsqueeze(-1).to(
+                        dtype=torch.float32
+                    )
+                    log_p_line = F.log_softmax(safe_route, dim=1)
+                    delta = delta_stage.unsqueeze(1) * p_line
+                    log_delta = log_delta_stage.unsqueeze(1) + log_p_line
+                else:
+                    delta_logits = self.cum_head(h).squeeze(-1)
+                    if feats_f is not None and self.use_cum_skip:
+                        delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
+                    if self.tau_bias is not None:
+                        delta_logits = delta_logits + self.tau_bias.float().reshape(
+                            1, 1, self.t_bins
+                        )
+                    delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
+                    delta = F.softplus(delta_logits)
+                    log_delta = log_softplus_lambda(delta_logits)
 
                 # 自回归条件结构分解: log p(s, c, x | h) = log p(s|h) + log p(c|s,h) + log p(x|s,c,h)
                 side_logits = _softcap(self.side_head(h), _HEAD_LOGIT_SOFTCAP)
@@ -827,7 +880,7 @@ class FieldHead(nn.Module):
                 )
                 lam = factorized_lambda(delta, probability, grid)
                 log_lam = factorized_log_lambda(
-                    log_softplus_lambda(delta_logits),
+                    log_delta,
                     log_probability,
                     grid,
                     ref=log_probability,
@@ -882,8 +935,18 @@ class MaskedFieldModel(nn.Module):
         )
         self.final_norm = _RMSNorm(d_model)
         self.head = FieldHead(config, grid)
+        self.audio_align_norm: _RMSNorm | None = (
+            _RMSNorm(2 * config.audio_dim, eps=1e-2) if config.audio_align else None
+        )
         self.audio_align_proj: nn.Linear | None = (
             nn.Linear(2 * config.audio_dim, config.d_model) if config.audio_align else None
+        )
+        self.audio_align_gate: nn.Parameter | None = (
+            nn.Parameter(
+                torch.full((1, 1, d_model), math.atanh(_ADA_GATE_INIT), dtype=torch.float32)
+            )
+            if config.audio_align
+            else None
         )
         self._band_cache: dict[tuple[int, int, torch.device, torch.dtype], Tensor] = {}
         self.cell_entropy_weight: float = 0.0
@@ -926,7 +989,11 @@ class MaskedFieldModel(nn.Module):
         delta = current - audio[:, previous]
         features = torch.cat([current, delta], dim=-1)
         assert self.audio_align_proj is not None
+        if self.audio_align_norm is not None:
+            features = self.audio_align_norm(features)
         projected: Tensor = self.audio_align_proj(features)
+        if self.audio_align_gate is not None:
+            projected = torch.tanh(self.audio_align_gate).to(dtype=projected.dtype) * projected
         return projected.to(dtype=current.dtype).unsqueeze(1)
 
     def _field_seconds(self, grid: FieldGrid, *, device: torch.device) -> Tensor:
@@ -1184,6 +1251,8 @@ class MaskedFieldModel(nn.Module):
         )
         if self.config.mask_lambda and bool(occlusion.any()):
             lam = lam * occlusion.to(dtype=lam.dtype)
+            if cum is not None:
+                cum = cumulative_lambda_batched(lam, batch.grid)
             if log_lam is not None:
                 log_lam = _mask_log_values(log_lam, occlusion)
         if self.config.check_lambda:
@@ -1202,7 +1271,12 @@ class MaskedFieldModel(nn.Module):
         )
         if compute_loss and batch.counts is not None:
             loss = (
-                masked_poisson_loss(output, batch, reduction=self.loss_reduction)
+                masked_poisson_loss(
+                    output,
+                    batch,
+                    reduction=self.loss_reduction,
+                    subdomain=bool(self.config.mask_lambda),
+                )
                 if batch.occlusion is not None
                 else full_poisson_loss(output, batch, reduction=self.loss_reduction)
             )
@@ -1229,11 +1303,12 @@ class MaskedFieldModel(nn.Module):
         safe = prob.clamp_min(1e-30)
         entropy = -(safe * safe.log()).sum(dim=(3, 4, 5))
         per_line = apply_line_mask_batched((n_token * entropy).sum(dim=2), batch.line_mask_bool())
-        ratio = occlusion_ratio(batch)
+        use_sub = bool(self.config.mask_lambda)
+        ratio = 1.0 if use_sub else occlusion_ratio(batch)
         if ratio <= 0.0:
             return torch.zeros((), dtype=prob.dtype, device=prob.device)
         denom = (
-            measure_normalizer(batch)
+            measure_normalizer(batch, subdomain=use_sub)
             if self.loss_reduction == "measure"
             else event_normalizer(batch)
         )

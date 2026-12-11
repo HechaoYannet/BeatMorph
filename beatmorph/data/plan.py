@@ -206,32 +206,41 @@ def plan_epoch(
 
     seq = np.random.SeedSequence([int(seed), int(epoch)])
     rng_rows, rng_offset, rng_pieces = (np.random.default_rng(child) for child in seq.spawn(3))
+    rng_jitter = (
+        np.random.default_rng(np.random.SeedSequence([int(seed), int(epoch), 0x4A4954]))
+        if window_shuffle
+        else None
+    )
     # 每个桶一个随机偏移：同一轮内桶的顺序因此随机（否则永远是「桶 0 的行全在前」）。
     offsets = rng_offset.random(len(keys))
 
     order = np.empty(n, dtype=np.int64)
     rows = np.empty(n, dtype=np.int64)
-    #: 每个**块**的 (轮次, 轮内排序键, 起始槽位, 块结束槽位)。
-    blocks: list[tuple[int, float, int, int]] = []
+    #: 每个**块**的 (排序进步键, 轮内/桶内排序键, 起始槽位, 块结束槽位)。
+    blocks: list[tuple[float, float, int, int]] = []
     cursor = 0
     for bucket, key in enumerate(keys):
         by_row: dict[int, list[int]] = {}
         for index in grouped[key]:
             by_row.setdefault(source.window_row_index(index), []).append(index)
         row_list = sorted(by_row)
-        # 每行的块列表；`window_shuffle` 时按该行自己的种子化置换重排（**轮转结构不变**：
-        # 第 k 轮仍然是「每行一块」，只是第 k 轮每行发它自己的第 perm[k] 块）。
+        # 每行的块列表；`window_shuffle` 时按该行自己的种子化置换重排，并使用
+        # `tau_key = (k + u_k) / M` 进行跨谱分层均匀抖动（RFC-0048 R1），消除整轮次尾部耗尽。
         # ⚠️ RNG 消费顺序必须与 row_list 的**排序**绑定，不能用洗牌后的顺序 —— 否则
         # 开关一开就换了另一个随机流，实验臂与控制臂的差异不再只来自「发哪一块」。
-        per_rows_in_order: list[list[list[int]]] = []
+        per_rows_in_order: list[tuple[list[list[int]], NDArray[np.float64]]] = []
         for row in row_list:
             pieces = [by_row[row][k : k + block] for k in range(0, len(by_row[row]), block)]
             if window_shuffle:
                 pieces = [pieces[int(j)] for j in rng_pieces.permutation(len(pieces))]
-            per_rows_in_order.append(pieces)
+                assert rng_jitter is not None
+                jitters = rng_jitter.random(len(pieces))
+            else:
+                jitters = np.zeros(len(pieces), dtype=np.float64)
+            per_rows_in_order.append((pieces, jitters))
         per_row = [per_rows_in_order[ri] for ri in rng_rows.permutation(len(row_list))]
-        for k in range(max(len(item) for item in per_row)):  # 轮次
-            for position, piece in enumerate(per_row):  # 行（已按种子洗牌）
+        for k in range(max(len(item[0]) for item in per_row)):  # 轮次
+            for position, (piece, jitters) in enumerate(per_row):  # 行（已按种子洗牌）
                 if k >= len(piece):
                     continue
                 start = cursor
@@ -239,7 +248,12 @@ def plan_epoch(
                     order[cursor] = index
                     rows[cursor] = source.window_row_index(index)
                     cursor += 1
-                blocks.append((k, float(offsets[bucket] + position), start, cursor))
+                tau_key = (
+                    (float(k) + float(jitters[k])) / float(len(piece))
+                    if window_shuffle
+                    else float(k)
+                )
+                blocks.append((tau_key, float(offsets[bucket] + position), start, cursor))
     assert cursor == n, f"计划层漏掉了窗口：{cursor} != {n}"
 
     # 2) 全局**按轮次**发牌：第 k 轮访问每个桶的每个行恰好一次。

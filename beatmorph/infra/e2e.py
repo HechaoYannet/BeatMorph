@@ -430,6 +430,7 @@ class LineFilter:
 
     chart: PhigrosChart
     allowed_lines: frozenset[int] | None = None
+    strict_positive_alpha: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,6 +504,7 @@ def _run_windows(
                     window_grid=window_grid,
                     origin_s=origin,
                     allowed_lines=line_filter.allowed_lines,
+                    strict_positive_alpha=bool(line_filter.strict_positive_alpha),
                 )
                 _accumulate_decode_stats(decode_stats, filter_stats)
             if len(field_events) > max_events - len(events):
@@ -682,10 +684,12 @@ def generate_chart(
     # 旧口径只看有没有 note，于是模板里只有假音符 / 命中时不可见的那几条表演线也被当成了
     # 「可以承载 note 的线」，实测让 23 个 note（5.6%）落到表演线上；而真实语料里
     # 「落在装饰线上的可计分 note」是 **0**（调研报告 §1/§2，本仓复核见 scorable_lines 的 docstring）。
-    playable_lines = scorable_lines(template)
+    strict_alpha = bool(getattr(cfg.data, "clean_chart", False))
+    playable_lines = scorable_lines(template, strict_positive_alpha=strict_alpha)
     line_filter = LineFilter(
         chart=template,
         allowed_lines=playable_lines if playable_lines else None,
+        strict_positive_alpha=strict_alpha,
     )
     tau_end = axis_end_seconds(cfg, template, float(feature_meta.duration_s))
     if tau_end <= 0.0:
@@ -788,8 +792,10 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
       采样器参数 / 合法性报告。**任何一次生成都写**（不合法时它是唯一证据）；
     - `notes.txt`：一行摘要（快速扫），内容与日志同源（`E2EResult.summary()`）。
     """
+    from beatmorph.generation.sampling import SamplingConfig
     from beatmorph.io.formats.rpejson import dump_rpejson
 
+    sampling_defaults = SamplingConfig()
     directory = Path(root) / f"{time.strftime('%Y%m%d-%H%M%S')}-step{int(step)}"
     directory.mkdir(parents=True, exist_ok=True)
     chart_path = directory / "chart.json"
@@ -818,9 +824,10 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
         "difficulty": result.difficulty,
         "sampling": {
             "steps": result.steps,
-            "schedule": "cosine",
-            "confidence": "event_count",
-            "state_fill": "binary",
+            "schedule": sampling_defaults.schedule,
+            "confidence": sampling_defaults.confidence,
+            "state_fill": sampling_defaults.state_fill,
+            "reveal_granularity": sampling_defaults.reveal_granularity,
         },
         "decode": {
             "method": result.inputs.method,

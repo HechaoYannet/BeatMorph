@@ -98,6 +98,10 @@ RESUME_IGNORED_KEYS: tuple[str, ...] = (
     # 窗口预切缓存：只改「窗口怎么被读出来」（0.85 s → 9.6 ms），**样本逐位不变**
     # （plan 07 §9-52）⇒ 与 `data.workers` 同性：改它不该让已有实验目录失效。
     "data.window_cache_dir",
+    # RFC-0049 便携缓存与 8h 墙钟保护开关：同为纯运维字段，支持本地 <-> AMD 无缝续训。
+    "data.window_cache_standalone",
+    "data.window_cache_audio_encoding",
+    "run.max_wall_hours",
 )
 
 

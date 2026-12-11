@@ -1,0 +1,104 @@
+# AMD 55G VRAM + 23 核 / 8 小时自动关机实例专属配置（RFC-0049 D4）
+#
+# 与 configs/phigros_masked.yaml 保持完全相同的训练 / 模型 / 数据语义字段，
+# 仅覆盖运维字段（进 RESUME_IGNORED_KEYS）以支持本地与云端无缝 `--resume latest` 接力。
+run:
+  experiment: phigros_masked
+  purpose: train
+  backend: torch
+  runs_dir: runs
+  save_every: 1000
+  log_every: 50
+  keep_last: 3
+  keep_best: 1
+  e2e_every: 0
+  e2e_dir: tests/e2e-val
+  # 8h 实例在 7.5h 主动完成当前步、刷盘日志与完整断点后安全退出（exit 0）
+  max_wall_hours: 7.5
+
+data:
+  source: manifest
+  manifest_path: data/processed/pairs.json
+  chart_dir: data/processed/charts
+  feature_dir: data/processed/features
+  window_cache_dir: data/processed/window_cache
+  # 云端不带原始 charts/audio/features，仅按便携指纹加载 v3 window_cache，失败即 fail-fast
+  window_cache_standalone: true
+  window_cache_audio_encoding: uint8_chan
+  split_train: train
+  split_val: val
+  provenance:
+    source: "https://api.phira.cn/chart（Phira 官方 API，见 docs/knowledges/phira-dataset-survey.md）"
+    query: "type=3（any）全量分页 pageNum=30（322 页，实测 9651 张）；逐张预筛 + 选择性下载；全库口径，记账见 data/processed/fetch_report.json"
+    fetched_at: "2026-09-26T15:22:18.020816+00:00"
+    purpose: train
+    script: "scripts/fetch_phira.py"
+    script_version: "1.0.0"
+  t_window: 192
+  x_bins: 128
+  k_max: 128
+  occlusion_ratio: 0.5
+  occlusion_schedule: cosine
+  occlusion_granularity: event
+  clean_chart: true
+  world_space_tracks: true
+  permute_lines: true
+  scorable_target: false
+  index_jobs: 12
+  tau_end_policy: audio
+  chart_cache_size: 8
+  feature_cache_size: 2
+  workers: 8
+  plan_window_shuffle: true
+  max_samples: null
+
+model:
+  mask_lambda: true
+  d_model: 256
+  n_heads: 4
+  n_layers: 6
+  window: 32
+  global_period: 4
+  k_max: 128
+  dropout: 0.1
+  head: factorized
+  global_mode: axial
+  track_dropout: 0.4
+  audio_dim: 1024
+  head_skip: false
+  audio_align: true
+  head_tau_bias: true
+  head_cell_tau_bias: false
+  stage_routing: true
+
+optim:
+  lr: 0.0003
+  weight_decay: 0.01
+  warmup_steps: 1500
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
+  batch_size: 1
+  grad_accum_steps: 8
+  grad_clip_norm: 10.0
+  train_head_only: false
+  max_steps: 20000
+  val_every: 10000
+  val_windows: 512
+  val_batch: 16
+  vram_hygiene_gib: 4.0
+  precision: bf16-mixed
+  seed: 0
+
+gates:
+  required: true
+  smoke_max_samples: 8
+  gate_samples: 200
+  overfit_steps: 300
+  overfit_target_ratio: 0.1
+  baseline_steps: 100
+  baseline_samples: 16
+  baseline_chunks: 16
+  batch_min_events: 1
+  initial_head_bias: 20.0

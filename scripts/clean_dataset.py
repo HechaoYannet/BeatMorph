@@ -22,17 +22,23 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import statistics
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from beatmorph.core.contracts import ChartFormat, ChartSource, PhigrosChart
 from beatmorph.core.logging import get_logger, setup_logging
 from beatmorph.data.audio_align_qc import check_audio_chart_alignment
-from beatmorph.data.cleaning import CleanChartResult, clean_chart_for_training
+from beatmorph.data.cleaning import (
+    CleanChartResult,
+    clean_chart_for_training,
+    impute_missing_difficulties,
+)
 from beatmorph.data.parsers.rpejson import RpeParseError, parse_rpejson
 from beatmorph.data.parsers.sniff import sniff_format_with_evidence
 from beatmorph.data.phira.client import (
@@ -287,10 +293,14 @@ def _clean_single_row(
         )
 
     out_row = dict(row)
+    times = [float(note.t) for note in cleaned.chart.notes]
+    span_s = max(1.0, max(times) - min(times)) if times else 1.0
     out_row["tier"] = str(row.get("tier") or tier)
     out_row["info_offset_s"] = float(row.get("info_offset_s") or 0.0)
     out_row["n_notes_raw"] = cleaned.n_notes_original
     out_row["n_notes_playable"] = cleaned.n_notes_kept
+    out_row["n_notes_rebound"] = cleaned.n_notes_rebound
+    out_row["playable_nps"] = round(float(cleaned.n_notes_kept) / span_s, 4)
     out_row["n_lines_kept"] = len(cleaned.chart.lines)
     out_row["n_driver_only_lines"] = len(cleaned.driver_only_lines)
     out_row["stripped_by_reason"] = dict(cleaned.stripped_by_reason)
@@ -395,6 +405,116 @@ def _audit_with_checkpoint(
     }
 
 
+def _default_clean_jobs() -> int:
+    return min(24, max(1, os.cpu_count() or 1))
+
+
+def _default_cache_jobs() -> int:
+    return min(16, max(1, (os.cpu_count() or 1) * 2 // 3))
+
+
+def _clean_row_worker(
+    task: tuple[dict[str, Any], Path, bool],
+) -> tuple[
+    dict[str, Any] | None,
+    QuarantineRecord | None,
+    int,
+    int,
+    int,
+    int,
+    dict[str, int],
+    int,
+]:
+    """多进程清洗单行：返回轻量统计量避免跨进程序列化完整谱面对象。"""
+    row, root, skip_audio_qc = task
+    out_row, q_rec, cleaned, warnings = _clean_single_row(
+        row, root=root, skip_audio_qc=skip_audio_qc
+    )
+    if cleaned is None:
+        return out_row, q_rec, 0, 0, 0, 0, {}, len(warnings)
+    return (
+        out_row,
+        q_rec,
+        cleaned.n_notes_kept,
+        cleaned.n_notes_original,
+        cleaned.n_notes_rebound,
+        len(cleaned.driver_only_lines),
+        dict(cleaned.stripped_by_reason),
+        len(warnings),
+    )
+
+
+def _build_split_caches(
+    pairs_path: Path,
+    *,
+    root: Path,
+    cache_root: Path,
+    config_name: str,
+    jobs: int,
+    audio_encoding: str | None = None,
+) -> dict[str, Any]:
+    """为 `train` / `val` 切分一次性构建 v3 二进制/稀疏窗口缓存（RFC-0046/0049）。"""
+    from beatmorph.data.dataset import DatasetConfig, load_pairs
+    from beatmorph.data.window_build import build_window_cache
+    from beatmorph.infra.config.loading import configs_dir, load_config
+    from beatmorph.infra.env_doctor import repo_root
+
+    cfg = load_config(config_name=config_name, directory=configs_dir(repo_root()))
+    data = cfg.data
+    cache_jobs = max(1, int(jobs))
+    summary: dict[str, Any] = {}
+    for split in (data.split_train, data.split_val):
+        rows = load_pairs(pairs_path, split)
+        if not rows:
+            logger.warning("split=%s 为空，跳过窗口缓存构建", split)
+            continue
+        schedule = "fixed" if split == data.split_val else data.occlusion_schedule
+        ds_cfg = DatasetConfig(
+            manifest_path=pairs_path,
+            chart_dir=root / "charts",
+            feature_dir=root / "features",
+            split=split,
+            t_window=int(data.t_window),
+            tau_end_s=data.tau_end_s,
+            tau_end_policy=data.tau_end_policy,
+            x_bins=int(data.x_bins),
+            k_max=int(data.k_max),
+            occlusion_ratio=float(data.occlusion_ratio),
+            occlusion_schedule=schedule,
+            occlusion_granularity=data.occlusion_granularity,  # type: ignore[arg-type]
+            scorable_target=bool(data.scorable_target),
+            clean_chart=bool(data.clean_chart),
+            world_space_tracks=bool(data.world_space_tracks),
+            allow_full_mask=bool(cfg.model.mask_lambda),
+            window_cache_audio_encoding=str(
+                audio_encoding if audio_encoding is not None else data.window_cache_audio_encoding
+            ),
+            seed=int(cfg.optim.seed),
+            limit=data.max_samples,
+            chart_cache_size=2,
+            feature_cache_size=1,
+            index_jobs=min(24, cache_jobs),
+        )
+        if ds_cfg.scorable_target:
+            logger.warning("split=%s 启用了 scorable_target=True，跳过窗口缓存构建", split)
+            continue
+        report = build_window_cache(
+            ds_cfg,
+            root=cache_root,
+            seed=int(cfg.optim.seed),
+            jobs=cache_jobs,
+        )
+        logger.info("%s", report.describe())
+        summary[split] = {
+            "directory": str(report.directory),
+            "fingerprint": report.fingerprint,
+            "n_windows": int(report.n_windows),
+            "n_shards": int(report.n_shards),
+            "seconds": round(float(report.seconds), 2),
+        }
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建命令行参数解析器。"""
     parser = argparse.ArgumentParser(
@@ -423,10 +543,49 @@ def build_parser() -> argparse.ArgumentParser:
         "--audit-checkpoint", type=Path, default=None, help="可选：用训练模型执行 L4 锚点离群审计"
     )
     parser.add_argument("--device", default="cpu", help="审计模型运行设备（cpu / cuda）")
+    parser.add_argument(
+        "--config-name",
+        default="phigros_masked",
+        help="用于推导窗口缓存参数（t_window/clean_chart/seed 等）的配置名",
+    )
+    parser.add_argument(
+        "--window-cache-dir",
+        type=Path,
+        default=None,
+        help="二进制/稀疏窗口缓存输出目录（默认 <root>/window_cache）",
+    )
+    parser.add_argument(
+        "--no-window-cache",
+        action="store_true",
+        help="跳过无压缩二进制/稀疏窗口缓存构建",
+    )
+    parser.add_argument(
+        "--cache-only",
+        action="store_true",
+        help="不重跑 L0-L4 与 pairs.json，仅基于现有 pairs.json 构建窗口缓存（保持 SHA-1 不变）",
+    )
+    parser.add_argument(
+        "--clean-jobs",
+        type=int,
+        default=_default_clean_jobs(),
+        help="L0–L4 谱面清洗与音频对齐 QC 并发进程数",
+    )
+    parser.add_argument(
+        "--cache-jobs",
+        type=int,
+        default=_default_cache_jobs(),
+        help="窗口缓存构建并发进程数",
+    )
+    parser.add_argument(
+        "--audio-encoding",
+        choices=["uint8_chan", "float16", "float32"],
+        default=None,
+        help="v3 窗口缓存音频编码（默认取配置 data.window_cache_audio_encoding）",
+    )
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0915
     """脚本入口：返回退出码。"""
     setup_logging()
     args = build_parser().parse_args(argv)
@@ -434,8 +593,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     charts_in = Path(args.charts_in) if args.charts_in else (root / "charts.jsonl")
     charts_out = Path(args.charts_out) if args.charts_out else (root / "charts_clean.jsonl")
     pairs_out = Path(args.pairs_out) if args.pairs_out else (root / "pairs.json")
+    cache_root = Path(args.window_cache_dir) if args.window_cache_dir else (root / "window_cache")
     quarantine_path = root / "quarantine.jsonl"
     report_path = root / "clean_report.json"
+
+    if args.cache_only:
+        if not pairs_out.is_file():
+            logger.error("输入配对清单不存在：%s（退出码 %d）", pairs_out, EXIT_DATA)
+            return EXIT_DATA
+        cache_summary = _build_split_caches(
+            pairs_out,
+            root=root,
+            cache_root=cache_root,
+            config_name=str(args.config_name),
+            jobs=int(args.cache_jobs),
+            audio_encoding=args.audio_encoding,
+        )
+        logger.info("仅构建窗口缓存完成（未修改 %s）：%s", pairs_out, cache_summary)
+        return EXIT_OK
 
     if not charts_in.is_file():
         logger.error("输入清单不存在：%s（退出码 %d）", charts_in, EXIT_DATA)
@@ -449,28 +624,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     quarantine_stages: Counter[str] = Counter()
     notes_kept_total = 0
     notes_original_total = 0
+    notes_rebound_total = 0
     driver_lines_total = 0
     parse_warnings_total = 0
 
-    for row in manifest.rows:
-        out_row, q_rec, cleaned, warnings = _clean_single_row(
-            row,
-            root=root,
-            skip_audio_qc=bool(args.skip_audio_qc),
-        )
-        parse_warnings_total += len(warnings)
-        if q_rec is not None:
-            quarantined.append(q_rec)
-            quarantine_stages[str(q_rec.stage)] += 1
-            continue
-        if out_row is not None and cleaned is not None:
-            kept_rows.append(out_row)
-            tier_counts[str(out_row["tier"])] += 1
-            notes_kept_total += cleaned.n_notes_kept
-            notes_original_total += cleaned.n_notes_original
-            driver_lines_total += len(cleaned.driver_only_lines)
-            for reason, cnt in cleaned.stripped_by_reason.items():
-                reason_totals[reason] += cnt
+    clean_jobs = max(1, int(args.clean_jobs))
+    tasks = [(dict(row), root, bool(args.skip_audio_qc)) for row in manifest.rows]
+    total_rows = len(tasks)
+
+    def _consume_cleaned(
+        items: Any,
+    ) -> None:
+        nonlocal notes_kept_total, notes_original_total, notes_rebound_total
+        nonlocal driver_lines_total, parse_warnings_total
+        for done, (
+            out_row,
+            q_rec,
+            n_kept,
+            n_orig,
+            n_rebound,
+            n_driver,
+            stripped,
+            n_warn,
+        ) in enumerate(items, start=1):
+            parse_warnings_total += n_warn
+            if q_rec is not None:
+                quarantined.append(q_rec)
+                quarantine_stages[str(q_rec.stage)] += 1
+            elif out_row is not None:
+                kept_rows.append(out_row)
+                tier_counts[str(out_row["tier"])] += 1
+                notes_kept_total += n_kept
+                notes_original_total += n_orig
+                notes_rebound_total += n_rebound
+                driver_lines_total += n_driver
+                for reason, cnt in stripped.items():
+                    reason_totals[reason] += cnt
+            if done % 100 == 0 or done == total_rows:
+                logger.info("L0–L4 清洗进度 %d/%d", done, total_rows)
+
+    if clean_jobs <= 1 or total_rows < 4:
+        _consume_cleaned(map(_clean_row_worker, tasks))
+    else:
+        workers = min(clean_jobs, total_rows)
+        chunksize = max(1, total_rows // (workers * 4))
+        logger.info("启动多进程 L0–L4 清洗：%d 条 / %d 进程", total_rows, workers)
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            _consume_cleaned(pool.map(_clean_row_worker, tasks, chunksize=chunksize))
+
+    imputed_pairs = impute_missing_difficulties(
+        [
+            (
+                None
+                if isinstance(row.get("difficulty"), bool)
+                else (
+                    float(row["difficulty"])
+                    if isinstance(row.get("difficulty"), int | float)
+                    else None
+                ),
+                float(row.get("playable_nps") or 0.0),
+            )
+            for row in kept_rows
+        ]
+    )
+    difficulty_imputed_count = 0
+    for row, (resolved_diff, was_imputed) in zip(kept_rows, imputed_pairs, strict=True):
+        if was_imputed:
+            row["difficulty_raw"] = row.get("difficulty")
+            row["difficulty"] = resolved_diff
+            row["difficulty_imputed"] = True
+            difficulty_imputed_count += 1
+        else:
+            row["difficulty_imputed"] = False
 
     out_provenance = manifest.provenance.model_copy(
         update={
@@ -506,7 +731,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "quarantined_by_stage": dict(quarantine_stages),
         "notes_original_total": notes_original_total,
         "notes_kept_total": notes_kept_total,
+        "notes_rebound_total": notes_rebound_total,
         "notes_stripped_by_reason": dict(reason_totals),
+        "difficulty_imputed_count": difficulty_imputed_count,
         "driver_only_lines_total": driver_lines_total,
         "parse_warnings_total": parse_warnings_total,
         "pairs": {
@@ -517,6 +744,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "skipped_no_feature": splits.skipped_no_feature,
         },
     }
+    if not args.no_window_cache:
+        report["window_cache"] = _build_split_caches(
+            pairs_out,
+            root=root,
+            cache_root=cache_root,
+            config_name=str(args.config_name),
+            jobs=int(args.cache_jobs),
+            audio_encoding=args.audio_encoding,
+        )
     if args.audit_checkpoint is not None:
         report["audit"] = _audit_with_checkpoint(
             Path(args.audit_checkpoint),

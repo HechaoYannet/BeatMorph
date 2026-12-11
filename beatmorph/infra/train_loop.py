@@ -23,6 +23,8 @@ import hashlib
 import json
 import math
 import os
+import signal
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence, Sized
@@ -512,7 +514,35 @@ def condition_contrasts(batch: FieldBatch, *, seed: int) -> list[tuple[str, Fiel
     return list(zip(CONDITION_ARMS, (zero_audio, permuted, zero_tracks), strict=True))
 
 
-def stratified_step_loss(output: FieldOutput, batch: FieldBatch) -> dict[str, float]:
+def _aggregate_stratified_loss(
+    per_win_losses: Sequence[torch.Tensor],
+    per_win_events: Sequence[torch.Tensor],
+) -> dict[str, float]:
+    """跨多个累积微批汇总空窗/非空窗分层标量（与 `stratified_step_loss` 同口径）。"""
+    if not per_win_losses:
+        return {}
+    all_pw = torch.cat(list(per_win_losses), dim=0)
+    all_ev = torch.cat(list(per_win_events), dim=0)
+    empty = all_ev <= 0.0
+    windows = max(int(all_pw.numel()), 1)
+    out: dict[str, float] = {
+        "empty_share": float(empty.sum().item()) / windows,
+        "nonempty_share": float((~empty).sum().item()) / windows,
+    }
+    if bool(empty.any()):
+        out["loss_empty"] = float(all_pw[empty].mean().item())
+    if bool((~empty).any()):
+        out["loss_nonempty"] = float(all_pw[~empty].mean().item())
+        out["loss_nonempty_per_event"] = float((all_pw[~empty] / all_ev[~empty]).mean().item())
+    return out
+
+
+def stratified_step_loss(
+    output: FieldOutput,
+    batch: FieldBatch,
+    *,
+    subdomain: bool = False,
+) -> dict[str, float]:
     """把**一步的损失**分到「空窗 / 非空窗」两个总体（plan 07 §9-47 B2）。
 
     为什么这是**量具修复**而不是目标函数修改：loss 是双峰而不是一条曲线——
@@ -529,7 +559,9 @@ def stratified_step_loss(output: FieldOutput, batch: FieldBatch) -> dict[str, fl
     """
     if batch.counts is None:
         return {}
-    per_window = masked_poisson_loss(output, batch, reduction="none").sum(dim=1)
+    per_window = masked_poisson_loss(output, batch, reduction="none", subdomain=subdomain).sum(
+        dim=1
+    )
     events = batch.counts.to(dtype=torch.float32).sum(dim=(1, 2, 3, 4, 5))
     empty = events <= 0.0
     windows = max(int(batch.batch_size()), 1)
@@ -555,6 +587,7 @@ def evaluate_val(
     reweight: ReweightMode = "hidden",
     seed: int = 0,
     contrast: bool = True,
+    subdomain: bool | None = None,
 ) -> tuple[dict[str, float], float | None]:
     """跑一遍固定验证集，返回 (落盘标量, `val/ratio`)。
 
@@ -573,6 +606,11 @@ def evaluate_val(
         (标量字典, ratio)。ratio 为 None 表示本批没有可比的常数基线（例如全空窗）。
     """
     accumulator = ValAccumulator()
+    use_sub = (
+        bool(getattr(getattr(model, "config", None), "mask_lambda", False))
+        if subdomain is None
+        else bool(subdomain)
+    )
     was_training = bool(getattr(model, "training", False))
     model.eval()
     try:
@@ -581,7 +619,7 @@ def evaluate_val(
                 batch = raw.to(device)
                 with autocast_context(precision, device):
                     output = model(batch, compute_loss=False)
-                readout = masked_readout(batch, output.lam, reweight=reweight)
+                readout = masked_readout(batch, output.lam, reweight=reweight, subdomain=use_sub)
                 shuffled_nll: float | None = None
                 if batch.counts is not None and batch.occlusion is not None:
                     # RFC-0037 R5：线内置换（每线事件数不变；旧全局置换的 nuisance 见 RFC-0036 §2.5）。
@@ -590,7 +628,9 @@ def evaluate_val(
                     )
                     with autocast_context(precision, device):
                         shuffled_output = model(shuffled, compute_loss=False)
-                    shuffled_nll = masked_nll(shuffled, shuffled_output.lam, reweight=reweight)
+                    shuffled_nll = masked_nll(
+                        shuffled, shuffled_output.lam, reweight=reweight, subdomain=use_sub
+                    )
                 contrasts: dict[str, float] | None = None
                 if contrast:
                     contrasts = {}
@@ -598,7 +638,7 @@ def evaluate_val(
                         with autocast_context(precision, device):
                             perturbed_output = model(perturbed, compute_loss=False)
                         contrasts[name] = masked_nll(
-                            perturbed, perturbed_output.lam, reweight=reweight
+                            perturbed, perturbed_output.lam, reweight=reweight, subdomain=use_sub
                         )
                 full_lam = output.lam
                 if (
@@ -1402,8 +1442,12 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 e2e_inputs.audio.name,
             )
     # 取批入口：同步或 DataLoader（见 `ManifestBatchSource.batches`）。探测批在 start_step==1
-    # 时就是第一步的批（不白抽一个窗口）；续训时它只用来拿 grid，游标由 start_step 定位。
-    stream = source.batches(start_step=start_step, first=first_batch if start_step == 1 else None)
+    # 时就是第一步的第一个微批（不白抽窗口）；续训时它只用来拿 grid，游标按微批步数定位。
+    accum_steps = max(1, int(cfg.optim.grad_accum_steps))
+    start_micro_step = (start_step - 1) * accum_steps + 1
+    stream = source.batches(
+        start_step=start_micro_step, first=first_batch if start_step == 1 else None
+    )
     history: list[tuple[int, float]] = []
     #: 训练损失的最优（`metrics.json` 的 best_loss，**语义不变**）。
     best = float("inf")
@@ -1413,6 +1457,29 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     #: 因非有限损失/梯度被**跳过**的步数（plan 07 §9-83；不改 lr、不改配置，故不进续训指纹）。
     skipped_nonfinite = 0
     log_every = max(1, int(cfg.run.log_every))
+    use_sub = bool(cfg.model.mask_lambda)
+    wall_started = time.perf_counter()
+    max_wall_hours = cfg.run.max_wall_hours
+    stop_reasons: list[str] = []
+    prev_sigint: Any = None
+    prev_sigterm: Any = None
+    installed_signals = False
+    if threading.current_thread() is threading.main_thread():
+
+        def _on_stop_signal(signum: int, _frame: object) -> None:
+            if not stop_reasons:
+                try:
+                    sig_name = signal.Signals(signum).name
+                except ValueError:
+                    sig_name = str(signum)
+                stop_reasons.append(f"收到终止信号 {sig_name}")
+
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_stop_signal)
+        if hasattr(signal, "SIGTERM"):
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _on_stop_signal)
+        installed_signals = True
     writer = open_scalar_writer(artifacts.logs)
     pending: list[dict[str, float]] = []
     try:
@@ -1421,35 +1488,84 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             current_lr = _scheduled_lr(step, cfg.optim)
             for group in optimizer.param_groups:
                 group["lr"] = current_lr
-            raw = next(stream)
-            # 数据侧到此为止（选桶 → 取窗口 → 解析谱面 → 建场 → collate）。这一段全在
-            # **主进程单线程关键路径**上，此刻 GPU 是空的（plan 07 §9-42）。
-            drawn = time.perf_counter()
-            batch = raw.to(target_device)
             optimizer.zero_grad(set_to_none=True)
-            with autocast_context(cfg.optim.precision, target_device):
-                output = model(batch)
-            loss = output.loss
-            if loss is None:  # pragma: no cover - compute_loss 默认 True
-                raise RuntimeError("训练前向没有返回 loss")
-            loss.backward()
-            grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = _component_grad_norms(model)
-            grad_norm = float("nan")
-            if cfg.optim.grad_clip_norm is not None:
-                grad_norm = float(
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip_norm)
-                )
+            data_time = 0.0
+            step_loss_sum = 0.0
+            step_raw_sum = 0.0
+            step_integral = 0.0
+            step_events = 0.0
+            step_max_lines = 0
+            step_nonfinite = False
+            bad_loss_val = float("nan")
+            per_win_losses: list[torch.Tensor] = []
+            per_win_events: list[torch.Tensor] = []
+            for _ in range(accum_steps):
+                t_draw0 = time.perf_counter()
+                raw = next(stream)
+                data_time += time.perf_counter() - t_draw0
+                # 游标不变量：即使前置微批非有限，仍须消费完本步剩余微批，确保续训游标精确对齐。
+                if step_nonfinite:
+                    continue
+                batch = raw.to(target_device)
+                with autocast_context(cfg.optim.precision, target_device):
+                    output = model(batch)
+                loss = output.loss
+                if loss is None:  # pragma: no cover - compute_loss 默认 True
+                    raise RuntimeError("训练前向没有返回 loss")
+                val_m = float(loss.detach())
+                if not math.isfinite(val_m):
+                    step_nonfinite = True
+                    bad_loss_val = val_m
+                    del output, loss
+                    continue
+                scaled_loss = loss if accum_steps == 1 else loss / float(accum_steps)
+                scaled_loss.backward()
+                with torch.no_grad():
+                    d_norm_m = (
+                        measure_normalizer(batch, subdomain=use_sub)
+                        if cfg.optim.loss_reduction == "measure"
+                        else event_normalizer(batch)
+                    )
+                    step_loss_sum += val_m
+                    step_raw_sum += val_m * d_norm_m
+                    step_integral += float(
+                        integral_term(output, batch, subdomain=use_sub).sum().item()
+                    )
+                    step_events += event_total(batch)
+                    step_max_lines = max(step_max_lines, int(batch.n_lines()))
+                    if batch.counts is not None:
+                        per_win_losses.append(
+                            masked_poisson_loss(output, batch, reduction="none", subdomain=use_sub)
+                            .detach()
+                            .float()
+                            .sum(dim=1)
+                            .cpu()
+                        )
+                        per_win_events.append(
+                            batch.counts.detach()
+                            .to(dtype=torch.float32)
+                            .sum(dim=(1, 2, 3, 4, 5))
+                            .cpu()
+                        )
+                del output, loss, scaled_loss
+            value = bad_loss_val if step_nonfinite else step_loss_sum / float(accum_steps)
+            if not step_nonfinite:
+                grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = _component_grad_norms(model)
+                grad_norm = float("nan")
+                if cfg.optim.grad_clip_norm is not None:
+                    grad_norm = float(
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip_norm)
+                    )
+            else:
+                grad_norm = float("nan")
+                grad_norm_trunk = float("nan")
+                grad_norm_head = float("nan")
+                grad_norm_l0_to_last = float("nan")
             # 非有限保护（plan 07 §9-83）：**在权重被污染之前**拦下这一步。
-            # 实测 motiv：T=768 的长跑在第 62 000 步的段末崩在
-            # `assert_lambda_valid: lambda 出现 NaN` —— 那时 NaN 早已写进权重，
-            # 只能整段丢弃。bf16 前向在极少数大 K 窗口上会溢出，梯度先变非有限；
-            # 这里检测到就 `zero_grad` + **跳过本步**（不改 lr、不改任何配置字段，
-            # 因此不进续训指纹），并如实记数。
-            if not math.isfinite(float(loss.detach())) or not math.isfinite(grad_norm):
+            if step_nonfinite or not math.isfinite(value) or not math.isfinite(grad_norm):
                 skipped_nonfinite += 1
                 optimizer.zero_grad(set_to_none=True)
                 if skipped_nonfinite % 100 == 0:
-                    # 每 100 次再吼一声（单条 warning 会被日志淹没）：15k 次跳过 = run 已经死了。
                     logger.error(
                         "已累计跳过 %d 步非有限损失/梯度（第 %d 步）：run 实际上没有在推进，"
                         "请停下排查而不是让它继续烧 GPU",
@@ -1459,57 +1575,38 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 logger.warning(
                     "第 %d 步出现非有限损失/梯度（loss=%s grad_norm=%s）⇒ 跳过本步（累计 %d 次）",
                     step,
-                    float(loss.detach()),
+                    value,
                     grad_norm,
                     skipped_nonfinite,
                 )
-                del output, loss
                 continue
             optimizer.step()
             # 显存卫生（plan 07 §9-57）：backward 之后本步激活已释放回缓存，若保留量远超
             # 真实需求就还给驱动，避免「峰值保留量长期占位 ⇒ 下一次大分配滑进共享显存」。
             maintain_vram_hygiene(cfg.optim.vram_hygiene_gib)
-            # loss.detach() 取标量会**强制同步**：到这里 GPU 上的搬运/前向/反向/裁剪/更新
-            # 都已落地，因此下面的 compute 才是真计算时间，而不是 kernel 排队时间。
-            value = float(loss.detach())
-            # 损失归一化除子 ⇒ loss_sum_raw 还原总和口径。
-            d_norm = (
-                measure_normalizer(batch)
-                if cfg.optim.loss_reduction == "measure"
-                else event_normalizer(batch)
-            )
             computed = time.perf_counter()
             elapsed = computed - started
-            data_time = drawn - started
-            compute_time = computed - drawn
+            compute_time = max(0.0, elapsed - data_time)
+            elapsed = data_time + compute_time
             history.append((step, value))
             best = min(best, value)
             if step == start_step:
                 report.first_loss = value
             coverage = source.coverage()
-            # 训练侧的**近乎免费**仪表（plan 07 §9-47 I + §9-46 / 任务 B）：
-            # ∫λ 在损失里本来就算过（这里走同一个 integral_term，零额外前向）；
-            # 分层则用损失**本身**（reduction="none"）把一步拆成两个总体——
-            # 43.8% 空窗 / 56.2% 非空窗的中位差五个数量级，混在一起的单步数字没有趋势。
-            integral_value = float(integral_term(output, batch).sum().item())
-            batch_events = event_total(batch)
             row: dict[str, float] = {
                 "step": float(step),
                 "loss": value,
                 # 旧口径（sum）对照：raw = 归一化 loss × D，与历史 run 的曲线可比（RFC-0037 R3）。
-                "loss_sum_raw": value * d_norm,
+                "loss_sum_raw": step_raw_sum,
                 "step_time_s": elapsed,
-                # 步时**拆开**（plan 07 §9-42）：GPU 利用率偏低时，必须能区分
-                # 「数据侧供给不足（GPU 在等）」与「计算侧本身慢」。混成一个数只能
-                # 靠功率/利用率反推，而这两者都看不出瓶颈在哪一侧。
+                # 步时**拆开**（plan 07 §9-42）：区分「数据侧供给不足」与「计算侧本身慢」。
                 "data_time_s": data_time,
                 "compute_time_s": compute_time,
                 "grad_norm": grad_norm,
                 "grad_norm_trunk": grad_norm_trunk,
                 "grad_norm_head": grad_norm_head,
                 "grad_norm_l0_to_last": grad_norm_l0_to_last,
-                # 该步是否触发梯度裁剪（grad_norm 是**裁剪前**总范数）：归一化损失落地后
-                # 用它量化「clip=1.0 还在不在每一步生效」（RFC-0037 R3 / §6-1）。
+                # 该步是否触发梯度裁剪（grad_norm 是**裁剪前**总范数）。
                 "clip_active": float(
                     cfg.optim.grad_clip_norm is not None
                     and math.isfinite(grad_norm)
@@ -1521,23 +1618,20 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 # 分配器保留量（GiB）：与 peak 一起看才分得清「真需求」与「空闲占位」（§9-57）。
                 "vram_reserved_gib": vram_reserved_gib(),
                 "lr": current_lr,
-                # 批的 K 与事件数：显存墙与「空批」两个老问题都靠它在线可见
-                # （plan 07 §9-23 / §9-35；步时 ∝ K²，K 必须和 loss 一起看）。
-                "batch_n_lines": float(batch.n_lines()),
-                "batch_events": batch_events,
-                # 数据覆盖：epoch 内进度与累计「见过多少窗口/谱面」。采样器一旦饱和，
-                # loss 曲线**看不出来**（它只是反复拟合同一小撮样本）——只有覆盖率能。
+                # 批的 K 与事件数：显存墙与「空批」两个老问题都靠它在线可见。
+                "batch_n_lines": float(step_max_lines),
+                "batch_events": step_events,
+                # 数据覆盖：epoch 内进度与累计「见过多少窗口/谱面」。
                 "epoch": coverage["epoch"],
                 "windows_seen": coverage["windows_seen"],
                 "windows_total": coverage["windows_total"],
                 "charts_seen": coverage["charts_seen"],
                 "charts_total": coverage["charts_total"],
             }
-            # Σ∫λdV / Σn（§9-47 I）：无事件时**不报**（缺失 != 0）。空窗本来就只有
-            # 积分项，除一个 0 会造出一个看起来像尖峰的假读数。
-            if batch_events > 0.0:
-                row["integral_per_event"] = integral_value / batch_events
-            row.update(stratified_step_loss(output, batch))
+            # Σ∫λdV / Σn（§9-47 I）：无事件时**不报**（缺失 != 0）。
+            if step_events > 0.0:
+                row["integral_per_event"] = step_integral / step_events
+            row.update(_aggregate_stratified_loss(per_win_losses, per_win_events))
             val_due = val is not None and val_every > 0 and step % val_every == 0
             if val_due:
                 assert val is not None  # val_due 蕴含 val 非 None（mypy 收窄）
@@ -1548,6 +1642,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     device=target_device,
                     precision=cfg.optim.precision,
                     seed=cfg.optim.seed,
+                    subdomain=use_sub,
                 )
                 # val 的墙钟**单独记账**：它不落在任何 step_time_s 里（计时终点在它之前），
                 # 不报出来就等于「开销看不见」——那正是 §9-47 E 的算式要防的事。
@@ -1617,12 +1712,48 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                         gates_green=gates_green,
                         reason=f"训练损失={value:.6f}（无 val：仅兼容口径）",
                     )
+            elapsed_hours = (time.perf_counter() - wall_started) / 3600.0
+            if (
+                not stop_reasons
+                and max_wall_hours is not None
+                and elapsed_hours >= float(max_wall_hours)
+            ):
+                stop_reasons.append(
+                    f"达到墙钟上限 run.max_wall_hours={float(max_wall_hours):.3f}h"
+                    f"（已运行 {elapsed_hours:.3f}h）"
+                )
+            if stop_reasons:
+                if pending:
+                    _flush_scalars(writer, artifacts.logs / HISTORY_FILENAME, pending)
+                    pending.clear()
+                if cfg.run.save_every <= 0 or step % cfg.run.save_every != 0:
+                    _save_step(
+                        artifacts,
+                        cfg,
+                        model,
+                        optimizer,
+                        step=step,
+                        data_rev=data_rev,
+                        gates_green=gates_green,
+                        report=report,
+                        extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
+                    )
+                logger.warning(
+                    "优雅停机（%s）：已在 step %d 完成参数更新并落盘完整断点，安全退出。",
+                    stop_reasons[0],
+                    step,
+                )
+                break
     finally:
+        if installed_signals:
+            signal.signal(signal.SIGINT, prev_sigint)
+            if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         if pending:
             _flush_scalars(writer, artifacts.logs / HISTORY_FILENAME, pending)
         if writer is not None:
             writer.close()
-    report.steps = max(0, cfg.optim.max_steps - start_step + 1)
+    report.steps = len(history)
     report.last_loss = history[-1][1] if history else float("nan")
     report.best_loss = best if history else float("nan")
     report.loss_history = history
@@ -1683,6 +1814,12 @@ class ManifestBatchSource:
                     scorable_target=bool(data.scorable_target),
                     clean_chart=bool(data.clean_chart),
                     world_space_tracks=bool(data.world_space_tracks),
+                    permute_lines=(
+                        bool(data.permute_lines) and self.split == str(data.split_train)
+                    ),
+                    allow_full_mask=bool(self.cfg.model.mask_lambda),
+                    window_cache_standalone=bool(data.window_cache_standalone),
+                    window_cache_audio_encoding=str(data.window_cache_audio_encoding),
                     index_jobs=int(data.index_jobs),
                     seed=self.seed,
                     limit=data.max_samples,
@@ -2389,6 +2526,10 @@ class ManifestValSource:
                     scorable_target=bool(data.scorable_target),
                     clean_chart=bool(data.clean_chart),
                     world_space_tracks=bool(data.world_space_tracks),
+                    permute_lines=False,
+                    allow_full_mask=bool(self.cfg.model.mask_lambda),
+                    window_cache_standalone=bool(data.window_cache_standalone),
+                    window_cache_audio_encoding=str(data.window_cache_audio_encoding),
                     index_jobs=int(data.index_jobs),
                     seed=self.seed,
                     limit=data.max_samples,

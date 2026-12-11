@@ -140,9 +140,9 @@ def test_unreweighted_loss_undercounts_by_exactly_r(ratio: float) -> None:
     truth = constant_baseline_lambda(n_events, omega)
     best_c, _ = _best_scale(batch, reweight="none", truth=truth)
     achieved = best_c * (truth * omega) / n_events
-    assert achieved == pytest.approx(stats.ratio, rel=M4_TOL), (
-        f"r={stats.ratio:.3f} 时未重标定的积分占比 {achieved:.3f}（应约等于 r）"
-    )
+    assert achieved == pytest.approx(
+        stats.ratio, rel=M4_TOL
+    ), f"r={stats.ratio:.3f} 时未重标定的积分占比 {achieved:.3f}（应约等于 r）"
 
 
 @pytest.mark.parametrize("ratio", [0.25, 0.5, 0.75])
@@ -526,3 +526,55 @@ def test_losses_module_lives_under_generation() -> None:
     assert module is not None
     path = Path(module.__file__ or "")
     assert path.parent.name == "generation"
+
+
+@pytest.mark.parametrize("ratio", [0.25, 0.5, 0.75, 1.0])
+def test_subdomain_loss_is_unbiased_and_accepts_full_mask(ratio: float) -> None:
+    """RFC-0048 R3：subdomain=True（事件项 1.0 + 积分项同域）在 r=0.25..1.0 上最优值均无偏还原真强度。"""
+    grid = _grid()
+    counts = make_counts(batch=1, k=K_LINES, grid=grid, events=16, holds=2, seed=7)
+    occlusion, _ = build_occlusion_batch(counts, ratio=ratio, granularity="event", seed=19)
+    batch = make_batch(k=K_LINES, grid=grid, counts=counts, occlusion=occlusion, audio_dim=16)
+    occ_vol = float(integral_term(_constant_field(batch, 1.0), batch, subdomain=True).sum().item())
+    n_occ = float((counts.float() * occlusion.float()).sum().item())
+    truth = n_occ / occ_vol
+    candidates = np.geomspace(0.2, 5.0, 401) * truth
+    losses = [
+        float(masked_poisson_loss(_constant_field(batch, float(c)), batch, subdomain=True))
+        for c in candidates
+    ]
+    best_lam = float(candidates[int(np.argmin(losses))])
+    assert best_lam == pytest.approx(truth, rel=0.02)
+
+
+def test_empty_window_allow_full_mask_supervises_occluded_integral() -> None:
+    """RFC-0048 R3：空窗在 allow_full_mask=True 时按 ratio 随机遮盖 token 并产生非零子域积分监督。"""
+    from beatmorph.generation.masks import build_event_token_occlusion_from_sparse
+
+    grid = _grid()
+    shape = (K_LINES, T_BINS, X_BINS, grid.sides, grid.channels)
+    token, attempts, degraded = build_event_token_occlusion_from_sparse(
+        shape,
+        np.empty(0, dtype=np.int64),
+        np.empty(0, dtype=np.int64),
+        ratio=0.5,
+        seed=17,
+        allow_full_mask=True,
+    )
+    assert attempts == 1
+    assert degraded is False
+    assert int(token.sum()) == round(0.5 * K_LINES * T_BINS)
+    counts = torch.zeros((1, *shape), dtype=torch.int16)
+    occ = (
+        torch.as_tensor(token, dtype=torch.bool)
+        .reshape(1, K_LINES, T_BINS, 1, 1, 1)
+        .expand((1, *shape))
+    )
+    batch = make_batch(k=K_LINES, grid=grid, counts=counts, occlusion=occ, audio_dim=16)
+    lam = torch.full(batch.batch_field_shape(), 0.25, dtype=torch.float32, requires_grad=True)
+    loss = masked_poisson_loss(FieldOutput(lam=lam), batch, subdomain=True)
+    assert float(loss.item()) > 0.0
+    loss.backward()
+    assert lam.grad is not None
+    assert float(lam.grad[occ].min().item()) > 0.0
+    assert float(lam.grad[~occ].abs().max().item()) == 0.0

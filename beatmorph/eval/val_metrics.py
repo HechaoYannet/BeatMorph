@@ -177,7 +177,12 @@ def _float_counts(batch: FieldBatch) -> Tensor:
     return batch.counts.to(dtype=torch.float32)
 
 
-def masked_measure(batch: FieldBatch, *, reweight: ReweightMode = "hidden") -> MaskedMeasure:
+def masked_measure(  # noqa: PLR0911
+    batch: FieldBatch,
+    *,
+    reweight: ReweightMode = "hidden",
+    subdomain: bool = False,
+) -> MaskedMeasure:
     """`masked_poisson_loss` 在**常数场**下的测度权重（分支表与损失**逐条对齐**）。
 
     ⚠️ 这里有意**镜像** `generation.losses.masked_poisson_loss` 的口径分支（本模块不得改动
@@ -185,16 +190,31 @@ def masked_measure(batch: FieldBatch, *, reweight: ReweightMode = "hidden") -> M
     扫描用的是**真的** `masked_poisson_loss`。
 
     Raises:
-        ValueError: 缺 counts，或 r == 1（全部事件被遮盖，事件项没有可见上下文）。
+        ValueError: 缺 counts，或非 subdomain 模式下 r == 1。
     """
     from beatmorph.generation.losses import occlusion_ratio
     from beatmorph.generation.masks import flat_counts_sum
 
     counts = _float_counts(batch)
     occlusion = batch.occlusion_bool()
-    total = float(counts.sum().item())
-    hidden = float(flat_counts_sum(counts, occlusion)) if batch.occlusion is not None else 0.0
+    valid_domain = (
+        batch.valid_domain_mask_bool()
+        .to(device=counts.device, dtype=counts.dtype)
+        .unsqueeze(-1)
+        .unsqueeze(-1)
+        .unsqueeze(-1)
+    )
+    effective_counts = counts * valid_domain
+    total = float(effective_counts.sum().item())
+    hidden = (
+        float(flat_counts_sum(effective_counts, occlusion)) if batch.occlusion is not None else 0.0
+    )
     ratio = float(occlusion_ratio(batch))
+    if subdomain:
+        has_occ = bool(batch.occlusion is not None and occlusion.any())
+        if not has_occ:
+            return MaskedMeasure(reweight, ratio, 1.0, total, total, hidden)
+        return MaskedMeasure(reweight, ratio, 1.0, hidden, total, hidden)
     if reweight == "hidden":
         if ratio <= 0.0:  # 无遮盖 => 损失退化为全事件口径（losses.py 的 r == 0 契约）
             return MaskedMeasure(reweight, ratio, 1.0, total, total, hidden)
@@ -216,8 +236,8 @@ def masked_measure(batch: FieldBatch, *, reweight: ReweightMode = "hidden") -> M
     raise ValueError(f"未知的重标定口径：{reweight!r}")
 
 
-def measure_volume(batch: FieldBatch) -> float:
-    """|Omega|：**与积分项同一实现**的全域测度（常数 1 场走 `integral_term`）。
+def measure_volume(batch: FieldBatch, *, subdomain: bool = False) -> float:
+    """|Omega|：**与积分项同一实现**的全域/子域测度（常数 1 场走 `integral_term`）。
 
     为什么不自己乘 dV：积分项的实现里还有 range_mask 与 line_mask 两层口径，
     在这里重算一份就是第二份真相（红线 7 的同一类问题）。
@@ -232,7 +252,8 @@ def measure_volume(batch: FieldBatch) -> float:
         dtype=torch.float32,
         device=batch.line_mask.device,
     )
-    return float(integral_term(FieldOutput(lam=ones), batch).sum().item())
+    use_sub = bool(subdomain and batch.occlusion is not None and batch.occlusion_bool().any())
+    return float(integral_term(FieldOutput(lam=ones), batch, subdomain=use_sub).sum().item())
 
 
 def constant_field_output(batch: FieldBatch, value: float) -> FieldOutput:
@@ -251,11 +272,14 @@ def constant_field_output(batch: FieldBatch, value: float) -> FieldOutput:
 
 
 def constant_field_solution(
-    batch: FieldBatch, *, reweight: ReweightMode = "hidden"
+    batch: FieldBatch,
+    *,
+    reweight: ReweightMode = "hidden",
+    subdomain: bool = False,
 ) -> ConstantField:
     """常数场在**该批的遮盖测度**下的最优解 (c*, |Omega|, 测度)。"""
-    volume = measure_volume(batch)
-    measure = masked_measure(batch, reweight=reweight)
+    volume = measure_volume(batch, subdomain=subdomain)
+    measure = masked_measure(batch, reweight=reweight, subdomain=subdomain)
     return ConstantField(
         intensity=measure.optimum_intensity(volume), volume=volume, measure=measure
     )
@@ -266,6 +290,7 @@ def constant_field_nll(
     *,
     reweight: ReweightMode = "hidden",
     reduction: Reduction = "mean",
+    subdomain: bool = False,
 ) -> float:
     """常数场基线的 NLL（**在与 val 相同的测度与归约下**求值）。
 
@@ -274,9 +299,11 @@ def constant_field_nll(
     """
     from beatmorph.generation.losses import masked_poisson_loss
 
-    solution = constant_field_solution(batch, reweight=reweight)
+    solution = constant_field_solution(batch, reweight=reweight, subdomain=subdomain)
     output = constant_field_output(batch, solution.intensity)
-    value = masked_poisson_loss(output, batch, reweight=reweight, reduction=reduction)
+    value = masked_poisson_loss(
+        output, batch, reweight=reweight, reduction=reduction, subdomain=subdomain
+    )
     return float(value.item())
 
 
@@ -286,12 +313,15 @@ def masked_nll(
     *,
     reweight: ReweightMode = "hidden",
     reduction: Reduction = "mean",
+    subdomain: bool = False,
 ) -> float:
     """给定强度场在遮盖测度下的 NLL（对照臂只要这一个数时用它）。"""
     from beatmorph.generation.batch import FieldOutput
     from beatmorph.generation.losses import masked_poisson_loss
 
-    value = masked_poisson_loss(FieldOutput(lam=lam), batch, reweight=reweight, reduction=reduction)
+    value = masked_poisson_loss(
+        FieldOutput(lam=lam), batch, reweight=reweight, reduction=reduction, subdomain=subdomain
+    )
     return float(value.item())
 
 
@@ -300,14 +330,9 @@ def masked_readout(
     lam: Tensor,
     *,
     reweight: ReweightMode = "hidden",
+    subdomain: bool = False,
 ) -> MaskedReadout:
-    """一个 val 批的完整读数（模型臂 + 常数场基线 + 分层）。
-
-    实现要点：`reduction="none"` 拿到逐 (B, K) 的损失后**先按 K 求和得到逐窗口损失**，
-    再按「Σ损失 / Σ有效线」聚合 —— 这正是 `reduction="mean"` 的定义（`_reduced` 的
-    `active=line_active(batch)`），因此 `nll_masked` 与直接调损失逐位一致
-    （`test_val_metrics.py` 断言这一条）。
-    """
+    """一个 val 批的完整读数（模型臂 + 常数场基线 + 分层）。"""
     import torch
 
     from beatmorph.generation.batch import FieldOutput
@@ -315,11 +340,15 @@ def masked_readout(
 
     counts = _float_counts(batch)
     output = FieldOutput(lam=lam)
-    per_sample = masked_poisson_loss(output, batch, reweight=reweight, reduction="none").sum(dim=1)
-    integral = integral_term(output, batch).sum(dim=1)
+    use_sub = bool(subdomain and batch.occlusion is not None and batch.occlusion_bool().any())
+    per_sample = masked_poisson_loss(
+        output, batch, reweight=reweight, reduction="none", subdomain=subdomain
+    ).sum(dim=1)
+    integral = integral_term(output, batch, subdomain=use_sub).sum(dim=1)
     lines = batch.line_mask_bool().sum(dim=1).to(dtype=torch.float32)
     events = counts.sum(dim=(1, 2, 3, 4, 5))
     hidden = (counts * batch.occlusion_bool().to(dtype=torch.float32)).sum(dim=(1, 2, 3, 4, 5))
+    measure = masked_measure(batch, reweight=reweight, subdomain=subdomain)
 
     total_lines = float(lines.sum().item())
     divisor = max(total_lines, 1.0)
@@ -327,11 +356,14 @@ def masked_readout(
     degenerate = (hidden <= 0.0) & (events > 0.0)
     lines_empty = float(lines[empty].sum().item())
     lines_nonempty = float(lines[~empty].sum().item())
+    report_events = float(measure.supervised_events) if use_sub else float(events.sum().item())
     return MaskedReadout(
         windows=batch.batch_size(),
         lines=total_lines,
         nll_masked=float(per_sample.sum().item()) / divisor,
-        nll_constant=constant_field_nll(batch, reweight=reweight, reduction="mean"),
+        nll_constant=constant_field_nll(
+            batch, reweight=reweight, reduction="mean", subdomain=subdomain
+        ),
         nll_empty=(
             float(per_sample[empty].sum().item()) / lines_empty if lines_empty > 0.0 else None
         ),
@@ -343,10 +375,10 @@ def masked_readout(
         ),
         lines_nonempty=lines_nonempty,
         integral=float(integral.sum().item()),
-        events=float(events.sum().item()),
+        events=report_events,
         empty_windows=int(empty.sum().item()),
         r0_windows=int(degenerate.sum().item()),
-        ratio=masked_measure(batch, reweight=reweight).ratio,
+        ratio=measure.ratio,
     )
 
 

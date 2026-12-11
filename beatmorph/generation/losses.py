@@ -151,22 +151,27 @@ def event_normalizer(batch: FieldBatch) -> float:
     return max(float((counts * mask).sum()), 1.0)
 
 
-def measure_normalizer(batch: FieldBatch) -> float:
-    """`"measure"` 归约的条件测度除子 `D_cond(x)`（RFC-0043，仅依赖条件输入与有效几何测度）。
+def measure_normalizer(batch: FieldBatch, *, subdomain: bool = False) -> float:
+    """`"measure"` 归约的条件测度除子 `D_cond(x)`（RFC-0043 / RFC-0048）。
 
-    `D_cond = max(sum_b 0.25 * max(difficulty_b, 4.0) * mean_valid_seconds_b, 1.0)`。
-    与目标计数实现 `counts` 和模型输出统计独立，零向下收缩偏差且对空窗/密窗梯度同阶。
+    - `subdomain=False`: 在全有效泊松域上求均值，下界 `1.0`；
+    - `subdomain=True` 且存在遮盖: 与 $\\Omega_{\\text{occ}} = \\text{occlusion} \\cap \\text{valid\\_domain}$ 对齐，下界 `0.25`。
     """
     cell_sec = torch.as_tensor(
         batch.grid.cell_seconds(), dtype=torch.float32, device=batch.line_mask.device
     )
-    valid_bkt = (batch.valid_domain_mask_bool() & batch.line_mask_bool().unsqueeze(-1)).to(
-        dtype=torch.float32
-    )
+    valid_bkt = batch.valid_domain_mask_bool() & batch.line_mask_bool().unsqueeze(-1)
+    use_sub = bool(subdomain and batch.occlusion is not None and batch.occlusion_bool().any())
+    if use_sub:
+        occ_bkt = batch.occlusion_bool().any(dim=(-1, -2, -3))
+        valid_bkt = valid_bkt & occ_bkt
     active_k = batch.line_mask_bool().sum(dim=1).clamp_min(1).to(dtype=torch.float32)
-    mean_valid_sec = (valid_bkt * cell_sec.reshape(1, 1, -1)).sum(dim=(1, 2)) / active_k
+    mean_valid_sec = (valid_bkt.to(dtype=torch.float32) * cell_sec.reshape(1, 1, -1)).sum(
+        dim=(1, 2)
+    ) / active_k
     rho_ref = 0.25 * batch.difficulty.to(dtype=torch.float32).clamp_min(4.0)
-    return max(float((rho_ref * mean_valid_sec).sum().item()), 1.0)
+    floor = 0.25 if use_sub else 1.0
+    return max(float((rho_ref * mean_valid_sec).sum().item()), floor)
 
 
 def _valid_domain_6d(batch: FieldBatch, *, device: torch.device) -> Tensor:
@@ -175,12 +180,19 @@ def _valid_domain_6d(batch: FieldBatch, *, device: torch.device) -> Tensor:
     )
 
 
-def integral_term(out: FieldOutput, batch: FieldBatch) -> Tensor:
-    """积分项 sum_j lambda_j dV_j，逐 (B, K)；**全 K 线、有效泊松域**（含 padding/删失区置零）。"""
+def integral_term(
+    out: FieldOutput,
+    batch: FieldBatch,
+    *,
+    subdomain: bool = False,
+) -> Tensor:
+    """积分项 sum_j lambda_j dV_j，逐 (B, K)；`subdomain=True` 时显式限定到 `occlusion & valid_domain`。"""
     _check_pair(out, batch)
     lam = range_masked_lambda(out, batch)
     if batch.valid_domain_mask is not None:
         lam = lam * _valid_domain_6d(batch, device=lam.device).to(dtype=lam.dtype)
+    if subdomain and batch.occlusion is not None and bool(batch.occlusion_bool().any()):
+        lam = lam * batch.occlusion_bool().to(device=lam.device, dtype=lam.dtype)
     volumes = field_cell_volumes(batch.grid, ref=lam)
     per_line = (lam * volumes).sum(dim=(2, 3, 4, 5))
     return apply_line_mask_batched(per_line, line_active(batch))
@@ -259,26 +271,45 @@ def full_poisson_loss(
     return _reduced(total, reduction, active=line_active(batch))
 
 
-def masked_poisson_loss(
+def masked_poisson_loss(  # noqa: PLR0911, PLR0912
     out: FieldOutput,
     batch: FieldBatch,
     *,
     reweight: ReweightMode = "hidden",
     reduction: Reduction = "sum",
+    subdomain: bool = False,
 ) -> Tensor:
-    """L_masked：遮盖补全训练损失（plan 04 §4.3；重标定口径见模块 docstring）。
+    """L_masked：遮盖补全训练损失（plan 04 §4.3 / RFC-0048 子域 1:1 对齐）。
 
     Args:
         out: 模型输出（含 lambda）。
         batch: 含 counts 与 occlusion（True = 被遮盖）的 batch。
-        reweight: "hidden"（默认，监督被遮盖事件 + 1/r）/ "observed"（RFC 字面口径，
-            监督已观测事件 + 1/(1-r)）/ "none"（监督被遮盖事件但不重标定；M4 的欠计数参照臂）。
-        reduction: "sum" / "mean" / "none"。
+        reweight: "hidden"（默认，监督被遮盖事件 + 1/r）/ "observed" / "hidden_doc" / "none"。
+        reduction: "sum" / "mean" / "none" / "per_event" / "measure"。
+        subdomain: True 时启用 RFC-0048 $\\Omega_{\\text{occ}}$ 子域 1:1 损失（事件项 `scale=1.0`
+            配对子域积分项，不再做 `1/r` 放大且允许 `r == 1.0`；无任何遮盖时退化为全有效域）。
     """
     counts = _counts_or_raise(batch)
     occlusion = batch.occlusion_bool()
     valid_domain = _valid_domain_6d(batch, device=counts.device)
     effective_counts = counts * valid_domain.to(dtype=counts.dtype)
+    if subdomain:
+        has_occ = bool(occlusion.any())
+        if not has_occ:
+            return full_poisson_loss(out, batch, reduction=reduction)
+        lam = range_masked_lambda(out, batch)
+        supervised = occlusion & valid_domain
+        per_line = apply_line_mask_batched(
+            event_term(counts, lam, supervised, line_mask=line_active(batch), log_lam=out.log_lam),
+            line_active(batch),
+        )
+        total = per_line + integral_term(out, batch, subdomain=True)
+        if reduction == "per_event":
+            return total.sum() / event_normalizer(batch)
+        if reduction == "measure":
+            return total.sum() / measure_normalizer(batch, subdomain=True)
+        return _reduced(total, reduction, active=line_active(batch))
+
     ratio = occluded_event_share(effective_counts, occlusion)
     if reweight == "hidden":
         if ratio <= 0.0:

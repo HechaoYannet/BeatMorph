@@ -71,6 +71,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="行级特征 LRU 容量（默认用 data.feature_cache_size）",
     )
+    parser.add_argument(
+        "--audio-encoding",
+        choices=["uint8_chan", "float16", "float32"],
+        default=None,
+        help="v3 音频编码（默认取配置里的 data.window_cache_audio_encoding）",
+    )
     return parser
 
 
@@ -119,6 +125,17 @@ def main(argv: list[str] | None = None) -> int:
         x_bins=data.x_bins,
         k_max=data.k_max,
         occlusion_ratio=data.occlusion_ratio,
+        occlusion_schedule=data.occlusion_schedule,
+        occlusion_granularity=data.occlusion_granularity,  # type: ignore[arg-type]
+        clean_chart=bool(data.clean_chart),
+        world_space_tracks=bool(data.world_space_tracks),
+        allow_full_mask=bool(cfg.model.mask_lambda),
+        window_cache_audio_encoding=str(
+            args.audio_encoding
+            if args.audio_encoding is not None
+            else data.window_cache_audio_encoding
+        ),
+        index_jobs=int(data.index_jobs),
         seed=cfg.optim.seed,
         limit=limit,
         chart_cache_size=(

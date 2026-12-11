@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, get_args
@@ -112,6 +113,7 @@ class ModelSchema:
     mask_lambda: bool = _DEFAULT_MODEL.mask_lambda
     head_tau_bias: bool = _DEFAULT_MODEL.head_tau_bias
     head_cell_tau_bias: bool = _DEFAULT_MODEL.head_cell_tau_bias
+    stage_routing: bool = _DEFAULT_MODEL.stage_routing
     global_mode: str = str(_DEFAULT_MODEL.global_mode)
     track_dropout: float = _DEFAULT_MODEL.track_dropout
 
@@ -246,6 +248,12 @@ class DataConfig:
     clean_chart: bool = False
     #: 是否在样本事件轨输入中使用含 father 刚体旋转的世界系轨道（RFC-0041）。
     world_space_tracks: bool = False
+    #: 训练期对每窗判定线轴做随机槽位置换（RFC-0048 R5，仅作用于 train split）。
+    permute_lines: bool = False
+    #: 便携独立窗口缓存模式（RFC-0049 D2：无原 charts/features 时按便携指纹加载并 fail-fast）。
+    window_cache_standalone: bool = False
+    #: v3 窗口缓存音频编码（uint8_chan / float16 / float32；进 RESUME_IGNORED_KEYS）。
+    window_cache_audio_encoding: str = "uint8_chan"
     index_jobs: int = 1
     max_samples: int | None = None
 
@@ -304,6 +312,9 @@ class OptimConfig:
     #: 需求」时触发，正常步不付出 `empty_cache` 的重分配代价。
     vram_hygiene_gib: float = 1.0
     batch_size: int = 1
+    #: 跨窗梯度累积步数（RFC-0045）：每优化步累计 M 个微批的无偏梯度后再统一裁剪并更新。
+    #: 消除 B=1 下空窗与非空窗的非对称裁剪偏差；O(1) 激活显存；参与续训指纹。
+    grad_accum_steps: int = 1
     max_steps: int = 1000
     #: val 的周期（步）；0 = 不跑 val（此前的默认状态：`val_every` 存在但**空转**）。
     #: ⚠️ 它**不参与续训指纹**（见 `checkpoint.RESUME_IGNORED_KEYS`）：val 不产生梯度、
@@ -442,6 +453,8 @@ class RunConfig:
     #: 相对路径按进程 CWD 解析（从仓库根启动）；资产缺失 ⇒ 启动时告警并把 e2e 关掉，
     #: 而不是等到 20 000 步才第一次报错。
     e2e_dir: str = "tests/e2e-val"
+    #: 墙钟运行时限（小时；None = 不限）。到达后在当前步完成参数更新、刷盘日志与完整断点后安全退出。
+    max_wall_hours: float | None = None
 
     @property
     def purpose_kind(self) -> RunPurpose:
@@ -528,6 +541,15 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if data.max_samples is not None and data.max_samples < 1:
         problems.append(f"data.max_samples 必须 >= 1 或为 null，得到 {data.max_samples}")
+    if data.window_cache_audio_encoding not in {"uint8_chan", "float16", "float32"}:
+        problems.append(
+            f"data.window_cache_audio_encoding={data.window_cache_audio_encoding!r} "
+            "不在 ['uint8_chan', 'float16', 'float32'] 中"
+        )
+    if data.window_cache_standalone and not (
+        data.window_cache_dir is not None and str(data.window_cache_dir).strip()
+    ):
+        problems.append("data.window_cache_standalone=true 时必须给出非空的 data.window_cache_dir")
     allowed_sources = {"manifest", "synthetic"}
     if data.source not in allowed_sources:
         problems.append(f"data.source={data.source!r} 不在 {sorted(allowed_sources)} 中")
@@ -559,6 +581,8 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if optim.batch_size < 1:
         problems.append(f"optim.batch_size 必须 >= 1，得到 {optim.batch_size}")
+    if optim.grad_accum_steps < 1:
+        problems.append(f"optim.grad_accum_steps 必须 >= 1，得到 {optim.grad_accum_steps}")
     if optim.max_steps < 1:
         problems.append(f"optim.max_steps 必须 >= 1，得到 {optim.max_steps}")
     if len(optim.betas) != 2 or not all(0.0 <= beta < 1.0 for beta in optim.betas):
@@ -585,6 +609,10 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if run.e2e_every < 0:
         problems.append(f"run.e2e_every 必须 >= 0（0 = 关闭端到端产物），得到 {run.e2e_every}")
+    if run.max_wall_hours is not None and (
+        not math.isfinite(float(run.max_wall_hours)) or float(run.max_wall_hours) <= 0.0
+    ):
+        problems.append(f"run.max_wall_hours 必须为正有限小数或 null，得到 {run.max_wall_hours}")
 
     gates = cfg.gates
     if gates.smoke_max_samples < 1:

@@ -319,3 +319,27 @@ def test_ratio_is_none_without_a_usable_baseline() -> None:
     readout = masked_readout(_masked_batch(), torch.zeros(_masked_batch().batch_field_shape()))
     assert readout.nll_constant > 0.0  # 但**有**一个可用的基线时它必须报出来
     assert math.isfinite(readout.nll_constant)
+
+
+@pytest.mark.parametrize("ratio", [0.25, 0.5, 0.75])
+def test_subdomain_constant_field_matches_brute_force_and_calibrated_ratio(ratio: float) -> None:
+    """RFC-0048 R3：subdomain=True 下常数场极值、NLL 与校准比与 Ω_occ 逐位一致。"""
+    batch = _masked_batch(ratio=ratio, events=16)
+    solution = constant_field_solution(batch, subdomain=True)
+    reported = constant_field_nll(batch, reduction="sum", subdomain=True)
+    grid_scan = np.geomspace(max(solution.intensity, 1e-9) * 0.1, solution.intensity * 10.0, 1001)
+    values = [
+        float(
+            masked_poisson_loss(
+                FieldOutput(lam=torch.full(batch.batch_field_shape(), float(c))),
+                batch,
+                subdomain=True,
+            ).item()
+        )
+        for c in grid_scan
+    ]
+    assert values[int(np.argmin(values))] == pytest.approx(reported, rel=1e-5)
+    assert reported <= min(values) * (1.0 + 1e-6)
+    opt_lam = torch.full(batch.batch_field_shape(), float(solution.intensity))
+    readout = masked_readout(batch, opt_lam, subdomain=True)
+    assert readout.pred_over_true == pytest.approx(1.0, rel=1e-5)

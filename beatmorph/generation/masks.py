@@ -34,6 +34,7 @@ from typing import Literal
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from torch import Tensor
 
 from beatmorph.core.contracts.phigros import NoteType
@@ -628,6 +629,237 @@ def sample_cosine_occlusion_ratio(
     return max(float(low), min(float(high), raw))
 
 
+def _hold_pairs_from_sparse(
+    shape: tuple[int, int, int, int, int],
+    nz_idx: NDArray[np.int64],
+) -> list[tuple[int, int]]:
+    """按非零平坦下标重建与 :func:`_hold_pairs` 逐位一致的 Hold 配对 `(left_flat, right_flat)`。"""
+    if nz_idx.size == 0:
+        return []
+    _k_dim, t_dim, x_dim, s_dim, channels = (int(d) for d in shape)
+    hold = int(CHANNEL_INDEX[NoteType.HOLD])
+    hold_end = int(HOLD_END_CHANNEL)
+    idx_sorted = nz_idx if bool(np.all(nz_idx[:-1] <= nz_idx[1:])) else np.sort(nz_idx)
+    c_arr = idx_sorted % channels
+    rem = idx_sorted // channels
+    s_arr = rem % s_dim
+    rem = rem // s_dim
+    x_arr = rem % x_dim
+    rem = rem // x_dim
+    t_arr = rem % t_dim
+    k_arr = rem // t_dim
+
+    ends_by_fiber: dict[tuple[int, int, int], list[int]] = {}
+    end_positions = np.flatnonzero(c_arr == hold_end)
+    for pos in end_positions:
+        key = (int(k_arr[pos]), int(x_arr[pos]), int(s_arr[pos]))
+        ends_by_fiber.setdefault(key, []).append(int(t_arr[pos]))
+
+    used: dict[tuple[int, int, int], set[int]] = {}
+    pairs: list[tuple[int, int]] = []
+    start_positions = np.flatnonzero(c_arr == hold)
+    for pos in start_positions:
+        k_val = int(k_arr[pos])
+        t_val = int(t_arr[pos])
+        x_val = int(x_arr[pos])
+        s_val = int(s_arr[pos])
+        key = (k_val, x_val, s_val)
+        taken = used.setdefault(key, set())
+        for end_idx, end_t in enumerate(ends_by_fiber.get(key, ())):
+            if end_idx in taken or end_t <= t_val:
+                continue
+            taken.add(end_idx)
+            left_flat = int(idx_sorted[pos])
+            right_flat = (
+                (((k_val * t_dim + end_t) * x_dim + x_val) * s_dim + s_val) * channels
+            ) + hold_end
+            pairs.append((left_flat, right_flat))
+            break
+    return pairs
+
+
+def _close_paired_token_components(
+    masked_flat: NDArray[np.bool_],
+    components: Sequence[tuple[int, ...]],
+) -> None:
+    """在 token 图连通分量上将已遮 Hold 配对传播闭包（与 `close_hold_pairs` 等价）。"""
+    for comp in components:
+        if any(bool(masked_flat[tok]) for tok in comp):
+            for tok in comp:
+                masked_flat[tok] = True
+
+
+def _paired_token_components(
+    pairs: Sequence[tuple[int, int]],
+    cells_per_token: int,
+) -> list[tuple[int, ...]]:
+    """预处理 Hold 配对 token 的连通分量（仅含参与配对的 token）。"""
+    if not pairs:
+        return []
+    parent: dict[int, int] = {}
+
+    def _find(token: int) -> int:
+        root = token
+        while parent[root] != root:
+            root = parent[root]
+        while parent[token] != root:
+            parent[token], token = root, parent[token]
+        return root
+
+    for left, right in pairs:
+        lt = left // cells_per_token
+        rt = right // cells_per_token
+        parent.setdefault(lt, lt)
+        parent.setdefault(rt, rt)
+        rl = _find(lt)
+        rr = _find(rt)
+        if rl != rr:
+            parent[rl] = rr
+
+    groups: dict[int, list[int]] = {}
+    for token in parent:
+        groups.setdefault(_find(token), []).append(token)
+    return [tuple(tokens) for tokens in groups.values()]
+
+
+def assert_hold_pairs_not_split_sparse(
+    shape: tuple[int, int, int, int, int],
+    nz_idx: NDArray[np.int64],
+    token_mask: NDArray[np.bool_],
+) -> None:
+    """契约断言（稀疏 O(nnz) 版）：Hold 配对两端的 token 遮盖状态必须一致。"""
+    if nz_idx.size == 0:
+        return
+    cells_per_token = int(shape[2]) * int(shape[3]) * int(shape[4])
+    flat_token = token_mask.reshape(-1)
+    for left, right in _hold_pairs_from_sparse(shape, nz_idx):
+        if bool(flat_token[left // cells_per_token]) != bool(flat_token[right // cells_per_token]):
+            raise AssertionError(
+                f"hold 配对点被拆散：起止平坦下标 {left} / {right} 的遮盖状态不一致",
+            )
+
+
+def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
+    shape: tuple[int, int, int, int, int],
+    nz_idx: NDArray[np.int64],
+    nz_val: NDArray[np.int64],
+    *,
+    ratio: float,
+    seed: int,
+    max_attempts: int = 8,
+    seed_step: int = 0x9E3779B1,
+    seed_modulus: int = 1 << 32,
+    allow_full_mask: bool = False,
+) -> tuple[NDArray[np.bool_], int, bool]:
+    r"""`O(nnz + K·T)` 稀疏事件 token 遮盖（与稠密 `_window_occlusion` + `event` 逐位等价）。
+
+    `allow_full_mask=True`（RFC-0048 R3：与 $\Omega_{\text{occ}}$ 1:1 测度配对）时：
+    - 非空窗允许 `r == 1.0` 而不重掷也不退化为 `r == 0`；
+    - 空窗（`total_events == 0`）按 `ratio` 随机遮盖对应比例的 `(K, T)` token。
+
+    返回 `(token_mask (K, T) bool, 尝试次数, 是否退化为 r==0)`；
+    调用方将其 broadcast 至 `shape` 后与稠密参考路径 `torch.equal`。
+    """
+    if not 0.0 <= ratio <= 1.0:
+        raise ValueError(f"ratio 必须在 [0, 1]，得到 {ratio!r}")
+    k_dim, t_dim, x_dim, s_dim, channels = (int(d) for d in shape)
+    nz_idx_i64 = np.asarray(nz_idx, dtype=np.int64)
+    nz_val_i64 = np.asarray(nz_val, dtype=np.int64)
+    pos_mask = nz_val_i64 > 0
+    if not bool(np.all(pos_mask)):
+        nz_idx_i64 = nz_idx_i64[pos_mask]
+        nz_val_i64 = nz_val_i64[pos_mask]
+    if nz_idx_i64.size > 1 and not bool(np.all(nz_idx_i64[:-1] <= nz_idx_i64[1:])):
+        order_nz = np.argsort(nz_idx_i64)
+        nz_idx_i64 = nz_idx_i64[order_nz]
+        nz_val_i64 = nz_val_i64[order_nz]
+
+    total_events_f32 = float(np.sum(nz_val_i64, dtype=np.float32))
+    total_events = float(nz_val_i64.sum())
+    if ratio <= 0.0:
+        return np.zeros((k_dim, t_dim), dtype=np.bool_), 1, False
+    if total_events <= 0.0 or nz_idx_i64.size == 0:
+        if not allow_full_mask:
+            return np.zeros((k_dim, t_dim), dtype=np.bool_), 1, False
+        total_tokens = k_dim * t_dim
+        masked_empty = np.zeros(total_tokens, dtype=np.bool_)
+        n_mask = (
+            min(total_tokens, max(1, round(float(ratio) * total_tokens))) if total_tokens > 0 else 0
+        )
+        if n_mask > 0:
+            perm = np.random.default_rng(int(seed) % int(seed_modulus)).permutation(total_tokens)[
+                :n_mask
+            ]
+            masked_empty[perm] = True
+        return masked_empty.reshape(k_dim, t_dim), 1, False
+
+    cells_per_token = x_dim * s_dim * channels
+    pairs = _hold_pairs_from_sparse((k_dim, t_dim, x_dim, s_dim, channels), nz_idx_i64)
+    val_by_flat = {
+        int(i): float(v) for i, v in zip(nz_idx_i64.tolist(), nz_val_i64.tolist(), strict=True)
+    }
+
+    paired_cells: set[int] = set()
+    unit_tokens: list[tuple[int, ...]] = []
+    weights: list[float] = []
+    for left, right in pairs:
+        paired_cells.add(left)
+        paired_cells.add(right)
+        lt = left // cells_per_token
+        rt = right // cells_per_token
+        unit_tokens.append((lt,) if lt == rt else (lt, rt))
+        weights.append(val_by_flat[left] + val_by_flat[right])
+    for cell_int, val_f in val_by_flat.items():
+        if cell_int in paired_cells:
+            continue
+        unit_tokens.append((cell_int // cells_per_token,))
+        weights.append(val_f)
+
+    total_tokens = k_dim * t_dim
+    nz_tokens = nz_idx_i64 // cells_per_token
+    flat_event_tokens = np.zeros(total_tokens, dtype=np.bool_)
+    flat_event_tokens[nz_tokens] = True
+    total_event_tokens = int(flat_event_tokens.sum())
+    components = _paired_token_components(pairs, cells_per_token)
+    target = float(ratio) * total_events
+    nz_val_f32 = nz_val_i64.astype(np.float32)
+
+    for attempt in range(max(1, int(max_attempts))):
+        cand_seed = (int(seed) + attempt * int(seed_step)) % int(seed_modulus)
+        order = np.random.default_rng(cand_seed).permutation(len(unit_tokens))
+        masked_flat = np.zeros(total_tokens, dtype=np.bool_)
+        accumulated = 0.0
+        for position in order:
+            if accumulated >= target:
+                break
+            idx = int(position)
+            accumulated += weights[idx]
+            for tok in unit_tokens[idx]:
+                masked_flat[tok] = True
+
+        n_event_masked = int((masked_flat & flat_event_tokens).sum())
+        if total_event_tokens > 0 and n_event_masked > 0:
+            base_density = total_event_tokens / total_tokens
+            target_masked = min(total_tokens, round(n_event_masked / base_density))
+            need = target_masked - int(masked_flat.sum())
+            if need > 0:
+                candidates = np.flatnonzero((~masked_flat) & (~flat_event_tokens))
+                if candidates.size > 0:
+                    perm = np.random.default_rng(cand_seed + 977).permutation(int(candidates.size))[
+                        :need
+                    ]
+                    masked_flat[candidates[perm]] = True
+
+        if components:
+            _close_paired_token_components(masked_flat, components)
+
+        n_occluded_f32 = float(np.sum(nz_val_f32[masked_flat[nz_tokens]], dtype=np.float32))
+        if allow_full_mask or (n_occluded_f32 / total_events_f32) < 1.0:
+            return masked_flat.reshape(k_dim, t_dim), attempt + 1, False
+
+    return np.zeros((k_dim, t_dim), dtype=np.bool_), max(1, int(max_attempts)), True
+
+
 def mask_semantics(
     counts: Tensor,
     occlusion: Tensor,
@@ -651,6 +883,8 @@ __all__ = [
     "Granularity",
     "OcclusionStats",
     "assert_hold_pairs_not_split",
+    "assert_hold_pairs_not_split_sparse",
+    "build_event_token_occlusion_from_sparse",
     "build_occlusion",
     "build_occlusion_batch",
     "close_hold_pairs",

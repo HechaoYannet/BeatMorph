@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from beatmorph.generation.batch import FieldBatch, FieldOutput
+from beatmorph.generation.losses import cumulative_lambda_batched
 from beatmorph.generation.model import MaskedFieldModel
 
 #: 连续场置信度的三种候选定义（plan 04 §4.4 / §9-4）
@@ -173,16 +174,49 @@ def confidence_map(
     raise ValueError(f"未知的置信度口径：{config.confidence!r}")
 
 
+def _token_counts_fill(ec: Tensor) -> Tensor:
+    """将 `(B, K, T, X, S, C)` 期望计数按 token 总期望 `floor(Σ ec + 0.5)` 离散分配到最高期望格元。
+
+    原因（RFC-0047）：结构化条件头下，单个事件 token 的总期望 $\\Lambda_{k,\\tau} \\approx 1.0\\text{–}1.3$
+    分散在 $X \\times S \\times C$ 个格元后，单格期望最高仅 `0.05–0.08`；逐格 `floor(ec + 0.5)`
+    会把所有格元抹成 `0.0` 并级联喂出全空上下文。先在 token 内汇总再做确定性 top-k 回填，
+    既保持单调确定性与稀疏计数口径，又避免高遮盖初态塌陷。
+    """
+    batch_size, n_lines, t_bins, x_bins, sides, channels = ec.shape
+    total_tokens = batch_size * n_lines * t_bins
+    cells_per_token = x_bins * sides * channels
+    flat = ec.reshape(total_tokens, cells_per_token)
+    n_events = (
+        torch.floor(flat.sum(dim=1) + 0.5).to(dtype=torch.int64).clamp(min=0, max=cells_per_token)
+    )
+    out = torch.zeros_like(flat)
+    nonzero = torch.nonzero(n_events > 0, as_tuple=False).squeeze(-1)
+    if nonzero.numel() > 0:
+        counts_nz = n_events[nonzero]
+        max_k = int(counts_nz.max().item())
+        topk_idx = torch.topk(flat[nonzero], k=max_k, dim=1, largest=True, sorted=True).indices
+        ranks = torch.arange(max_k, device=ec.device).unsqueeze(0)
+        src = (ranks < counts_nz.unsqueeze(1)).to(dtype=flat.dtype)
+        sub = torch.zeros_like(flat[nonzero])
+        sub.scatter_(1, topk_idx, src)
+        out[nonzero] = sub
+    return out.reshape(ec.shape)
+
+
 def _fill_values(
     output: FieldOutput,
     batch: FieldBatch,
     *,
     state_fill: StateFill,
+    reveal_granularity: RevealGranularity = "token",
     dtype: torch.dtype,
 ) -> Tensor:
-    """构造与 `output.lam` 同形的回填张量（MAP 离散计数 / 全 1 / lambda）。"""
+    """构造与 `output.lam` 同形的回填张量（Token/格离散计数 / 全 1 / lambda）。"""
     if state_fill == "counts":
-        return torch.floor(expected_counts(output, batch) + 0.5).to(dtype=dtype)
+        ec = expected_counts(output, batch)
+        if reveal_granularity == "token":
+            return _token_counts_fill(ec).to(dtype=dtype)
+        return torch.floor(ec + 0.5).to(dtype=dtype)
     if state_fill == "binary":
         return torch.ones_like(output.lam, dtype=dtype)
     return output.lam.to(dtype=dtype)
@@ -198,14 +232,18 @@ def _reveal_tokens(
     total_tokens: int,
     cells_per_token: int,
     revealed_tokens: int,
+    token_agg: Literal["sum", "amax"] = "amax",
+    output: FieldOutput | None = None,
+    committed_lam: Tensor | None = None,
+    committed_prob: Tensor | None = None,
 ) -> int:
     token_occluded = occlusion.reshape(total_tokens, cells_per_token).any(dim=1)
     masked_conf = torch.where(
         occlusion,
         confidence,
-        torch.full_like(confidence, float("-inf")),
+        torch.full_like(confidence, 0.0 if token_agg == "sum" else float("-inf")),
     ).reshape(total_tokens, cells_per_token)
-    token_conf = masked_conf.amax(dim=1)
+    token_conf = masked_conf.sum(dim=1) if token_agg == "sum" else masked_conf.amax(dim=1)
     token_conf = torch.where(
         token_occluded,
         token_conf,
@@ -220,6 +258,18 @@ def _reveal_tokens(
         token_fill = fill_tensor.reshape(total_tokens, cells_per_token)
         row_occ = token_occ[chosen]
         token_state[chosen] = torch.where(row_occ, token_fill[chosen], token_state[chosen])
+        if output is not None and committed_lam is not None:
+            src_lam = output.lam.reshape(total_tokens, cells_per_token)[chosen].to(
+                dtype=committed_lam.dtype
+            )
+            dst_lam = committed_lam.reshape(total_tokens, cells_per_token)
+            dst_lam[chosen] = torch.where(row_occ, src_lam, dst_lam[chosen])
+        if output is not None and output.cell_prob is not None and committed_prob is not None:
+            src_prob = output.cell_prob.reshape(total_tokens, cells_per_token)[chosen].to(
+                dtype=committed_prob.dtype
+            )
+            dst_prob = committed_prob.reshape(total_tokens, cells_per_token)
+            dst_prob[chosen] = torch.where(row_occ, src_prob, dst_prob[chosen])
         token_occ[chosen] = False
         revealed_tokens += take_tokens
     return revealed_tokens
@@ -276,6 +326,20 @@ def sample(
         revealed = 0
         revealed_tokens = 0
         revealed_per_step: list[float] = []
+        commit_on_reveal = settings.reveal_granularity == "token" and bool(model.config.mask_lambda)
+        committed_lam = (
+            torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
+            if commit_on_reveal
+            else None
+        )
+        committed_prob = (
+            torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
+            if commit_on_reveal and model.head.mode == "factorized"
+            else None
+        )
+        token_agg: Literal["sum", "amax"] = (
+            "sum" if settings.confidence == "event_count" else "amax"
+        )
         for target in schedule:
             output = model.forward_state(batch, state, occlusion)
             variance = (
@@ -291,7 +355,11 @@ def sample(
             )
             confidence = confidence_map(output, batch, settings, variance=variance)
             fill_tensor = _fill_values(
-                output, batch, state_fill=settings.state_fill, dtype=state.dtype
+                output,
+                batch,
+                state_fill=settings.state_fill,
+                reveal_granularity=settings.reveal_granularity,
+                dtype=state.dtype,
             )
             if settings.reveal_granularity == "token":
                 revealed_tokens = _reveal_tokens(
@@ -303,6 +371,10 @@ def sample(
                     total_tokens=total_tokens,
                     cells_per_token=cells_per_token,
                     revealed_tokens=revealed_tokens,
+                    token_agg=token_agg,
+                    output=output if commit_on_reveal else None,
+                    committed_lam=committed_lam,
+                    committed_prob=committed_prob,
                 )
                 revealed = int((~occlusion).sum().item())
             else:
@@ -316,7 +388,25 @@ def sample(
                     revealed=revealed,
                 )
             revealed_per_step.append(revealed / max(total_cells, 1))
-        final = model.forward_state(batch, state, occlusion)
+        if commit_on_reveal:
+            assert committed_lam is not None
+            committed_cum = (
+                cumulative_lambda_batched(committed_lam, batch.grid)
+                if committed_prob is not None
+                else None
+            )
+            final = FieldOutput(
+                lam=committed_lam,
+                cum=committed_cum,
+                cell_prob=committed_prob,
+                loss=None,
+                diagnostics={
+                    "occlusion_ratio": torch.as_tensor(0.0, dtype=torch.float32),
+                    "lam_max": committed_lam.amax(),
+                },
+            )
+        else:
+            final = model.forward_state(batch, state, occlusion)
     diagnostics = dict(final.diagnostics)
     diagnostics["steps"] = torch.as_tensor(settings.steps, dtype=torch.int64)
     diagnostics["revealed_fraction"] = torch.as_tensor(revealed_per_step, dtype=torch.float32)

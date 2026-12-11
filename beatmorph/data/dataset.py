@@ -79,6 +79,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import zlib
 from bisect import bisect_left
 from collections import OrderedDict
@@ -111,6 +112,7 @@ from beatmorph.core.contracts import (
 from beatmorph.core.contracts.tensors import MERT_FRAME_RATE_HZ
 from beatmorph.core.logging import get_logger
 from beatmorph.data.cleaning import (
+    CLEANING_VERSION,
     CleanChartResult,
     build_valid_domain_mask,
     clean_chart_for_training,
@@ -142,6 +144,7 @@ from beatmorph.generation.batch import FieldBatch
 from beatmorph.generation.masks import (
     Granularity,
     assert_hold_pairs_not_split,
+    build_event_token_occlusion_from_sparse,
     build_occlusion_batch,
     occluded_event_share,
     sample_cosine_occlusion_ratio,
@@ -169,6 +172,7 @@ __all__ = [
     "PairSample",
     "SongWindows",
     "collate_field_batch",
+    "line_slot_permutation",
     "load_pairs",
 ]
 
@@ -187,7 +191,7 @@ class DatasetManifestError(ValueError):
 
 
 #: 索引缓存的格式版本：**改了窗口规划口径就要 +1**（否则旧缓存会被当成新口径复用）。
-_PLAN_CACHE_VERSION: int = 3
+_PLAN_CACHE_VERSION: int = 4
 #: 秒到毫秒换算常量。
 _MS_PER_SECOND: float = 1000.0
 #: 索引缓存默认目录名（放在清单旁边；`data/processed/` 不入库）。
@@ -216,6 +220,14 @@ def _window_seed(seed: int, row_index: int, window_index: int) -> int:
     """
     key = f"{int(seed)}:{int(row_index)}:{int(window_index)}".encode()
     return int(zlib.crc32(key))
+
+
+def line_slot_permutation(n_lines: int, *, seed: int) -> NDArray[np.int64]:
+    """训练期判定线轴随机槽位置换（RFC-0048 R5）：打破 `new_id=0` 静态偏置。"""
+    perm: NDArray[np.int64] = np.random.default_rng(
+        (int(seed) ^ 0xA5A55A5A) % _SEED_MODULUS
+    ).permutation(int(n_lines))
+    return np.asarray(perm, dtype=np.int64)
 
 
 def _effective_bpm(bpm_points: Sequence[BpmPoint], tau_start: float) -> float:
@@ -536,6 +548,10 @@ class DatasetConfig:
     scorable_target: bool = False
     clean_chart: bool = False
     world_space_tracks: bool = False
+    permute_lines: bool = False
+    allow_full_mask: bool = False
+    window_cache_standalone: bool = False
+    window_cache_audio_encoding: str = "float32"
     seed: int = 0
     limit: int | None = None
     #: 索引构建的**进程数**（1 = 串行，保持默认行为）。
@@ -569,11 +585,15 @@ class DatasetConfig:
             )
         if self.index_jobs < 1:
             raise ValueError(f"index_jobs 必须 >= 1，得到 {self.index_jobs}")
-        if (
-            self.scorable_target or self.clean_chart or self.world_space_tracks
-        ) and self.window_cache_dir is not None:
+        if self.window_cache_audio_encoding not in ("uint8_chan", "float16", "float32"):
             raise ValueError(
-                "scorable_target / clean_chart / world_space_tracks 与窗口预切缓存**不能同时开**："
+                f"未知的 window_cache_audio_encoding={self.window_cache_audio_encoding!r}"
+            )
+        if self.window_cache_standalone and self.window_cache_dir is None:
+            raise ValueError("window_cache_standalone=True 时必须给出 window_cache_dir")
+        if self.scorable_target and self.window_cache_dir is not None:
+            raise ValueError(
+                "scorable_target 与窗口预切缓存**不能同时开**："
                 "缓存里的目标/轨道是按旧口径物化的，请显式把 window_cache_dir 设为 None。"
             )
         if self.limit is not None and self.limit < 0:
@@ -888,6 +908,7 @@ def _plan_fingerprint(config: DatasetConfig, rows: Sequence[PairRow]) -> str:
     digest = hashlib.sha1()
     digest.update(f"plan-v{_PLAN_CACHE_VERSION}".encode())
     payload = {
+        "cleaning_version": CLEANING_VERSION,
         "split": config.split,
         "limit": config.limit,
         "t_window": config.t_window,
@@ -901,6 +922,7 @@ def _plan_fingerprint(config: DatasetConfig, rows: Sequence[PairRow]) -> str:
         "scorable_target": config.scorable_target,
         "clean_chart": config.clean_chart,
         "world_space_tracks": config.world_space_tracks,
+        "allow_full_mask": bool(config.allow_full_mask),
     }
     digest.update(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode())
     for row in rows:
@@ -1087,24 +1109,71 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         return list(self._rows)
 
     def _open_window_cache(self) -> WindowCacheReader | None:
-        """尝试打开窗口预切缓存；**任何不可用都返回 None**（回退原路径，不抛、不静默降级）。
-
-        指纹覆盖一切语义字段（`window_cache_fingerprint` 直接复用索引缓存的指纹）⇒
-        指纹相同就意味着「同一批窗口、同一批遮盖」，因此这里不需要再去比 `n_windows`
-        ——那会强制构建索引，正是本缓存要绕开的那一步。
-        """
+        """尝试打开窗口预切缓存；standalone=True 时按便携指纹 fail-fast，否则不匹配返回 None。"""
         root = self.config.window_cache_dir
         if root is None:
             return None
         from beatmorph.data.window_cache import (
+            INDEX_FILENAME,
+            WindowCacheError,
             WindowCacheReader,
+            portable_window_cache_fingerprint,
             read_index,
             window_cache_directory,
             window_cache_fingerprint,
+            windows_on_disk,
         )
 
+        root_path = Path(root)
+        if self.config.window_cache_standalone:
+            expected_static = (
+                self.config.occlusion_schedule == "fixed"
+                or self.config.occlusion_granularity != "event"
+            )
+            pfp_flags = (True,) if expected_static else (False, True)
+            candidates_pfp = [
+                portable_window_cache_fingerprint(
+                    self.config,
+                    self._rows,
+                    seed=self.config.seed,
+                    has_static_occlusion=flag,
+                )
+                for flag in pfp_flags
+            ]
+            split_dir = root_path / self.config.split
+            candidate_dirs: list[Path] = []
+            if (split_dir / INDEX_FILENAME).is_file():
+                candidate_dirs.append(split_dir)
+            if split_dir.is_dir():
+                for child in sorted(split_dir.iterdir()):
+                    if child.is_dir() and not child.name.endswith(".partial"):
+                        candidate_dirs.append(child)
+            for cand_dir in candidate_dirs:
+                for pfp in candidates_pfp:
+                    index = read_index(cand_dir, portable_fingerprint=pfp)
+                    if index is None:
+                        continue
+                    on_disk = windows_on_disk(cand_dir, index)
+                    if on_disk != index.n_windows:
+                        raise WindowCacheError(
+                            f"便携窗口缓存分片不完整（盘上 {on_disk} != 索引 {index.n_windows}）："
+                            f"{cand_dir}"
+                        )
+                    logger.info(
+                        "便携窗口缓存已启用（standalone）：%s（%d 个窗口）",
+                        cand_dir,
+                        index.n_windows,
+                    )
+                    return WindowCacheReader(
+                        cand_dir, index, list(self._rows), split=self.config.split
+                    )
+            raise WindowCacheError(
+                f"window_cache_standalone=True 但未找到匹配的便携 v3 缓存（split={self.config.split}，"
+                f"目录={split_dir}，期望便携指纹前12位={[p[:12] for p in candidates_pfp]}）"
+            )
+
         fingerprint = window_cache_fingerprint(self.config, self._rows, seed=self.config.seed)
-        directory = window_cache_directory(Path(root), self.config.split, fingerprint)
+        directory = window_cache_directory(root_path, self.config.split, fingerprint)
         index = read_index(directory, fingerprint=fingerprint)
         if index is None:
             return None
@@ -1212,13 +1281,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         return "\n".join(lines)
 
     def _remask(self, sample: PairSample, index: int) -> PairSample:
-        """按 `occlusion_granularity` **从计数重算**遮盖（非 `event` 粒度下必须走这一步）。
-
-        为什么需要：窗口预切缓存把遮盖压成 **(K, T) token 位图**，并在装配时断言稠密遮盖恰等于
-        它的广播（`window_cache._token_view`）⇒ 那个紧凑表示只对「按 token 扩张」的粒度成立。
-        块状粒度下**计数本身仍然有效**（缓存存的就是计数），只是遮盖必须重新生成；
-        种子沿用与建缓存时相同的派生式 ⇒ 与「无缓存路径」逐位一致。
-        """
+        """按 `occlusion_granularity` **从计数重算**遮盖（非 `event` 粒度下必须走这一步）。"""
         plan = self._ensure_plan()
         entry = plan.entries[index]
         seed = _window_seed(self.config.seed, entry.row_index, entry.window_index)
@@ -1228,8 +1291,12 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             ratio=ratio,
             seed=seed,
             granularity=self.config.occlusion_granularity,
+            allow_full_mask=bool(self.config.allow_full_mask),
         )
-        return dataclasses.replace(sample, occlusion=occlusion, tau_start_bins=entry.tau_start_bins)
+        updated = dataclasses.replace(
+            sample, occlusion=occlusion, tau_start_bins=entry.tau_start_bins
+        )
+        return _permute_sample_lines(updated, permute=bool(self.config.permute_lines), seed=seed)
 
     # ── Dataset 协议 ────────────────────────────────────────────
     def __len__(self) -> int:
@@ -1237,17 +1304,30 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         return len(self._ensure_plan().entries)
 
     def __getitem__(self, index: int) -> PairSample:
-        """取第 `index` 个窗口（**确定性**：同一 index 两次取值逐位一致）。
-
-        启用窗口预切缓存时直接由 mmap 重建
-        （`tests/unit/data/test_window_cache.py` 锁定它与本方法逐位一致）。
-        """
+        """取第 `index` 个窗口（**确定性**：同一 index 两次取值逐位一致）。"""
         if self._window_cache is not None:
-            sample = self._window_cache.sample(index)
             if (
+                self.config.occlusion_granularity == "event"
+                and self.config.occlusion_schedule == "cosine"
+            ):
+                return self._window_cache.sample(
+                    index,
+                    dynamic_cosine_seed=self.config.seed,
+                    allow_full_mask=bool(self.config.allow_full_mask),
+                    permute_lines=bool(self.config.permute_lines),
+                    permute_seed=int(self.config.seed),
+                )
+            need_remask = (
                 self.config.occlusion_granularity != "event"
                 or self.config.occlusion_schedule != "fixed"
-            ):
+            )
+            sample = self._window_cache.sample(
+                index,
+                allow_full_mask=bool(self.config.allow_full_mask),
+                permute_lines=(False if need_remask else bool(self.config.permute_lines)),
+                permute_seed=int(self.config.seed),
+            )
+            if need_remask:
                 sample = self._remask(sample, index)
             return sample
         plan = self._ensure_plan()
@@ -1401,13 +1481,30 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
 
     # ── 索引构建 ────────────────────────────────────────────────
     def _ensure_plan(self) -> _DatasetPlan:
-        """惰性构建索引（幂等；构建完成前失败则下次重试）。
-
-        优先读**落盘缓存**（指纹覆盖配置与文件 stat，见 :func:`_plan_fingerprint`）：
-        索引是全库级的 O(行数) 解析，不缓存就等于每次开训先等半小时（plan 02 §9 ④）。
-        缓存缺失 / 损坏 / 指纹不符都回退到重建，且**任何**回退都不改变结果。
-        """
+        """惰性构建索引（幂等；standalone 模式直接从缓存 `meta.npy` 扫描，不碰原文件）。"""
         if self._plan is not None:
+            return self._plan
+        if self.config.window_cache_standalone and self._window_cache is not None:
+            raw_entries = self._window_cache.window_entries()
+            entries = tuple(
+                _WindowEntry(
+                    row_index=row_i,
+                    window_index=win_i,
+                    tau_start_bins=tau_bins,
+                    bpm_eff=bpm_eff,
+                    n_events=n_ev,
+                    n_lines=k_lines,
+                )
+                for row_i, win_i, tau_bins, bpm_eff, n_ev, k_lines in raw_entries
+            )
+            counters = _IndexCounters(
+                n_rows=len(self._rows),
+                n_rows_used=len({e.row_index for e in entries}),
+            )
+            stats = counters.freeze(len(entries))
+            self._plan = _DatasetPlan(entries=entries, stats=stats)
+            self._plan_from_cache = True
+            logger.info("便携缓存索引直接就绪（standalone）：%d 个窗口", len(entries))
             return self._plan
         path = _plan_cache_path(self.config, self._rows)
         if path is not None and path.is_file():
@@ -1553,7 +1650,11 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             grid.t_bins,
         )
         planned = _plan_windows(
-            chart, grid, config.t_window, occlusion_ratio=config.occlusion_ratio
+            chart,
+            grid,
+            config.t_window,
+            occlusion_ratio=config.occlusion_ratio,
+            allow_full_mask=bool(config.allow_full_mask),
         )
         if not planned.starts:
             return _SkipRow("no_windows")
@@ -1634,6 +1735,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             ratio=ratio,
             seed=seed,
             granularity=config.occlusion_granularity,
+            allow_full_mask=bool(config.allow_full_mask),
         )
         if degraded:
             self._no_context_fallbacks += 1
@@ -1673,6 +1775,9 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         difficulty = row.difficulty
         if difficulty is None:  # 索引期已排除（同上）
             raise ValueError(f"行 chart_id={row.chart_id} 没有定数")
+        diff_val = float(difficulty)
+        if not math.isfinite(diff_val) or diff_val <= 0.0:
+            diff_val = 1.0
         if padded > 0:
             logger.warning(
                 "chart_id=%s 窗口 %d 的音频越出特征缓存，补零 %d/%d 帧（检查音频时长与终点口径）",
@@ -1681,12 +1786,12 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                 padded,
                 int(audio.shape[0]),
             )
-        return PairSample(
+        sample = PairSample(
             audio_emb=torch.as_tensor(audio, dtype=torch.float32),
             frame_rate=MERT_FRAME_RATE_HZ,
             line_tracks=tracks,
             line_mask=torch.ones(int(window_counts.shape[0]), dtype=torch.bool),
-            difficulty=torch.tensor(float(difficulty), dtype=torch.float32),
+            difficulty=torch.tensor(diff_val, dtype=torch.float32),
             grid=window_grid,
             counts=window_counts,
             occlusion=occlusion,
@@ -1703,6 +1808,27 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             valid_domain_mask=valid_domain_mask,
             tau_start_bins=start,
         )
+        return _permute_sample_lines(
+            sample,
+            permute=bool(config.permute_lines),
+            seed=seed,
+        )
+
+
+def _permute_sample_lines(sample: PairSample, *, permute: bool, seed: int) -> PairSample:
+    """对单窗样本同步施加线轴随机槽位置换（RFC-0048 R5）。"""
+    k = int(sample.counts.shape[0])
+    if not permute or k <= 1:
+        return sample
+    perm = torch.as_tensor(line_slot_permutation(k, seed=seed), dtype=torch.long)
+    vdm = None if sample.valid_domain_mask is None else sample.valid_domain_mask[perm].contiguous()
+    return dataclasses.replace(
+        sample,
+        line_tracks=sample.line_tracks[perm].contiguous(),
+        counts=sample.counts[perm].contiguous(),
+        occlusion=sample.occlusion[perm].contiguous(),
+        valid_domain_mask=vdm,
+    )
 
 
 def _effective_occlusion_ratio(config: DatasetConfig, seed: int) -> float:
@@ -1718,21 +1844,41 @@ def _window_occlusion(
     ratio: float,
     seed: int,
     granularity: Granularity = "event",
+    allow_full_mask: bool = False,
 ) -> tuple[Tensor, int, bool]:
-    """构造窗口遮盖，**保证 r < 1**（否则 losses 会拒绝该 batch）。
-
-    `masked_poisson_loss` 的契约是 `r == 1` 时抛
-    「全部事件都被遮盖，事件项没有可见上下文，拒绝训练」
-    （:func:`beatmorph.generation.losses.masked_poisson_loss`）；而遮盖单位是**按 token 区块**
-    扩张的，稀疏窗口上「选中单位恰好覆盖全部事件」并不罕见（安静段落、少事件窗口）。
-    数据集是遮盖的产出方，因此在这里负责：先用派生种子试一次，`r == 1` 就按固定步长重掷
-    种子（最多 :data:`MAX_OCCLUSION_SEED_ATTEMPTS` 次，种子序列仍然完全由 index 派生 =>
-    确定性不变）。仍然全遮时退化为 **occlusion 全 False（r == 0）**——这是 losses 明文支持的
-    分支（"无遮盖 => 无待补全位置 => 退化为纯密度拟合"），**绝不**发出 `r == 1` 的样本。
-
-    Returns:
-        `(occlusion (K, T, X, S, C) bool, 尝试次数, 是否退化)`。
-    """
+    """构造窗口遮盖；`allow_full_mask=False` 时保 `r < 1`，`True` 时配对 $\\Omega_{\\text{occ}}$ 测度允许 `r == 1` 与空窗遮盖。"""
+    if granularity == "event":
+        flat = counts.reshape(-1)
+        nz = torch.nonzero(flat > 0, as_tuple=False).reshape(-1)
+        nz_idx = nz.numpy().astype(np.int64)
+        nz_val = flat[nz].numpy().astype(np.int64)
+        shape = (
+            int(counts.shape[0]),
+            int(counts.shape[1]),
+            int(counts.shape[2]),
+            int(counts.shape[3]),
+            int(counts.shape[4]),
+        )
+        token, attempts, degraded = build_event_token_occlusion_from_sparse(
+            shape,
+            nz_idx,
+            nz_val,
+            ratio=ratio,
+            seed=seed,
+            max_attempts=MAX_OCCLUSION_SEED_ATTEMPTS,
+            seed_step=_OCCLUSION_SEED_STEP,
+            seed_modulus=_SEED_MODULUS,
+            allow_full_mask=allow_full_mask,
+        )
+        if degraded:
+            return torch.zeros_like(counts, dtype=torch.bool), attempts, True
+        occlusion = (
+            torch.as_tensor(token, dtype=torch.bool)
+            .reshape(shape[0], shape[1], 1, 1, 1)
+            .expand(shape)
+            .clone()
+        )
+        return occlusion, attempts, False
     batch, _stats = build_occlusion_batch(
         counts.unsqueeze(0),
         ratio=ratio,
@@ -1740,7 +1886,7 @@ def _window_occlusion(
         seed=seed % _SEED_MODULUS,
     )
     occlusion = batch.squeeze(0)
-    if occluded_event_share(counts, occlusion) < 1.0:
+    if allow_full_mask or occluded_event_share(counts, occlusion) < 1.0:
         return occlusion, 1, False
     for attempt in range(1, MAX_OCCLUSION_SEED_ATTEMPTS):
         candidate_seed = (seed + attempt * _OCCLUSION_SEED_STEP) % _SEED_MODULUS
@@ -1756,21 +1902,15 @@ def _window_occlusion(
     return torch.zeros_like(counts, dtype=torch.bool), MAX_OCCLUSION_SEED_ATTEMPTS, True
 
 
-def _window_can_be_masked(unit_count: int, token_count: int, occlusion_ratio: float) -> bool:
-    """该窗口**是否存在**使遮盖比例 `r < 1` 的种子（与种子无关的可行性判定）。
-
-    选择过程在 ratio > 0 时**至少选一个**遮盖单位（`unit_count`），并按 token 区块扩张遮盖
-    （`token_count`），因此下面两种情形**与种子无关地**必然全遮，必须在规划期跳过：
-
-    - `unit_count == 1`：唯一单位必被选中（例如窗口里只有一对 Hold）=> 全部事件被遮；
-    - `token_count == 1`：全部事件都在同一个 `(线, tau)` token 里 => 任何选择都会扩张到该 token。
-
-    `unit_count == 0`（窗口没有事件）时 `r == 0`，可用（losses 的 r == 0 契约分支）。
-    两个条件都是**必要条件**而非充分条件（例如「一对 Hold + 同一 token 内的独立点」仍可能
-    全遮），残余情形由 :func:`_window_occlusion` 重掷种子、必要时退化为 `r == 0` 兜底。
-    `occlusion_ratio <= 0` 时根本不选遮盖单位（`r == 0`），不受本约束。
-    """
-    if occlusion_ratio <= 0.0 or unit_count == 0:
+def _window_can_be_masked(
+    unit_count: int,
+    token_count: int,
+    occlusion_ratio: float,
+    *,
+    allow_full_mask: bool = False,
+) -> bool:
+    """该窗口在当前遮盖口径下是否可用（`allow_full_mask=True` 允许单 token 窗直接进入训练）。"""
+    if allow_full_mask or occlusion_ratio <= 0.0 or unit_count == 0:
         return True
     return unit_count >= 2 and token_count >= 2
 
@@ -1781,6 +1921,7 @@ def _plan_windows(
     width: int,
     *,
     occlusion_ratio: float,
+    allow_full_mask: bool = False,
 ) -> _RowPlan:
     """把 t_bins 切成 `width` 格的窗口。
 
@@ -1825,7 +1966,9 @@ def _plan_windows(
                 skipped_bpm += 1
             continue
         units, tokens, n_events = _window_event_shape(points, chosen, width)
-        if not _window_can_be_masked(units, tokens, occlusion_ratio):
+        if not _window_can_be_masked(
+            units, tokens, occlusion_ratio, allow_full_mask=allow_full_mask
+        ):
             # **只跳过、不前移**：为了「可遮盖」而滑动窗口会把事件挤出所有窗口
             # （静默丢事件）。事件损失由 dropped_events_no_context 如实计数。
             skipped_no_context += 1

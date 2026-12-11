@@ -85,3 +85,33 @@ def test_off_by_default_keeps_the_old_order_bit_for_bit() -> None:
     explicit = plan_epoch(source, seed=7, epoch=0, chunk=1, batch_size=1, window_shuffle=False)
     default = plan_epoch(source, seed=7, epoch=0, chunk=1, batch_size=1)
     assert [int(i) for i in explicit.order] == [int(i) for i in default.order]
+
+
+def test_stratified_jitter_prevents_tail_depletion_on_unequal_chart_lengths() -> None:
+    """RFC-0048 R1：长短不一谱面经 (k + u_k)/M 分层抖动后，epoch 末尾不坍缩为仅剩超长谱。"""
+
+    class _UnequalStub:
+        def __init__(self) -> None:
+            self.keys: list[tuple[int, int, float]] = []
+            self.rows: list[int] = []
+            # 4 张短谱 (各 20 窗) + 1 张超长谱 (200 窗)
+            for row, count in ((0, 20), (1, 20), (2, 20), (3, 20), (4, 200)):
+                for _ in range(count):
+                    self.keys.append((8, 4, 120.0))
+                    self.rows.append(row)
+
+        def __len__(self) -> int:
+            return len(self.keys)
+
+        def grid_key(self, index: int) -> tuple[int, int, float]:
+            return self.keys[index]
+
+        def window_row_index(self, index: int) -> int:
+            return self.rows[index]
+
+    source = _UnequalStub()
+    plan = plan_epoch(source, seed=3, epoch=0, chunk=1, batch_size=1, window_shuffle=True)
+    assert sorted(int(i) for i in plan.order) == list(range(len(source)))
+    # 末尾 15% 槽位中，全部 5 张谱（包含 4 张短谱）都仍均衡在场，不会只剩长谱 4
+    tail_rows = {int(r) for r in plan.rows[-42:]}
+    assert tail_rows == {0, 1, 2, 3, 4}

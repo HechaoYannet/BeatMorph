@@ -41,7 +41,7 @@ data:
   #   逐位一致 400/400 + 100/100、读取 95.2 / 76.2 窗/s（原路径 81× / 65×）。
   #   指纹不符时自动回落原路径（_open_window_cache 返回 None，无静默降级）；null = 不用缓存。
   #   进 RESUME_IGNORED_KEYS：改它不影响续训指纹。相对路径按进程 CWD 解析（从仓库根启动）。
-  window_cache_dir: null
+  window_cache_dir: data/processed/window_cache
   split_train: train
   split_val: val
   provenance:
@@ -62,9 +62,14 @@ data:
   # 遮盖粒度：event（默认，契约路径）| block（(τ,x) 小块，保留 token 内可见邻居）。
   # ⚠️ 非 event 时窗口缓存不兼容 ⇒ 必须同时把 window_cache_dir 设为 null。
   occlusion_granularity: event
-  # 五层 Phira (prpr) 数据清洗与右删失积分域（RFC-0041）+ 世界系事件轨
+  # 五层 Phira (prpr) 数据清洗与右删失积分域（RFC-0041）+ 透明叠线重绑（RFC-0048 R4）
   clean_chart: true
   world_space_tracks: true
+  # RFC-0048 R5：训练期随机置换判定线槽位，打破 line_id=0 静默中心化偏置
+  permute_lines: true
+  # RFC-0049 D1：窗口级逐通道时序连贯 uint8_chan 编码（~4× 音频压缩，梯度误差 0.43%）
+  window_cache_audio_encoding: uint8_chan
+  window_cache_standalone: false
   # 目标口径（plan 07 §9-79）：只入账**可计分** note（非 fake 且命中时线可见）。
   # 实测摘掉 train 22.81% / val 18.68% 的事件（其中一半落在真线上 ⇒ 线级剥离拿不掉）；
   # 真实语料里「可计分 note 落在装饰线上」= 0。打开它必须同时把 window_cache_dir 设为 null。
@@ -105,10 +110,10 @@ data:
   #     （compute mean 0.151 s vs step mean 0.195 s）。真正的下一层是物化侧的整谱重复
   #     （每窗口 91.3% 的 CPU 花在「一张谱只该做一次」的事上），见 RFC-0035。
   #     每 worker 约 1 GiB；commit 曾到 38.1/40.1 GiB（95%）⇒ N=8 同时是内存上限。
-  workers: 8
+  workers: 16
   # 取批顺序：False = 旧行为（第 k 轮发各谱第 k 窗 ⇒ 前 6614 步只有前奏窗，实测 61.5% 空窗）；
   # True = 每轮每谱发它自己的随机一块（轮转/覆盖率不变，前缀成为全库无偏切片）。见 plan 07 §9-70。
-  plan_window_shuffle: false
+  plan_window_shuffle: true
   max_samples: null
 
 model:
@@ -141,6 +146,8 @@ model:
   head_tau_bias: true
   # 空间分支上的同一件事：直接表达无条件的联合先验 p(τ, x, s, c)。
   head_cell_tau_bias: false
+  # RFC-0048 R6：舞台总强度 ΔΛ_stage(τ) × softmax_k 竞争路由，消除静态槽位塌缩与空线假阳性
+  stage_routing: true
 
 optim:
   lr: 0.0003
@@ -151,6 +158,9 @@ optim:
   loss_reduction: measure
   decouple_norm_wd: true
   batch_size: 1        # 跨谱 batching 需要同一网格身份，见 beatmorph/data/dataset.py 的说明
+  # RFC-0045：跨谱虚拟大窗口梯度累积 + 无偏裁剪（消除 B=1 空/非空窗 48x 非对称裁剪偏差）
+  grad_accum_steps: 8
+  grad_clip_norm: 10.0
   # 诊断开关：只训 model.head（冻结解码器与输入嵌入）。用于把「头能不能解出任务」与
   # 「联合优化能不能解出」分开（plan 04 §9-17 的手法，plan 07 §9-72 定位到解码器后必须做）。
   train_head_only: false

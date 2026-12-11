@@ -187,3 +187,105 @@ def test_phigros_masked_yaml_warmup_and_decoupled_wd() -> None:
     assert len(optimizer.param_groups) == 2
     wds = {float(group["weight_decay"]) for group in optimizer.param_groups}
     assert wds == {0.0, float(cfg.optim.weight_decay)}
+
+
+def test_rfc0048_stage_routing_head_conservation_padding_swap_and_stem_norm() -> None:  # noqa: PLR0915
+    """RFC-0048 R3.3 & R6：阶段路由守恒、双路积分误差 <1e-6、padding 零梯度、换线敏感与 1-hot 稳幅。"""
+    grid = make_grid(t_bins=T_BINS, x_bins=X_BINS)
+    model = MaskedFieldModel(
+        _cfg(stage_routing=True, mask_lambda=True, audio_align=True, head_skip=False),
+        grid,
+    )
+    counts = make_counts(k=3, grid=grid, events=8, holds=1, seed=3)
+    occ, _ = build_occlusion_batch(counts, ratio=0.5, seed=9)
+    batch = make_batch(k=3, grid=grid, counts=counts, occlusion=occ, active_lines=[0, 2])
+    out = model(batch, compute_loss=True)
+    assert out.loss is not None
+    assert out.cum is not None
+    # padding 线 1 强度严格为 0
+    assert float(out.lam[0, 1].abs().max().item()) == 0.0
+    # 双路积分一致
+    a = integrate_grid(out.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b = integrate_cumulative(out.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a, b).max().item()) < 1e-6
+
+    # 舞台总率守恒（全遮盖下 sum_k sum_{x,s,c} lambda * dx_j == F.softplus(stage_logits) / d_tau）
+    # 以及 set_initial_head_bias 兼容性验证
+    from beatmorph.infra.train_loop import set_initial_head_bias
+
+    set_initial_head_bias(model, 5.0)
+    assert model.head.cum_head.bias is not None
+    assert float(model.head.cum_head.bias.item()) == pytest.approx(5.0)
+    full_occ = torch.ones_like(occ)
+    model_eval = MaskedFieldModel(
+        _cfg(stage_routing=True, mask_lambda=True, audio_align=True, head_skip=False), grid
+    ).eval()
+    model_eval.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        tokens, _ = model_eval.embedding(
+            batch.observed_counts(),
+            full_occ,
+            n_lines=batch.n_lines(),
+            t_bins=grid.t_bins,
+            device=batch.line_tracks.device,
+            tau_start_bins=batch.tau_start_bins,
+            need_features=False,
+        )
+        if model_eval.audio_align_proj is not None:
+            tokens = tokens + model_eval._aligned_audio(batch, grid, batch.line_tracks.device)
+        decoded = model_eval.decode(batch, tokens).float()
+        lm = batch.line_mask_bool().float().unsqueeze(-1).unsqueeze(-1)
+        h_mean = (decoded * lm).sum(dim=1) / lm.sum(dim=1).clamp_min(1.0)
+        h_max = decoded.masked_fill(~batch.line_mask_bool().unsqueeze(-1).unsqueeze(-1), -1e9).amax(
+            dim=1
+        )
+        stage_logits = model_eval.head.cum_head(0.5 * (h_mean + h_max)).squeeze(-1)
+        if model_eval.head.tau_bias is not None:
+            stage_logits = stage_logits + model_eval.head.tau_bias.float().reshape(1, grid.t_bins)
+        expected_delta = torch.nn.functional.softplus(stage_logits)
+        out_full = model_eval.forward_state(
+            batch, batch.observed_counts(), full_occ, compute_loss=False
+        )
+        from beatmorph.field.integrate import field_cell_volumes
+
+        vols = field_cell_volumes(grid, ref=out_full.lam)
+        stage_lam_int_tau = (out_full.lam * vols).sum(dim=(1, 3, 4, 5))
+        assert torch.allclose(stage_lam_int_tau, expected_delta, rtol=1e-4, atol=1e-5)
+
+    out.loss.backward()
+    vis_grad = model.embedding.visible.weight.grad
+    assert vis_grad is not None
+    assert bool(torch.isfinite(vis_grad).all())
+    assert float(vis_grad.norm().item()) < 10.0
+
+    # 交换有效线 0 与 2 后 loss 必须变化（契约 2）
+    swapped_tracks = batch.line_tracks.clone()
+    swapped_tracks[:, [0, 2]] = swapped_tracks[:, [2, 0]]
+    swapped_counts = counts.clone()
+    swapped_counts[:, [0, 2]] = swapped_counts[:, [2, 0]]
+    swapped_occ = occ.clone()
+    swapped_occ[:, [0, 2]] = swapped_occ[:, [2, 0]]
+    swapped = replace(
+        batch,
+        line_tracks=swapped_tracks,
+        counts=swapped_counts,
+        occlusion=swapped_occ,
+    )
+    with torch.no_grad():
+        base_eval = MaskedFieldModel(
+            _cfg(stage_routing=True, mask_lambda=True, audio_align=True, head_skip=False), grid
+        )
+        base_eval.load_state_dict(model.state_dict())
+        base_eval.eval()
+        assert float(base_eval(batch).loss or 0.0) != pytest.approx(
+            float(base_eval(swapped).loss or 0.0), rel=1e-6
+        )
+
+    # 退化全 padding 线场景不得产生 NaN
+    zero_mask = torch.zeros_like(batch.line_mask)
+    zero_batch = replace(batch, line_mask=zero_mask)
+    model.zero_grad(set_to_none=True)
+    zero_out = model(zero_batch, compute_loss=False)
+    assert bool(torch.isfinite(zero_out.lam).all())
+    zero_out.lam.sum().backward()
+    assert all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None)

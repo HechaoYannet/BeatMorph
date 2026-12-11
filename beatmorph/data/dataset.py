@@ -142,6 +142,7 @@ from beatmorph.field.grid import (
 from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL, build_target
 from beatmorph.generation.batch import FieldBatch
 from beatmorph.generation.masks import (
+    DEFAULT_FULL_MASK_PROB,
     Granularity,
     assert_hold_pairs_not_split,
     build_event_token_occlusion_from_sparse,
@@ -1834,7 +1835,10 @@ def _permute_sample_lines(sample: PairSample, *, permute: bool, seed: int) -> Pa
 def _effective_occlusion_ratio(config: DatasetConfig, seed: int) -> float:
     """确定性返回当前窗口遮盖比例（fixed 固定比例，cosine 按窗口种子从余弦调度抽样）。"""
     if config.occlusion_schedule == "cosine":
-        return sample_cosine_occlusion_ratio(seed=seed ^ 0x9E3779B9)
+        return sample_cosine_occlusion_ratio(
+            seed=seed ^ 0x9E3779B9,
+            full_mask_prob=(DEFAULT_FULL_MASK_PROB if config.allow_full_mask else 0.0),
+        )
     return config.occlusion_ratio
 
 

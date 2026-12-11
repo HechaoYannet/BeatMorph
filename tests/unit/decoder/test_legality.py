@@ -375,3 +375,45 @@ def test_pair_events_lateral_x_tolerance_pairs_shifted_hold_end() -> None:
     tol_paired, st2 = pair_events([ev_start, ev_end], grid, hold_pair_x_tol_bins=2)
     assert st2.n_paired == 1
     assert tol_paired[0].hold_time_s > 0.0
+
+
+def test_pair_events_rejects_same_bin_subcell_zero_snap_and_caps_max_hold_beats() -> None:
+    """RFC-0050：`min_hold_bins=1` 阻止同拍格亚格配对坍缩成 0 时长；`max_hold_beats` 拦截跨曲鬼配对。"""
+    from beatmorph.core.contracts.phigros import TAU_GRID_DT
+    from beatmorph.decoder.events import FieldEvent, pair_events
+    from beatmorph.field.grid import FieldGrid
+    from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
+
+    grid = FieldGrid(t_bins=480, bpm_points=BPM_POINTS)
+    # 1) 同处第 0 个 τ 格内的亚格起点与终点：min_hold_bins=1 时必须拒绝配对
+    ev_s0 = FieldEvent(
+        line_id=0,
+        tau=0.1 * TAU_GRID_DT,
+        x_bin=10,
+        side=Side.FRONT,
+        channel=CHANNEL_INDEX[NoteType.HOLD],
+    )
+    ev_e0 = FieldEvent(
+        line_id=0,
+        tau=0.8 * TAU_GRID_DT,
+        x_bin=10,
+        side=Side.FRONT,
+        channel=HOLD_END_CHANNEL,
+    )
+    _, st_same_bin = pair_events([ev_s0, ev_e0], grid, hold_pair_x_tol_bins=2, min_hold_bins=1)
+    assert st_same_bin.n_paired == 0
+    assert st_same_bin.n_unpaired_starts == 1
+
+    # 2) 相距 10 拍的终点超出 max_hold_beats=4.0：不得误配成超长鬼 Hold
+    ev_e_far = FieldEvent(
+        line_id=0,
+        tau=10.0,
+        x_bin=10,
+        side=Side.FRONT,
+        channel=HOLD_END_CHANNEL,
+    )
+    _, st_far = pair_events(
+        [ev_s0, ev_e_far], grid, hold_pair_x_tol_bins=2, min_hold_bins=1, max_hold_beats=4.0
+    )
+    assert st_far.n_paired == 0
+    assert st_far.n_orphan_ends == 1

@@ -30,11 +30,14 @@ FORBIDDEN_EXACT: dict[float, str] = {
     75.0: "MERT_FRAME_RATE_HZ（应派生为采样率 / 卷积步长累乘）",
     320.0: "MERT_CONV_STRIDE_PRODUCT（来源常量，只在契约层）",
     24000.0: "MERT_SAMPLE_RATE_HZ（来源常量，只在契约层）",
+    0.13175016: "RPE_NOTE_WIDTH_RATIO_BASE（来源常量，只在契约层）",
 }
 
-#: 容差匹配：速度单位（120.228… RPE-y/秒）与其旧写法 120.23。
+#: 容差匹配：速度单位（120.228… RPE-y/秒）与其旧写法 120.23、音符贴图宽与半宽。
 FORBIDDEN_NEAR: tuple[tuple[float, float, str], ...] = (
     (120.23, 0.05, "RPE_SPEED_UNIT_RPE_Y_PER_SEC（应派生）"),
+    (177.86, 0.05, "RPE_NOTE_SPRITE_WIDTH（应由契约常量派生）"),
+    (88.93, 0.05, "RPE_NOTE_HALF_WIDTH（应由契约常量派生）"),
 )
 
 #: 1/48 拍格宽（禁止写字面量小数）。

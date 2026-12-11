@@ -126,27 +126,61 @@ def x_center(x_bin: int, spec: ChartFieldSpec) -> float:
     return spec.x_min + (x_bin + 0.5) * spec.dx
 
 
+def _first_valid_end(
+    fiber: list[float],
+    flags: list[bool],
+    *,
+    start_tau: float,
+    start_bin: int,
+    min_hold_bins: int,
+    max_tau: float,
+    use_bisect_left: bool,
+) -> int | None:
+    """在单条 `hold_end` 纤维上查找满足最低/最高时长门槛的最早未使用终点。"""
+    index = bisect_left(fiber, start_tau) if use_bisect_left else bisect_right(fiber, start_tau)
+    min_end_bin = start_bin + min_hold_bins
+    while index < len(fiber):
+        if flags[index]:
+            index += 1
+            continue
+        if min_hold_bins > 0 and tau_bin_index(fiber[index]) < min_end_bin:
+            index += 1
+            continue
+        if fiber[index] > max_tau:
+            return None
+        return index
+    return None
+
+
 def _match_hold_end(
     event: FieldEvent,
     ends: dict[tuple[int, int, int], list[float]],
     used: dict[tuple[int, int, int], list[bool]],
     *,
     tol_bins: int,
+    min_hold_bins: int = 1,
+    max_hold_beats: float | None = None,
 ) -> tuple[tuple[int, int, int], int] | None:
     """在 `(line_id, x_bin ± tol_bins, side)` 内寻找最早且未使用的 `hold_end` 索引。"""
+    start_bin = tau_bin_index(event.tau)
+    max_tau = float("inf") if max_hold_beats is None else float(event.tau) + float(max_hold_beats)
+    use_bisect_left = min_hold_bins == 0 and tol_bins == 0
+
     exact_key = (event.line_id, event.x_bin, int(event.side))
     exact_fiber = ends.get(exact_key, [])
+    exact_idx = _first_valid_end(
+        exact_fiber,
+        used.get(exact_key, []),
+        start_tau=event.tau,
+        start_bin=start_bin,
+        min_hold_bins=min_hold_bins,
+        max_tau=max_tau,
+        use_bisect_left=use_bisect_left,
+    )
+    if exact_idx is not None:
+        return exact_key, exact_idx
     if tol_bins == 0:
-        index = bisect_left(exact_fiber, event.tau)
-        while index < len(exact_fiber) and used[exact_key][index]:
-            index += 1
-        return (exact_key, index) if index < len(exact_fiber) else None
-
-    index = bisect_right(exact_fiber, event.tau)
-    while index < len(exact_fiber) and used[exact_key][index]:
-        index += 1
-    if index < len(exact_fiber):
-        return exact_key, index
+        return None
 
     best_rank: tuple[float, int] | None = None
     matched: tuple[tuple[int, int, int], int] | None = None
@@ -156,10 +190,16 @@ def _match_hold_end(
             fiber = ends.get(cand_key)
             if not fiber:
                 continue
-            cand_idx = bisect_right(fiber, event.tau)
-            while cand_idx < len(fiber) and used[cand_key][cand_idx]:
-                cand_idx += 1
-            if cand_idx < len(fiber):
+            cand_idx = _first_valid_end(
+                fiber,
+                used[cand_key],
+                start_tau=event.tau,
+                start_bin=start_bin,
+                min_hold_bins=min_hold_bins,
+                max_tau=max_tau,
+                use_bisect_left=False,
+            )
+            if cand_idx is not None:
                 rank = (fiber[cand_idx], dist)
                 if best_rank is None or rank < best_rank:
                     best_rank = rank
@@ -167,24 +207,31 @@ def _match_hold_end(
     return matched
 
 
-def pair_events(
+def pair_events(  # noqa: PLR0912
     events: Sequence[FieldEvent],
     grid: FieldGrid,
     *,
     spec: ChartFieldSpec | None = None,
     hold_pair_x_tol_bins: int = 0,
+    min_hold_bins: int = 1,
+    max_hold_beats: float | None = None,
 ) -> tuple[list[DecodedEvent], PairingStats]:
     """场标记点 -> `DecodedEvent`（含 Hold 起点/终点配对），输出**确定性排序**。
 
     排序键 `(t_s, line_id, position_x, side, note_type)`：与
     `PhigrosChart.sorted_notes()` 同口径，保证同 seed 两次解码逐字段一致。
-    `hold_pair_x_tol_bins > 0` 时，同 x 桶找不到严格正时长的终点时允许在
-    `±hold_pair_x_tol_bins` 邻近桶内匹配最近终点。
+    `hold_pair_x_tol_bins > 0` 时，同 x 桶找不到终点时允许在 `±hold_pair_x_tol_bins`
+    邻近桶内匹配最近终点；`min_hold_bins >= 1` 防止同拍格亚格配对在吸附后坍缩成 0 时长；
+    `max_hold_beats` 限制最大配对跨度，防止无关残余终点跨曲形成超长鬼音符。
     """
     if grid.t_bins <= 0 or not grid.bpm_points:
         raise ValueError("pair_events 需要已绑定时间轴的网格（t_bins > 0 且 bpm_points 非空）")
     if hold_pair_x_tol_bins < 0:
         raise ValueError(f"hold_pair_x_tol_bins 必须 >= 0，得到 {hold_pair_x_tol_bins}")
+    if min_hold_bins < 0:
+        raise ValueError(f"min_hold_bins 必须 >= 0，得到 {min_hold_bins}")
+    if max_hold_beats is not None and max_hold_beats <= 0.0:
+        raise ValueError(f"max_hold_beats 必须 > 0，得到 {max_hold_beats}")
     bpm_points = grid.bpm_points
     if spec is None:
         k = max((event.line_id for event in events), default=0) + 1
@@ -213,7 +260,14 @@ def pair_events(
         note_type = note_type_for_channel(event.channel)
         hold_time = 0.0
         if note_type is NoteType.HOLD:
-            matched = _match_hold_end(event, ends, used, tol_bins=hold_pair_x_tol_bins)
+            matched = _match_hold_end(
+                event,
+                ends,
+                used,
+                tol_bins=hold_pair_x_tol_bins,
+                min_hold_bins=min_hold_bins,
+                max_hold_beats=max_hold_beats,
+            )
             if matched is not None:
                 m_key, m_idx = matched
                 used[m_key][m_idx] = True

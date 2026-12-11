@@ -776,6 +776,7 @@ class WindowCacheReader:
             line_slot_permutation,
         )
         from beatmorph.generation.masks import (
+            DEFAULT_FULL_MASK_PROB,
             assert_hold_pairs_not_split_sparse,
             build_event_token_occlusion_from_sparse,
             sample_cosine_occlusion_ratio,
@@ -796,7 +797,10 @@ class WindowCacheReader:
         window_index = int(meta[7])
         if dynamic_cosine_seed is not None:
             w_seed = _window_seed(dynamic_cosine_seed, row_index, window_index)
-            ratio = sample_cosine_occlusion_ratio(seed=w_seed ^ 0x9E3779B9)
+            ratio = sample_cosine_occlusion_ratio(
+                seed=w_seed ^ 0x9E3779B9,
+                full_mask_prob=(DEFAULT_FULL_MASK_PROB if allow_full_mask else 0.0),
+            )
             token, _attempts, _degraded = build_event_token_occlusion_from_sparse(
                 shape,
                 nz_idx,

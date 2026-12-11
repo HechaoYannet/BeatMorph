@@ -17,7 +17,12 @@ import math
 import numpy as np
 import pytest
 
-from beatmorph.core.contracts.phigros import SUBDIVISIONS_PER_BEAT, NoteType, Side
+from beatmorph.core.contracts.phigros import (
+    RPE_NOTE_SPRITE_WIDTH,
+    SUBDIVISIONS_PER_BEAT,
+    NoteType,
+    Side,
+)
 from beatmorph.decoder.fieldops import total_intensity
 from beatmorph.decoder.thinning import (
     ThinningBoundError,
@@ -26,6 +31,7 @@ from beatmorph.decoder.thinning import (
     ogata_thinning,
     sample_mark,
 )
+from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
 from tests.unit.decoder._builders import (
     empty_field,
     make_bpm_points,
@@ -258,3 +264,105 @@ def test_config_guards() -> None:
         ThinningConfig(block_beats=0.0)
     with pytest.raises(ValueError, match="max_restarts"):
         ThinningConfig(max_restarts=-1)
+    with pytest.raises(ValueError, match="refrac_width"):
+        ThinningConfig(refrac_width=-1.0)
+    with pytest.raises(ValueError, match="flank_min_share"):
+        ThinningConfig(flank_min_share=1.5)
+    with pytest.raises(ValueError, match="max_hold_beats"):
+        ThinningConfig(max_hold_beats=0.0)
+
+
+def test_sub_poisson_count_is_unbiased_and_underdispersed() -> None:
+    """RFC-0050：亚泊松无偏计数保持 E[N] == ΔΛ（含低密度与 >4 复杂多押），且方差远低于泊松。"""
+    bpm = make_bpm_points((0.0, 150.0))
+    grid = make_grid(bpm_points=bpm, t_bins=SUBDIVISIONS_PER_BEAT * 2)
+    spec = spec_for(grid, 1)
+    for target_lam in (0.85, 5.7):
+        field = empty_field(1, spec)
+        cell_vol = float(grid.cell_volumes()[10])
+        field[0, 10, 64, 0, CHANNEL_INDEX[NoteType.TAP]] = target_lam / cell_vol
+        counts = np.asarray(
+            [
+                len(
+                    decode_thinning(
+                        field, grid, spec, config=ThinningConfig(seed=s, count_mode="sub_poisson")
+                    )[0]
+                )
+                for s in range(400)
+            ],
+            dtype=np.float64,
+        )
+        assert abs(counts.mean() - target_lam) <= 0.03 * max(target_lam, 1.0)
+        fano = float(counts.var() / max(counts.mean(), 1e-9))
+        assert fano < 0.30, f"亚泊松 Fano 因子应远低于 1.0，得到 {fano:.3f}"
+
+
+def test_physical_hard_core_eliminates_overlap_and_preserves_composites() -> None:
+    """RFC-0050：单峰宽分布绝不出贴图重叠/侧翼横条；双峰出双押；同坐标允许 Tap+Drag 复合叠键。"""
+    bpm = make_bpm_points((0.0, 150.0))
+    grid = make_grid(bpm_points=bpm, t_bins=SUBDIVISIONS_PER_BEAT * 2)
+    spec = spec_for(grid, 1)
+    cell_vol = float(grid.cell_volumes()[12])
+
+    # 1) 单峰宽高斯（ΔΛ = 1.4）不应抽出相邻近的重叠音符
+    broad = empty_field(1, spec)
+    x_axis = np.arange(spec.x_bins, dtype=np.float64)
+    profile = np.exp(-0.5 * ((x_axis - 64.0) / 8.0) ** 2)
+    profile = profile / profile.sum() * (1.4 / cell_vol)
+    broad[0, 12, :, 0, CHANNEL_INDEX[NoteType.TAP]] = profile
+    for seed in range(20):
+        events, _ = decode_thinning(
+            broad, grid, spec, config=ThinningConfig.phigros_physical(seed=seed)
+        )
+        for i in range(len(events)):
+            for j in range(i + 1, len(events)):
+                dx = abs(events[i].x_bin - events[j].x_bin) * spec.dx
+                assert dx >= RPE_NOTE_SPRITE_WIDTH or dx == 0.0
+        assert len([e for e in events if e.channel == CHANNEL_INDEX[NoteType.TAP]]) < 3
+
+    # 2) 左右分离双峰（间距 ~600 RPE >> W_sprite）在亚泊松下稳定产出双押
+    bimodal = empty_field(1, spec)
+    bimodal[0, 12, 36, 0, CHANNEL_INDEX[NoteType.TAP]] = 1.0 / cell_vol
+    bimodal[0, 12, 92, 0, CHANNEL_INDEX[NoteType.TAP]] = 1.0 / cell_vol
+    bi_events, _ = decode_thinning(
+        bimodal, grid, spec, config=ThinningConfig.phigros_physical(seed=0)
+    )
+    assert len(bi_events) == 2
+    assert abs(bi_events[1].x_bin - bi_events[0].x_bin) * spec.dx > RPE_NOTE_SPRITE_WIDTH
+
+    # 3) 精确同坐标 Tap + Drag 复合叠键得到保留
+    composite = empty_field(1, spec)
+    composite[0, 12, 64, 0, CHANNEL_INDEX[NoteType.TAP]] = 1.0 / cell_vol
+    composite[0, 12, 64, 0, CHANNEL_INDEX[NoteType.DRAG]] = 1.0 / cell_vol
+    comp_events, _ = decode_thinning(
+        composite, grid, spec, config=ThinningConfig.phigros_physical(seed=1)
+    )
+    channels = sorted(ev.channel for ev in comp_events)
+    assert channels == sorted([CHANNEL_INDEX[NoteType.TAP], CHANNEL_INDEX[NoteType.DRAG]])
+
+
+def test_coupled_holds_pairs_downstream_release_peak_without_orphans() -> None:
+    """RFC-0050：coupled_holds=True 从纤维下游解析 HOLD_END，不产生孤儿终点与 0-time Hold。"""
+    from beatmorph.decoder.events import pair_events
+
+    bpm = make_bpm_points((0.0, 150.0))
+    grid = make_grid(bpm_points=bpm, t_bins=SUBDIVISIONS_PER_BEAT * 2)
+    spec = spec_for(grid, 1)
+    field = empty_field(1, spec)
+    v12 = float(grid.cell_volumes()[12])
+    v60 = float(grid.cell_volumes()[60])
+    field[0, 12, 40, 0, CHANNEL_INDEX[NoteType.HOLD]] = 1.0 / v12
+    # 下游终点稍偏移 3 个 x 桶（仍在半宽纤维 ±8 桶内），另放一个无起点的背景孤儿噪声
+    field[0, 60, 43, 0, HOLD_END_CHANNEL] = 1.0 / v60
+    field[0, 80, 10, 0, HOLD_END_CHANNEL] = 0.05 / v60
+
+    events, stats = decode_thinning(
+        field, grid, spec, config=ThinningConfig.phigros_physical(seed=0)
+    )
+    assert stats["d2_coupled_holds"] == 1.0
+    decoded, pairing = pair_events(events, grid, spec=spec, hold_pair_x_tol_bins=2)
+    assert pairing.n_paired == 1
+    assert pairing.n_unpaired_starts == 0
+    assert pairing.n_orphan_ends == 0
+    hold = next(ev for ev in decoded if ev.note_type is NoteType.HOLD)
+    assert hold.hold_time_s > 0.0

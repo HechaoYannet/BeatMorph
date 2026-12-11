@@ -603,3 +603,64 @@ def test_occlusion_all_true_keeps_counts_and_line_mask_intact() -> None:
     # 形状不同 => 三个 mask 无法互相替代（混用会在 assert_shapes 处炸）
     assert filled.occlusion_bool().dim() != filled.line_mask_bool().dim()
     assert filled.line_mask_bool().dim() != filled.range_mask_bool().dim()
+
+
+def test_rfc0050_mcar_full_mask_rate_is_density_invariant_and_hold_safe() -> None:
+    """RFC-0050 R2：独立全遮盖开关使空窗/稀疏窗/高密窗的全遮率一致且不拆散跨 token Hold。"""
+    from beatmorph.core.contracts import RPE_X_GRID_BINS
+    from beatmorph.generation.masks import (
+        DEFAULT_FULL_MASK_PROB,
+        assert_hold_pairs_not_split_sparse,
+        build_event_token_occlusion_from_sparse,
+        sample_cosine_occlusion_ratio,
+    )
+
+    k_dim, t_dim, x_dim, s_dim, c_dim = 4, 48, RPE_X_GRID_BINS, 2, 5
+    shape = (k_dim, t_dim, x_dim, s_dim, c_dim)
+    empty_idx = np.empty(0, dtype=np.int64)
+    empty_val = np.empty(0, dtype=np.int64)
+
+    sparse = _empty(k_dim, _grid(t_bins=t_dim))
+    # 重建带 X=128 的稀疏窗（2 个事件，含 1 对跨 token Hold）
+    sparse_full = torch.zeros(shape, dtype=torch.int16)
+    sparse_full[0, 4, 10, 0, _HOLD] = 1
+    sparse_full[0, 20, 10, 0, HOLD_END_CHANNEL] = 1
+    dense_full = sparse_full.clone()
+    for step in range(22):
+        dense_full[step % k_dim, (step * 2) % t_dim, (step * 5) % x_dim, 0, _TAP] = 1
+
+    def _to_sparse(tensor: Tensor) -> tuple[np.ndarray, np.ndarray]:
+        flat = tensor.reshape(-1)
+        nz = torch.nonzero(flat > 0, as_tuple=False).reshape(-1)
+        return nz.numpy().astype(np.int64), flat[nz].numpy().astype(np.int64)
+
+    sp_idx, sp_val = _to_sparse(sparse_full)
+    dn_idx, dn_val = _to_sparse(dense_full)
+    _ = sparse  # 保持工具函数调用兼容
+
+    full_rates: list[float] = []
+    for idx, val in ((empty_idx, empty_val), (sp_idx, sp_val), (dn_idx, dn_val)):
+        n_full = 0
+        for seed in range(250):
+            r = sample_cosine_occlusion_ratio(
+                seed=seed ^ 0x9E3779B9,
+                full_mask_prob=DEFAULT_FULL_MASK_PROB,
+            )
+            tok, attempts, degraded = build_event_token_occlusion_from_sparse(
+                shape,
+                idx,
+                val,
+                ratio=r,
+                seed=seed,
+                allow_full_mask=True,
+            )
+            assert attempts == 1
+            assert degraded is False
+            assert_hold_pairs_not_split_sparse(shape, idx, tok)
+            if bool(tok.all()):
+                n_full += 1
+        full_rates.append(n_full / 250.0)
+    # 三类密度窗口的全遮率应全部收敛于 DEFAULT_FULL_MASK_PROB (0.15) 附近
+    for rate in full_rates:
+        assert 0.08 <= rate <= 0.24
+    assert max(full_rates) - min(full_rates) <= 0.05

@@ -2,8 +2,8 @@
 
 本模块是 **跨模块物理量的唯一定义处**（CLAUDE.md 红线 7）：RPE 舞台几何、
 x 网格、速度单位、事件层数、时间基本格全部写成**派生式**，只有
-RPE_STAGE_WIDTH / RPE_STAGE_HEIGHT / RPE_HEIGHT_RATIO / SUBDIVISIONS_PER_BEAT
-四个**来源常量**允许是字面量。
+RPE_STAGE_WIDTH / RPE_STAGE_HEIGHT / RPE_HEIGHT_RATIO / SUBDIVISIONS_PER_BEAT /
+RPE_NOTE_WIDTH_RATIO_BASE 五个**来源常量**允许是字面量。
 
 时间量纲（CLAUDE.md 红线 7 / RFC-0029 §7-5 / §7-8）：
 
@@ -48,6 +48,12 @@ RPE_X_GRID_MIN: float = -RPE_STAGE_HALF_WIDTH
 RPE_X_GRID_MAX: float = +RPE_STAGE_HALF_WIDTH
 #: 必做消融（红线 7：128 只是默认值，不是结论；最终取值待 plan 02 的共格碰撞统计）
 RPE_X_GRID_BIN_SWEEP: tuple[int, ...] = (64, 128, 256, 512)
+
+# ── 音符贴图几何（A 级：prpr core.rs NOTE_WIDTH_RATIO_BASE = 0.13175016；见 phigros-units-and-geometry.md §6.1/§7.2）──
+RPE_NOTE_WIDTH_RATIO_BASE: float = 0.13175016
+#: 单个音符贴图在 RPE 舞台系（全宽 1350 对应世界系 [-1, +1] 全宽 2）下的半宽（≈ 88.931 RPE-x 单位）与完整贴图宽（≈ 177.863 RPE-x 单位）。
+RPE_NOTE_HALF_WIDTH: float = 0.5 * RPE_NOTE_WIDTH_RATIO_BASE * RPE_STAGE_WIDTH
+RPE_NOTE_SPRITE_WIDTH: float = RPE_NOTE_WIDTH_RATIO_BASE * RPE_STAGE_WIDTH
 
 # ── 速度单位（A 级：prpr core.rs SPEED_RATIO = 10/45/HEIGHT_RATIO；出处存疑 D3）──
 RPE_HEIGHT_RATIO: float = 0.83175

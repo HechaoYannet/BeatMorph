@@ -45,7 +45,7 @@ from beatmorph.decoder.postprocess.legality import (
     postprocess_chart,
     postprocess_events,
 )
-from beatmorph.decoder.thinning import ThinningConfig, decode_thinning
+from beatmorph.decoder.thinning import DEFAULT_MAX_HOLD_BEATS, ThinningConfig, decode_thinning
 from beatmorph.field.grid import FieldGrid, snap_seconds_to_grid
 
 logger = get_logger("decoder.pipeline")
@@ -60,9 +60,10 @@ class DecodeConfig:
 
     method: DecodeMethod = "peaks"
     peak: PeakConfig = field(default_factory=PeakConfig)
-    thinning: ThinningConfig = field(default_factory=ThinningConfig)
+    thinning: ThinningConfig = field(default_factory=ThinningConfig.phigros_physical)
     legality: LegalityConfig = field(default_factory=LegalityConfig)
     hold_pair_x_tol_bins: int = 2
+    max_hold_beats: float | None = DEFAULT_MAX_HOLD_BEATS
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +248,7 @@ def decode_field(
         grid,
         spec=resolved_spec,
         hold_pair_x_tol_bins=settings.hold_pair_x_tol_bins,
+        max_hold_beats=settings.max_hold_beats,
     )
     fixed_events, event_report = postprocess_events(decoded, pairing=pairing)
 

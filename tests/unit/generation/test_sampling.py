@@ -268,3 +268,85 @@ def test_token_counts_fill_preserves_diffuse_spatial_events_and_commits_on_revea
     b = integrate_cumulative(result.cum[0], line_mask=batch.line_mask_bool()[0])
     assert float(relative_error(a, b).max().item()) < 1e-6
     assert float(result.diagnostics["final_state_sparsity"].item()) > 0.90
+    assert float(result.diagnostics["final_state_sparsity"].item()) > 0.90
+
+
+def test_rfc0050_nms_counts_fill_and_composite_exemption() -> None:
+    """RFC-0050 R3：真尺寸网格下 _token_counts_fill 与 _stage_counts_fill 实施硬核 NMS 并豁免复合叠键。"""
+    from beatmorph.core.contracts.phigros import RPE_X_GRID_BINS, NoteType
+    from beatmorph.field.target import CHANNEL_INDEX
+    from beatmorph.generation.sampling import _stage_counts_fill, _token_counts_fill
+
+    tap_c = int(CHANNEL_INDEX[NoteType.TAP])
+    drag_c = int(CHANNEL_INDEX[NoteType.DRAG])
+    ec = torch.zeros(1, 2, 4, RPE_X_GRID_BINS, 2, 5, dtype=torch.float32)
+    # 同侧相邻两 Tap 峰（距离=2 桶 < 硬核排斥），外加同格 Drag 复合伴侣与远处合法第 2 峰
+    ec[0, 0, 1, 40, 0, tap_c] = 1.00
+    ec[0, 0, 1, 42, 0, tap_c] = 0.80
+    ec[0, 0, 1, 40, 0, drag_c] = 0.70
+    ec[0, 0, 1, 80, 0, tap_c] = 0.60
+    filled_tok = _token_counts_fill(ec)
+    assert float(filled_tok[0, 0, 1, 40, 0, tap_c].item()) == 1.0
+    assert float(filled_tok[0, 0, 1, 42, 0, tap_c].item()) == 0.0
+    assert float(filled_tok[0, 0, 1, 40, 0, drag_c].item()) == 1.0
+    assert float(filled_tok[0, 0, 1, 80, 0, tap_c].item()) == 1.0
+
+    # 跨两线分散：各线 sum < 0.5 但舞台总期望 = 0.90 -> 仅 _stage_counts_fill 保守回填 1 枚到有效线
+    ec_split = torch.zeros_like(ec)
+    ec_split[0, 0, 2, 64, 0, tap_c] = 0.46
+    ec_split[0, 1, 2, 64, 0, tap_c] = 0.44
+    line_mask = torch.tensor([[True, False]])
+    filled_stage = _stage_counts_fill(ec_split, line_mask=line_mask)
+    assert float(filled_stage.sum().item()) == 0.0  # line 1 被 padding 屏蔽后总和=0.46 < 0.5
+    line_mask_both = torch.tensor([[True, True]])
+    filled_stage_both = _stage_counts_fill(ec_split, line_mask=line_mask_both)
+    assert float(filled_stage_both.sum().item()) == 1.0
+    assert float(filled_stage_both[0, 0, 2, 64, 0, tap_c].item()) == 1.0
+
+
+def test_rfc0050_phigros_stage_sampling_is_deterministic_and_invariant_safe() -> None:
+    """RFC-0050 R3：SamplingConfig.phigros_stage 严守训练遮盖/可见不变量且与双路积分一致。"""
+    from beatmorph.field.integrate import integrate_cumulative, integrate_grid, relative_error
+
+    grid = make_grid(t_bins=T_BINS, x_bins=X_BINS)
+    counts = make_counts(k=K_LINES, grid=grid, events=6, holds=1, seed=11)
+    occ, _ = build_occlusion_batch(counts, ratio=0.5, seed=11)
+    batch = make_batch(k=K_LINES, grid=grid, counts=counts, occlusion=occ, audio_dim=TEST_AUDIO_DIM)
+    cfg_mask = ModelConfig(
+        d_model=16,
+        n_heads=2,
+        n_layers=2,
+        window=2,
+        global_period=2,
+        k_max=8,
+        audio_dim=TEST_AUDIO_DIM,
+        dropout=0.0,
+        mask_lambda=True,
+        stage_routing=True,
+    )
+    model = MaskedFieldModel(cfg_mask, grid).eval()
+    from beatmorph.generation.batch import FieldBatch, FieldOutput
+
+    orig_forward = model.forward_state
+
+    def _checked_forward(
+        b: FieldBatch, st: torch.Tensor, oc: torch.Tensor, *, compute_loss: bool = False
+    ) -> FieldOutput:
+        assert int(((st != 0) & oc).sum().item()) == 0
+        assert bool(oc.any())
+        return orig_forward(b, st, oc, compute_loss=compute_loss)
+
+    model.forward_state = _checked_forward  # type: ignore[method-assign]
+    cfg_s = SamplingConfig.phigros_stage(steps=4)
+    first = sample(model, batch, config=cfg_s)
+    second = sample(model, batch, config=cfg_s)
+    assert torch.equal(first.lam, second.lam)
+    assert first.cum is not None
+    assert first.cell_prob is not None
+    revealed = first.diagnostics["revealed_fraction"].tolist()
+    assert len(revealed) == 4
+    assert revealed[-1] == pytest.approx(1.0)
+    assert all(later >= earlier for earlier, later in itertools.pairwise(revealed))
+    a = integrate_grid(first.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b = integrate_cumulative(first.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a, b).max().item()) < 1e-6

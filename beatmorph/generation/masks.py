@@ -56,6 +56,8 @@ BLOCK_X: int = 32
 
 #: 诊断「抄邻居」的默认 tau 邻域半径（格）
 DEFAULT_LEAK_WINDOW: int = 1
+#: RFC-0050 R2：独立全遮盖分支 Bernoulli 概率（与窗事件数 $N$ 严格无关）
+DEFAULT_FULL_MASK_PROB: float = 0.15
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,9 +623,18 @@ def sample_cosine_occlusion_ratio(
     seed: int | None = None,
     low: float = 0.15,
     high: float = 0.95,
+    full_mask_prob: float = 0.0,
 ) -> float:
-    """MDLM 式连续余弦遮盖比例调度：u ~ U(0, 1) -> clamp(cos(pi/2 * u), low, high)。"""
+    """MDLM 式连续余弦遮盖比例调度（RFC-0043 / RFC-0050 R2）。
+
+    当 `full_mask_prob > 0` 时，独立于窗口密度以概率 `full_mask_prob` 返回 `1.0`，
+    否则按 `u ~ U(0, 1) -> clamp(cos(pi/2 * u), low, high)` 采样部分遮盖比例。
+    """
+    if not 0.0 <= full_mask_prob <= 1.0:
+        raise ValueError(f"full_mask_prob 必须在 [0, 1]，得到 {full_mask_prob!r}")
     rng = random.Random(seed)
+    if full_mask_prob > 0.0 and rng.random() < float(full_mask_prob):
+        return 1.0
     u = rng.random()
     raw = math.cos(0.5 * math.pi * u)
     return max(float(low), min(float(high), raw))
@@ -739,6 +750,102 @@ def assert_hold_pairs_not_split_sparse(
             )
 
 
+def _select_components_uniform(
+    total_slots: int,
+    multi_comps: Sequence[tuple[int, ...]],
+    *,
+    target_count: int,
+    rng: np.random.Generator,
+) -> NDArray[np.bool_]:
+    """在不相交的（单点 ∪ Hold 连通分量）集合上均匀随机抽取遮盖，并严格保 `< total_slots`。"""
+    masked = np.zeros(total_slots, dtype=np.bool_)
+    if total_slots <= 0 or target_count <= 0:
+        return masked
+    if not multi_comps:
+        take = min(max(total_slots - 1, 1), target_count)
+        masked[rng.permutation(total_slots)[:take]] = True
+        return masked
+    in_multi = np.zeros(total_slots, dtype=np.bool_)
+    for comp in multi_comps:
+        for slot in comp:
+            in_multi[slot] = True
+    singletons = np.flatnonzero(~in_multi)
+    n_single = int(singletons.size)
+    n_comp = n_single + len(multi_comps)
+    if n_comp <= 1:
+        masked[:] = True
+        return masked
+    capped_target = min(max(total_slots - 1, 1), target_count)
+    masked_count = 0
+    for cid_raw in rng.permutation(n_comp):
+        if masked_count >= capped_target:
+            break
+        cid = int(cid_raw)
+        if cid < n_single:
+            if masked_count + 1 >= total_slots and masked_count > 0:
+                continue
+            masked[singletons[cid]] = True
+            masked_count += 1
+        else:
+            comp = multi_comps[cid - n_single]
+            sz = len(comp)
+            if masked_count + sz >= total_slots and masked_count > 0:
+                continue
+            for slot in comp:
+                masked[slot] = True
+            masked_count += sz
+    return masked
+
+
+def _mcar_allow_full_mask(
+    shape: tuple[int, int, int, int, int],
+    nz_idx_i64: NDArray[np.int64],
+    *,
+    ratio: float,
+    seed: int,
+    seed_modulus: int,
+) -> NDArray[np.bool_]:
+    """RFC-0050 R2：满足 MCAR ($M \\perp\\!\\!\\perp Y$) 且 100% 闭合 Hold 配对的动态遮盖。"""
+    k_dim, t_dim, x_dim, s_dim, channels = shape
+    total_tokens = k_dim * t_dim
+    if ratio <= 0.0 or total_tokens <= 0:
+        return np.zeros((k_dim, t_dim), dtype=np.bool_)
+    if ratio >= 1.0:
+        return np.ones((k_dim, t_dim), dtype=np.bool_)
+    rng = np.random.default_rng(int(seed) % int(seed_modulus))
+    if nz_idx_i64.size == 0:
+        n_mask = min(max(total_tokens - 1, 1), max(1, round(float(ratio) * total_tokens)))
+        masked_empty = np.zeros(total_tokens, dtype=np.bool_)
+        masked_empty[rng.permutation(total_tokens)[:n_mask]] = True
+        return masked_empty.reshape(k_dim, t_dim)
+
+    cells_per_token = x_dim * s_dim * channels
+    pairs = _hold_pairs_from_sparse(shape, nz_idx_i64)
+    cross_pairs = [
+        (lt, rt) for lt, rt in pairs if (lt // cells_per_token) != (rt // cells_per_token)
+    ]
+    use_stage_slice = k_dim > 1 and t_dim >= 16 and (((int(seed) // 7) & 1) == 1)
+    if use_stage_slice:
+        tau_pairs = [
+            ((lt // cells_per_token) % t_dim, (rt // cells_per_token) % t_dim)
+            for lt, rt in cross_pairs
+        ]
+        tau_multi = [c for c in _paired_token_components(tau_pairs, 1) if len(c) >= 2]
+        if len(tau_multi) * 2 < t_dim:
+            target_t = min(max(t_dim - 1, 1), max(1, round(float(ratio) * t_dim)))
+            masked_tau = _select_components_uniform(
+                t_dim, tau_multi, target_count=target_t, rng=rng
+            )
+            if not bool(masked_tau.all()):
+                return np.broadcast_to(masked_tau.reshape(1, t_dim), (k_dim, t_dim)).copy()
+
+    token_multi = [c for c in _paired_token_components(cross_pairs, cells_per_token) if len(c) >= 2]
+    target_tok = min(max(total_tokens - 1, 1), max(1, round(float(ratio) * total_tokens)))
+    return _select_components_uniform(
+        total_tokens, token_multi, target_count=target_tok, rng=rng
+    ).reshape(k_dim, t_dim)
+
+
 def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
     shape: tuple[int, int, int, int, int],
     nz_idx: NDArray[np.int64],
@@ -753,9 +860,9 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
 ) -> tuple[NDArray[np.bool_], int, bool]:
     r"""`O(nnz + K·T)` 稀疏事件 token 遮盖（与稠密 `_window_occlusion` + `event` 逐位等价）。
 
-    `allow_full_mask=True`（RFC-0048 R3：与 $\Omega_{\text{occ}}$ 1:1 测度配对）时：
-    - 非空窗允许 `r == 1.0` 而不重掷也不退化为 `r == 0`；
-    - 空窗（`total_events == 0`）按 `ratio` 随机遮盖对应比例的 `(K, T)` token。
+    `allow_full_mask=True`（RFC-0048 R3 / RFC-0050 R2 MCAR 扩展）时：
+    - `ratio >= 1.0` 时对任意窗口（含空窗）直接返回全 `True`，使全遮盖概率与事件数 $N$ 无关；
+    - `0 < ratio < 1` 时在 Hold 连通分量 ∪ 单 token（含空白）上均匀随机抽样遮盖（50% 整舞台时间片、50% 逐 token），消除密度相关的选择性泄漏。
 
     返回 `(token_mask (K, T) bool, 尝试次数, 是否退化为 r==0)`；
     调用方将其 broadcast 至 `shape` 后与稠密参考路径 `torch.equal`。
@@ -776,22 +883,22 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
 
     total_events_f32 = float(np.sum(nz_val_i64, dtype=np.float32))
     total_events = float(nz_val_i64.sum())
+    if allow_full_mask:
+        return (
+            _mcar_allow_full_mask(
+                (k_dim, t_dim, x_dim, s_dim, channels),
+                nz_idx_i64,
+                ratio=float(ratio),
+                seed=int(seed),
+                seed_modulus=int(seed_modulus),
+            ),
+            1,
+            False,
+        )
     if ratio <= 0.0:
         return np.zeros((k_dim, t_dim), dtype=np.bool_), 1, False
     if total_events <= 0.0 or nz_idx_i64.size == 0:
-        if not allow_full_mask:
-            return np.zeros((k_dim, t_dim), dtype=np.bool_), 1, False
-        total_tokens = k_dim * t_dim
-        masked_empty = np.zeros(total_tokens, dtype=np.bool_)
-        n_mask = (
-            min(total_tokens, max(1, round(float(ratio) * total_tokens))) if total_tokens > 0 else 0
-        )
-        if n_mask > 0:
-            perm = np.random.default_rng(int(seed) % int(seed_modulus)).permutation(total_tokens)[
-                :n_mask
-            ]
-            masked_empty[perm] = True
-        return masked_empty.reshape(k_dim, t_dim), 1, False
+        return np.zeros((k_dim, t_dim), dtype=np.bool_), 1, False
 
     cells_per_token = x_dim * s_dim * channels
     pairs = _hold_pairs_from_sparse((k_dim, t_dim, x_dim, s_dim, channels), nz_idx_i64)
@@ -879,6 +986,7 @@ def mask_semantics(
 
 
 __all__ = [
+    "DEFAULT_FULL_MASK_PROB",
     "DEFAULT_LEAK_WINDOW",
     "Granularity",
     "OcclusionStats",

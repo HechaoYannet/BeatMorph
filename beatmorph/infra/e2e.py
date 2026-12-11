@@ -486,12 +486,11 @@ def _run_windows(
             spec = window_grid.spec(k)
             lam_np = to_numpy(output.lam[0])
             _accumulate_expected_events(decode_stats, lam_np, window_grid)
+            thinning_cfg = ThinningConfig.phigros_physical(seed=int(inputs.seed) + index)
             field_events, stats = (
                 decode_peaks(lam_np, window_grid, spec, config=peak)
                 if method == "peaks"
-                else decode_thinning(
-                    lam_np, window_grid, spec, config=ThinningConfig(seed=int(inputs.seed) + index)
-                )
+                else decode_thinning(lam_np, window_grid, spec, config=thinning_cfg)
             )
             _accumulate_decode_stats(decode_stats, stats)
             origin = windows.window_start_seconds(index)
@@ -521,7 +520,13 @@ def _run_windows(
                 )
                 logger.warning("e2e 中止：%s", aborted)
                 break
-            decoded, pairing = pair_events(field_events, window_grid, spec=spec)
+            decoded, pairing = pair_events(
+                field_events,
+                window_grid,
+                spec=spec,
+                hold_pair_x_tol_bins=2,
+                max_hold_beats=thinning_cfg.max_hold_beats,
+            )
             events.extend(replace(event, t_s=event.t_s + origin) for event in decoded)
             pairings.append(pairing)
             windows_done = index + 1
@@ -717,7 +722,7 @@ def generate_chart(
         raise E2EInputError(
             f"τ 轴只切出 {windows.n_windows()} 个窗口（t_bins={grid.t_bins} / t_window={cfg.data.t_window}）",
         )
-    sampling = SamplingConfig(steps=int(inputs.steps))
+    sampling = SamplingConfig.phigros_stage(steps=int(inputs.steps))
     method = str(inputs.method).lower()
     if method not in ("peaks", "thinning"):
         raise E2EInputError(f"未知解码臂 {inputs.method!r}（只支持 peaks / thinning）")
@@ -795,7 +800,7 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
     from beatmorph.generation.sampling import SamplingConfig
     from beatmorph.io.formats.rpejson import dump_rpejson
 
-    sampling_defaults = SamplingConfig()
+    sampling_defaults = SamplingConfig.phigros_stage(steps=result.steps)
     directory = Path(root) / f"{time.strftime('%Y%m%d-%H%M%S')}-step{int(step)}"
     directory.mkdir(parents=True, exist_ok=True)
     chart_path = directory / "chart.json"

@@ -18,7 +18,11 @@ from pydantic import ValidationError
 from beatmorph.core.contracts import (
     EASING_FUNCS,
     RPE_MAX_EVENT_LAYERS,
+    RPE_NOTE_HALF_WIDTH,
+    RPE_NOTE_SPRITE_WIDTH,
+    RPE_NOTE_WIDTH_RATIO_BASE,
     RPE_STAGE_HALF_WIDTH,
+    RPE_STAGE_WIDTH,
     SUBDIVISIONS_PER_BEAT,
     TAU_GRID_DT,
     Beat,
@@ -575,3 +579,9 @@ def test_father_rotation_rotates_child_translation_and_self_alpha_is_local() -> 
     # prpr: self_alpha_raw_at 只看本线（0.0），不受父线 -255 隐藏影响
     assert chart.lines[1].self_alpha_raw_at(1.0) == pytest.approx(0.0)
     assert chart.lines[0].self_alpha_raw_at(1.0) == pytest.approx(-255.0)
+
+
+def test_note_sprite_width_is_derived_from_stage_width() -> None:
+    """音符贴图全宽与半宽必须严格由 `RPE_NOTE_WIDTH_RATIO_BASE` 与 `RPE_STAGE_WIDTH` 派生。"""
+    assert pytest.approx(RPE_NOTE_WIDTH_RATIO_BASE * RPE_STAGE_WIDTH) == RPE_NOTE_SPRITE_WIDTH
+    assert pytest.approx(2.0 * RPE_NOTE_HALF_WIDTH) == RPE_NOTE_SPRITE_WIDTH

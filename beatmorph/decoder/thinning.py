@@ -26,6 +26,8 @@
 
 from __future__ import annotations
 
+import math
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final, Literal
@@ -34,18 +36,24 @@ import numpy as np
 
 from beatmorph.core.contracts.field import ChartFieldSpec
 from beatmorph.core.contracts.phigros import (
+    RPE_NOTE_HALF_WIDTH,
+    RPE_NOTE_SPRITE_WIDTH,
     SUBDIVISIONS_PER_BEAT,
     TAU_GRID_DT,
+    NoteType,
     side_from_index,
+    side_index,
 )
 from beatmorph.decoder.events import FieldEvent
 from beatmorph.decoder.fieldops import (
     FloatArray,
     assert_field_shape,
+    cell_volumes,
     tau_rate_per_beat,
     to_numpy,
 )
 from beatmorph.field.grid import TAU_INDEX_EPS, FieldGrid
+from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
 
 #: 区间强度函数：接受 τ 数组、返回同形强度数组（向量化）。
 IntensityFn = Callable[[FloatArray], FloatArray]
@@ -53,9 +61,15 @@ IntensityFn = Callable[[FloatArray], FloatArray]
 MarkMode = Literal["joint", "factorized"]
 #: 上界失效时的策略：报错（默认）或抬高端点重采样（plan §4.2-2）。
 BoundPolicy = Literal["raise", "resample"]
+#: 单格事件数抽样口径："poisson"（经典泊松 PPP）/ "sub_poisson"（最小方差无偏计数）。
+CountMode = Literal["poisson", "sub_poisson"]
 
 #: 上界校验的**相对**容差：抵消浮点噪声，不是物理常量。
 BOUND_REL_TOL: Final[float] = 1e-9
+#: 物理可行 Hold 的默认最大跨度（拍；真实语料 98.37% <= 4 拍 = 192 格）。
+DEFAULT_MAX_HOLD_BEATS: Final[float] = 4.0
+#: 单峰侧翼抑制后，剩余空间质量低于该比例时按残余比例执行 Ogata 自抑制拒绝。
+DEFAULT_FLANK_MIN_SHARE: Final[float] = 0.15
 
 
 class ThinningBoundError(RuntimeError):
@@ -86,6 +100,11 @@ class ThinningConfig:
         seed: 随机种子（固定后可复现）。
         bound_policy: 上界失效时的策略（"raise" 默认 / "resample"）。
         max_restarts: `bound_policy="resample"` 时允许的重采样次数。
+        count_mode: 事件计数抽样口径（"poisson" / "sub_poisson" 最小方差无偏）。
+        refrac_width: 同拍硬核排斥半径（RPE 单位，<=0 关闭；物理推荐 `RPE_NOTE_SPRITE_WIDTH`）。
+        flank_min_share: 硬核屏蔽后剩余质量低于该比例时启用侧翼拒绝守卫。
+        coupled_holds: True 时仅抽样 4 音符起点通道并沿纤维后向解析 `HOLD_END`。
+        max_hold_beats: 纤维耦合 Hold 的最大检索拍长（>0）。
     """
 
     safety: float = 1.0
@@ -94,6 +113,11 @@ class ThinningConfig:
     seed: int = 0
     bound_policy: BoundPolicy = "raise"
     max_restarts: int = 4
+    count_mode: CountMode = "poisson"
+    refrac_width: float = 0.0
+    flank_min_share: float = DEFAULT_FLANK_MIN_SHARE
+    coupled_holds: bool = False
+    max_hold_beats: float = DEFAULT_MAX_HOLD_BEATS
 
     def __post_init__(self) -> None:
         if self.safety < 1.0:
@@ -105,6 +129,24 @@ class ThinningConfig:
             raise ValueError(f"block_beats 必须为正，得到 {self.block_beats!r}")
         if self.max_restarts < 0:
             raise ValueError("max_restarts 必须 >= 0")
+        if self.count_mode not in ("poisson", "sub_poisson"):
+            raise ValueError(f"未知的 count_mode：{self.count_mode!r}")
+        if self.refrac_width < 0.0:
+            raise ValueError(f"refrac_width 必须 >= 0，得到 {self.refrac_width!r}")
+        if not 0.0 <= self.flank_min_share <= 1.0:
+            raise ValueError(f"flank_min_share 必须落在 [0, 1]，得到 {self.flank_min_share!r}")
+        if self.max_hold_beats <= 0.0:
+            raise ValueError(f"max_hold_beats 必须 > 0，得到 {self.max_hold_beats!r}")
+
+    @classmethod
+    def phigros_physical(cls, *, seed: int = 0) -> ThinningConfig:
+        """Phigros 物理可玩解码配置：亚泊松无偏计数 + 贴图硬核排斥 + 纤维耦合 Hold。"""
+        return cls(
+            seed=seed,
+            count_mode="sub_poisson",
+            refrac_width=RPE_NOTE_SPRITE_WIDTH,
+            coupled_holds=True,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +300,269 @@ def sample_mark(
     raise ValueError(f"未知的 mark_mode：{mode!r}")
 
 
+def _apply_hardcore_inhibition(
+    slab: FloatArray,
+    *,
+    x_bin: int,
+    side_ch: int,
+    orig_channel: int,
+    active_channels: tuple[int, ...],
+    sub_of_channel: dict[int, int],
+    refrac_bins: int,
+    x_bins: int,
+) -> None:
+    """在 `(X, S, C_active)` 上施加音符贴图硬核排斥，并豁免合法的精确同坐标复合叠键。"""
+    lo = max(0, x_bin - refrac_bins)
+    hi = min(x_bins, x_bin + refrac_bins + 1)
+    if orig_channel == HOLD_END_CHANNEL:
+        slab[lo:hi, side_ch, sub_of_channel[orig_channel]] = 0.0
+        return
+    saved_here = slab[x_bin, side_ch, :].copy()
+    for c_sub, ch_id in enumerate(active_channels):
+        if ch_id != HOLD_END_CHANNEL:
+            slab[lo:hi, :, c_sub] = 0.0
+    tap_c = int(CHANNEL_INDEX[NoteType.TAP])
+    drag_c = int(CHANNEL_INDEX[NoteType.DRAG])
+    flick_c = int(CHANNEL_INDEX[NoteType.FLICK])
+    if orig_channel == tap_c:
+        for partner in (drag_c, flick_c):
+            if partner in sub_of_channel:
+                p_sub = sub_of_channel[partner]
+                slab[x_bin, side_ch, p_sub] = saved_here[p_sub]
+    elif orig_channel in (drag_c, flick_c) and tap_c in sub_of_channel:
+        t_sub = sub_of_channel[tap_c]
+        slab[x_bin, side_ch, t_sub] = saved_here[t_sub]
+
+
+def _draw_bin_taus_poisson(
+    line_rate: FloatArray,
+    *,
+    grid: FieldGrid,
+    cells: int,
+    settings: ThinningConfig,
+    rng: np.random.Generator,
+) -> tuple[dict[int, list[float]], int, int]:
+    """经典分块泊松 thinning 产出逐 τ 格事件时刻列表，并累计候选/重采样计数。"""
+    d_tau = grid.d_tau
+    intensity = _step_intensity(line_rate, d_tau, grid.t_bins)
+    by_bin: dict[int, list[float]] = defaultdict(list)
+    n_candidates = 0
+    n_restarts = 0
+    for start in range(0, grid.t_bins, cells):
+        stop = min(grid.t_bins, start + cells)
+        bound = float(np.max(line_rate[start:stop])) * settings.safety
+        if bound <= 0.0:
+            continue
+        result = ogata_thinning(
+            intensity,
+            float(start) * d_tau,
+            float(stop) * d_tau,
+            upper_bound=bound,
+            rng=rng,
+            bound_policy=settings.bound_policy,
+            max_restarts=settings.max_restarts,
+        )
+        n_candidates += result.n_candidates
+        n_restarts += result.n_restarts
+        for tau in result.times:
+            cell = int(np.floor(float(tau) / d_tau + TAU_INDEX_EPS))
+            cell = min(max(cell, 0), grid.t_bins - 1)
+            by_bin[cell].append(float(tau))
+    return by_bin, n_candidates, n_restarts
+
+
+def _resolve_coupled_hold_ends(
+    *,
+    line_id: int,
+    line_sampled: list[tuple[int, FieldEvent]],
+    values: FloatArray,
+    vols: FloatArray,
+    grid: FieldGrid,
+    spec: ChartFieldSpec,
+    hold_fiber_tol_bins: int,
+    max_hold_bins: int,
+    rng: np.random.Generator,
+) -> list[FieldEvent]:
+    """为同一条判定线已抽中的 HOLD 起点，沿 `(line_id, x±tol, side)` 纤维后向解析 HOLD_END。"""
+    hold_c = int(CHANNEL_INDEX[NoteType.HOLD])
+    d_tau = grid.d_tau
+    resolved: list[FieldEvent] = []
+    for t_idx, ev in line_sampled:
+        if ev.channel != hold_c:
+            continue
+        sb = side_index(ev.side)
+        t_hi = min(grid.t_bins, t_idx + max_hold_bins + 1)
+        for t_next, ev_next in line_sampled:
+            if (
+                t_next > t_idx
+                and ev_next.side == ev.side
+                and abs(ev_next.x_bin - ev.x_bin) <= hold_fiber_tol_bins
+            ):
+                t_hi = min(t_hi, t_next)
+                break
+        if t_hi <= t_idx + 1:
+            if t_idx + 1 >= grid.t_bins:
+                continue
+            t_hi = min(grid.t_bins, t_idx + 2)
+        lo_x = max(0, ev.x_bin - hold_fiber_tol_bins)
+        hi_x = min(spec.x_bins, ev.x_bin + hold_fiber_tol_bins + 1)
+        he_slice = np.asarray(
+            values[line_id, t_idx + 1 : t_hi, lo_x:hi_x, sb, HOLD_END_CHANNEL],
+            dtype=np.float64,
+        )
+        he_weights = he_slice.sum(axis=1) * vols[t_idx + 1 : t_hi]
+        w_sum = float(he_weights.sum())
+        if w_sum > 0.0:
+            dt_offset = int(rng.choice(he_weights.size, p=he_weights / w_sum)) + 1
+            t_end_idx = t_idx + dt_offset
+            resolved.append(
+                FieldEvent(
+                    line_id=line_id,
+                    tau=(float(t_end_idx) + 0.5) * d_tau,
+                    x_bin=ev.x_bin,
+                    side=ev.side,
+                    channel=HOLD_END_CHANNEL,
+                    confidence=ev.confidence,
+                ),
+            )
+    return resolved
+
+
+def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
+    values: FloatArray,
+    grid: FieldGrid,
+    spec: ChartFieldSpec,
+    settings: ThinningConfig,
+) -> tuple[list[FieldEvent], dict[str, float]]:
+    """物理增强路径：支持 sub-Poisson 无偏计数、硬核排斥抑制与纤维耦合 Hold 终点。"""
+    cells = block_cells(settings, grid)
+    d_tau = grid.d_tau
+    vols = cell_volumes(grid)
+    rng = np.random.default_rng(settings.seed)
+    refrac_bins = (
+        max(0, math.ceil(settings.refrac_width / spec.dx) - 1) if settings.refrac_width > 0.0 else 0
+    )
+    hold_fiber_tol_bins = max(1, round(RPE_NOTE_HALF_WIDTH / spec.dx))
+    max_hold_bins = min(grid.t_bins, max(1, round(settings.max_hold_beats / d_tau)))
+
+    n_channels = values.shape[-1]
+    active_channels = tuple(
+        ch for ch in range(n_channels) if not (settings.coupled_holds and ch == HOLD_END_CHANNEL)
+    )
+    sub_of_channel = {ch: idx for idx, ch in enumerate(active_channels)}
+
+    events: list[FieldEvent] = []
+    n_candidates = 0
+    n_restarts = 0
+    n_empty_lines = 0
+    n_flank_rejected = 0
+
+    for line_id in range(values.shape[0]):
+        active_lam = np.asarray(values[line_id][..., list(active_channels)], dtype=np.float64)
+        tok_expected = active_lam.sum(axis=(1, 2, 3)) * vols
+        if float(tok_expected.sum()) <= 0.0:
+            n_empty_lines += 1
+            continue
+
+        if settings.count_mode == "sub_poisson":
+            by_bin: dict[int, list[float]] = {}
+            for t_idx in np.flatnonzero(tok_expected > 0.0).tolist():
+                lam_tok = float(tok_expected[t_idx])
+                base_n = int(math.floor(lam_tok))
+                n_draw = base_n + (1 if rng.random() < (lam_tok - base_n) else 0)
+                n_candidates += n_draw
+                if n_draw > 0:
+                    by_bin[int(t_idx)] = [(float(t_idx) + 0.5) * d_tau] * n_draw
+        else:
+            line_rate = np.asarray(tok_expected / d_tau, dtype=np.float64)
+            by_bin, cand_line, restart_line = _draw_bin_taus_poisson(
+                line_rate,
+                grid=grid,
+                cells=cells,
+                settings=settings,
+                rng=rng,
+            )
+            n_candidates += cand_line
+            n_restarts += restart_line
+
+        line_sampled: list[tuple[int, FieldEvent]] = []
+        for t_idx in sorted(by_bin):
+            slab_cur = active_lam[t_idx].copy()
+            m0 = float(slab_cur.sum())
+            if m0 <= 0.0:
+                continue
+            conf = float(tok_expected[t_idx] / d_tau)
+            for draw_i, tau_val in enumerate(by_bin[t_idx]):
+                m_rem = float(slab_cur.sum())
+                if m_rem <= 0.0:
+                    break
+                if (
+                    refrac_bins > 0
+                    and draw_i >= 1
+                    and (m_rem / m0) < settings.flank_min_share
+                    and rng.random() >= (m_rem / m0)
+                ):
+                    n_flank_rejected += 1
+                    break
+                xb, sb, c_sub = sample_mark(slab_cur, rng, mode=settings.mark_mode)
+                cb = active_channels[c_sub]
+                ev = FieldEvent(
+                    line_id=line_id,
+                    tau=tau_val,
+                    x_bin=xb,
+                    side=side_from_index(sb),
+                    channel=cb,
+                    confidence=conf,
+                )
+                line_sampled.append((t_idx, ev))
+                if refrac_bins > 0:
+                    _apply_hardcore_inhibition(
+                        slab_cur,
+                        x_bin=xb,
+                        side_ch=sb,
+                        orig_channel=cb,
+                        active_channels=active_channels,
+                        sub_of_channel=sub_of_channel,
+                        refrac_bins=refrac_bins,
+                        x_bins=spec.x_bins,
+                    )
+
+        events.extend(ev for _t, ev in line_sampled)
+        if settings.coupled_holds:
+            events.extend(
+                _resolve_coupled_hold_ends(
+                    line_id=line_id,
+                    line_sampled=line_sampled,
+                    values=values,
+                    vols=vols,
+                    grid=grid,
+                    spec=spec,
+                    hold_fiber_tol_bins=hold_fiber_tol_bins,
+                    max_hold_bins=max_hold_bins,
+                    rng=rng,
+                ),
+            )
+
+    events.sort(
+        key=lambda event: (event.line_id, event.tau, event.x_bin, int(event.side), event.channel),
+    )
+    stats = {
+        "d2_seed": float(settings.seed),
+        "d2_safety": float(settings.safety),
+        "d2_block_cells": float(cells),
+        "d2_mark_mode_joint": 1.0 if settings.mark_mode == "joint" else 0.0,
+        "d2_sub_poisson": 1.0 if settings.count_mode == "sub_poisson" else 0.0,
+        "d2_refrac_bins": float(refrac_bins),
+        "d2_coupled_holds": 1.0 if settings.coupled_holds else 0.0,
+        "d2_n_flank_rejected": float(n_flank_rejected),
+        "d2_n_candidates": float(n_candidates),
+        "d2_n_events": float(len(events)),
+        "d2_n_restarts": float(n_restarts),
+        "d2_n_empty_lines": float(n_empty_lines),
+    }
+    return events, stats
+
+
 def decode_thinning(
     lam: object,
     grid: FieldGrid,
@@ -273,6 +578,13 @@ def decode_thinning(
         raise ValueError("decode_thinning 需要已绑定时间轴的网格（t_bins > 0）")
     grid.assert_grid()
     spec.assert_grid()
+
+    if (
+        settings.count_mode == "sub_poisson"
+        or settings.refrac_width > 0.0
+        or settings.coupled_holds
+    ):
+        return _decode_thinning_physical(values, grid, spec, settings)
 
     rates = tau_rate_per_beat(values, grid)
     cells = block_cells(settings, grid)
@@ -342,7 +654,10 @@ def decode_thinning(
 
 __all__ = [
     "BOUND_REL_TOL",
+    "DEFAULT_FLANK_MIN_SHARE",
+    "DEFAULT_MAX_HOLD_BEATS",
     "BoundPolicy",
+    "CountMode",
     "IntensityFn",
     "MarkMode",
     "ThinningBoundError",

@@ -102,6 +102,9 @@ RESUME_IGNORED_KEYS: tuple[str, ...] = (
     "data.window_cache_standalone",
     "data.window_cache_audio_encoding",
     "run.max_wall_hours",
+    # 显存护栏仅依赖宿主机硬件与驱动（8 GB Windows WDDM vs 55 GB AMD Linux），不改梯度或样本序列。
+    "optim.vram_hygiene_gib",
+    "optim.max_vram_fraction",
 )
 
 

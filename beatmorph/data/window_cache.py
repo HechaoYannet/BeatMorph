@@ -739,14 +739,54 @@ class WindowCacheReader:
         self._split = split
         self._shard_cache = max(1, int(shard_cache))
         self._shards: OrderedDict[int, _Shard] = OrderedDict()
+        self._chart_onsets: dict[int, tuple[int, int, int, int]] | None = None
 
     def __getstate__(self) -> dict[str, Any]:
-        """spawn worker 时剥掉 mmap shard LRU，避免跨进程序列化 memmap 句柄。"""
-        return {k: v for k, v in self.__dict__.items() if k != "_shards"}
+        """spawn worker 时剥掉 mmap shard LRU 与惰性汇总表，避免跨进程序列化 memmap 句柄。"""
+        return {k: v for k, v in self.__dict__.items() if k not in ("_shards", "_chart_onsets")}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._shards = OrderedDict()
+        self._chart_onsets = None
+
+    def _ensure_chart_onsets(self) -> dict[int, tuple[int, int, int, int]]:
+        """一次性扫描分片稀疏计数，按 `row_index` 聚合整谱 4 类起手音符总数（零缓存重构建）。"""
+        if self._chart_onsets is not None:
+            return self._chart_onsets
+        from beatmorph.data.dataset import ONSET_STYLE_CHANNELS
+
+        n_rows = max(1, len(self._rows))
+        totals = np.zeros((n_rows, int(self._index.channels)), dtype=np.int64)
+        channels = int(self._index.channels)
+        for shard_id in range(self._index.n_shards):
+            shard = self._shard(shard_id)
+            row_ids = np.asarray(shard.meta[:, 6], dtype=np.int64)
+            ptr = np.asarray(shard.counts_ptr, dtype=np.int64)
+            lengths = np.diff(ptr)
+            n_entries = int(lengths.sum())
+            if n_entries <= 0:
+                continue
+            ev_rows = np.repeat(row_ids, lengths)
+            ev_chans = np.asarray(shard.counts_idx[:n_entries], dtype=np.int64) % channels
+            ev_vals = np.asarray(shard.counts_val[:n_entries], dtype=np.int64)
+            valid = (ev_rows >= 0) & (ev_rows < n_rows)
+            if not bool(valid.all()):
+                ev_rows = ev_rows[valid]
+                ev_chans = ev_chans[valid]
+                ev_vals = ev_vals[valid]
+            np.add.at(totals, (ev_rows, ev_chans), ev_vals)
+        mapping: dict[int, tuple[int, int, int, int]] = {}
+        c0, c1, c2, c3 = ONSET_STYLE_CHANNELS
+        for r_idx in range(len(self._rows)):
+            mapping[r_idx] = (
+                int(totals[r_idx, c0]),
+                int(totals[r_idx, c1]),
+                int(totals[r_idx, c2]),
+                int(totals[r_idx, c3]),
+            )
+        self._chart_onsets = mapping
+        return mapping
 
     def __len__(self) -> int:
         return self._index.n_windows
@@ -771,8 +811,10 @@ class WindowCacheReader:
             _OCCLUSION_SEED_STEP,
             _SEED_MODULUS,
             MAX_OCCLUSION_SEED_ATTEMPTS,
+            ONSET_STYLE_CHANNELS,
             PairSample,
             _window_seed,
+            compute_smoothed_style_ratios,
             line_slot_permutation,
         )
         from beatmorph.generation.masks import (
@@ -869,6 +911,17 @@ class WindowCacheReader:
         diff_val = float(meta[3])
         if diff_val <= 0.0:
             diff_val = 1.0
+        chans_slice = (
+            nz_idx % int(self._index.channels) if nz_idx.size > 0 else np.zeros(0, dtype=np.int64)
+        )
+        win_onsets = (
+            int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[0]].sum()) if nz_idx.size > 0 else 0,
+            int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[1]].sum()) if nz_idx.size > 0 else 0,
+            int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[2]].sum()) if nz_idx.size > 0 else 0,
+            int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[3]].sum()) if nz_idx.size > 0 else 0,
+        )
+        chart_onsets = self._ensure_chart_onsets().get(row_index, (0, 0, 0, 0))
+        style_ratios = compute_smoothed_style_ratios(chart_onsets, win_onsets)
         return PairSample(
             audio_emb=torch.as_tensor(audio, dtype=torch.float32),
             frame_rate=MERT_FRAME_RATE_HZ,
@@ -899,6 +952,7 @@ class WindowCacheReader:
             audio_padded_frames=int(meta[5]),
             valid_domain_mask=valid_domain_mask,
             tau_start_bins=int(meta[8]),
+            style_ratios=style_ratios,
         )
 
     # ── 廉价读数（**不物化稠密数组、不读音频**）──────────────────

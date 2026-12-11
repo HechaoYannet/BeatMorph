@@ -165,6 +165,7 @@ logger = get_logger(__name__)
 Dynamic = Any
 
 __all__ = [
+    "ONSET_STYLE_CHANNELS",
     "ChartPairDataset",
     "DatasetConfig",
     "DatasetIndexStats",
@@ -173,6 +174,7 @@ __all__ = [
     "PairSample",
     "SongWindows",
     "collate_field_batch",
+    "compute_smoothed_style_ratios",
     "line_slot_permutation",
     "load_pairs",
 ]
@@ -211,6 +213,29 @@ MAX_OCCLUSION_SEED_ATTEMPTS: int = 8
 _OCCLUSION_SEED_STEP: int = 0x9E3779B1
 #: 种子取模（`np.random.default_rng` 接受任意非负整数，这里统一到 32 位便于留痕）。
 _SEED_MODULUS: int = 1 << 32
+
+
+#: 可控风格比例的四维起手通道顺序 `(tap, drag, hold, flick)`（RFC-0051 R3）。
+ONSET_STYLE_CHANNELS: tuple[int, int, int, int] = (
+    int(CHANNEL_INDEX[NoteType.TAP]),
+    int(CHANNEL_INDEX[NoteType.DRAG]),
+    int(CHANNEL_INDEX[NoteType.HOLD]),
+    int(CHANNEL_INDEX[NoteType.FLICK]),
+)
+
+
+def compute_smoothed_style_ratios(
+    chart_onsets: tuple[int, int, int, int],
+    window_onsets: tuple[int, int, int, int],
+) -> Tensor:
+    """整谱 Leave-One-Window-Out 对称拉普拉斯平滑四维起手键型比例 `(tap, drag, hold, flick)`。"""
+    remaining = [
+        max(0, int(c_tot) - int(w_tot))
+        for c_tot, w_tot in zip(chart_onsets, window_onsets, strict=True)
+    ]
+    n_classes = len(ONSET_STYLE_CHANNELS)
+    denom = float(sum(remaining)) + float(n_classes)
+    return torch.tensor([(float(val) + 1.0) / denom for val in remaining], dtype=torch.float32)
 
 
 def _window_seed(seed: int, row_index: int, window_index: int) -> int:
@@ -653,6 +678,7 @@ class PairSample:
     audio_padded_frames: int = 0
     valid_domain_mask: Tensor | None = None
     tau_start_bins: int = 0
+    style_ratios: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1060,6 +1086,9 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         #: 每行被摘掉的**不可计分** note 数（`scorable_target=True` 时的台账）。
         #: 幂等赋值：`_chart_for` 关掉 LRU 时会被重复调用，累加会翻倍。
         self._dropped_non_scorable: dict[int, int] = {}
+        #: 每张谱面全部规划窗口的四类起手事件总数（RFC-0051 R3 整谱 Leave-One-Window-Out 风格统计用）。
+        self._row_onset_totals: dict[int, tuple[int, int, int, int]] = {}
+        self._entries_by_row: dict[int, list[_WindowEntry]] | None = None
 
     #: 交给 DataLoader worker 时**不**序列化的派生 / 进程内状态（各 worker 自己按需重建）。
     #:
@@ -1077,6 +1106,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         "_plan_from_cache",
         "_no_context_fallbacks",
         "_dropped_non_scorable",
+        "_row_onset_totals",
+        "_entries_by_row",
     )
 
     def __getstate__(self) -> dict[str, Any]:
@@ -1103,6 +1134,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         # ⚠️ 剥掉的属性必须在 worker 侧**重新建出**：少一个就会在 _apply_scorable_target 里
         # 变成 AttributeError（本轮实测：DataLoader 一开就崩，而单进程路径完全正常）。
         self._dropped_non_scorable = {}
+        self._row_onset_totals = {}
+        self._entries_by_row = None
 
     # ── 只读诊断 ────────────────────────────────────────────────
     def rows(self) -> list[PairRow]:
@@ -1693,6 +1726,43 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         embedding, _meta = load_feature_cache(npz_path, meta_path)
         return embedding, int(embedding.shape[0])
 
+    def _chart_onsets_for_row(
+        self,
+        row_index: int,
+        chart: PhigrosChart,
+        grid: FieldGrid,
+    ) -> tuple[int, int, int, int]:
+        """统计 `row_index` 对应谱面在全部已规划窗口内的 4 类起手事件总数（与缓存路径逐位一致）。"""
+        cached = self._row_onset_totals.get(row_index)
+        if cached is not None:
+            return cached
+        if self._entries_by_row is None:
+            grouped: dict[int, list[_WindowEntry]] = {}
+            for plan_entry in self._ensure_plan().entries:
+                grouped.setdefault(plan_entry.row_index, []).append(plan_entry)
+            self._entries_by_row = grouped
+        totals = [0, 0, 0, 0]
+        for plan_entry in self._entries_by_row.get(row_index, ()):
+            w_grid = _window_grid(
+                self.config.x_bins,
+                self.config.t_window,
+                grid.bpm_points,
+                plan_entry.tau_start_bins * TAU_GRID_DT,
+            )
+            w_chart = _window_subchart(
+                chart,
+                grid,
+                plan_entry.tau_start_bins,
+                self.config.t_window,
+                bpm_points=w_grid.bpm_points,
+            )
+            per_ch = build_target(w_chart, w_grid).meta.per_channel
+            for idx_c, ch_id in enumerate(ONSET_STYLE_CHANNELS):
+                totals[idx_c] += int(per_ch[ch_id])
+        result = (totals[0], totals[1], totals[2], totals[3])
+        self._row_onset_totals[row_index] = result
+        return result
+
     def _build_sample(self, row: PairRow, entry: _WindowEntry, *, row_index: int) -> PairSample:
         """构建一个窗口样本（纯函数式：全部输入来自 config / 行 / 索引项）。
 
@@ -1787,6 +1857,14 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                 padded,
                 int(audio.shape[0]),
             )
+        win_onsets = (
+            int(target.meta.per_channel[ONSET_STYLE_CHANNELS[0]]),
+            int(target.meta.per_channel[ONSET_STYLE_CHANNELS[1]]),
+            int(target.meta.per_channel[ONSET_STYLE_CHANNELS[2]]),
+            int(target.meta.per_channel[ONSET_STYLE_CHANNELS[3]]),
+        )
+        chart_onsets = self._chart_onsets_for_row(entry.row_index, chart, grid)
+        style_ratios = compute_smoothed_style_ratios(chart_onsets, win_onsets)
         sample = PairSample(
             audio_emb=torch.as_tensor(audio, dtype=torch.float32),
             frame_rate=MERT_FRAME_RATE_HZ,
@@ -1808,6 +1886,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             audio_padded_frames=padded,
             valid_domain_mask=valid_domain_mask,
             tau_start_bins=start,
+            style_ratios=style_ratios,
         )
         return _permute_sample_lines(
             sample,
@@ -2182,6 +2261,20 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
                 valid_domain_mask[position, :k] = True
             else:
                 valid_domain_mask[position, :k] = sample.valid_domain_mask.to(dtype=torch.bool)
+    has_style_ratios = any(sample.style_ratios is not None for sample in samples)
+    if has_style_ratios and not all(sample.style_ratios is not None for sample in samples):
+        raise ValueError("批内样本 style_ratios 存在性不一致")
+    style_ratios = (
+        torch.stack(
+            [
+                sample.style_ratios.to(dtype=torch.float32)  # type: ignore[union-attr]
+                for sample in samples
+            ],
+            dim=0,
+        )
+        if has_style_ratios
+        else None
+    )
     batch = FieldBatch(
         audio_emb=audio,
         frame_rate=frame_rate,
@@ -2193,6 +2286,7 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         occlusion=occlusion,
         valid_domain_mask=valid_domain_mask,
         tau_start_bins=tau_start_bins,
+        style_ratios=style_ratios,
     )
     batch.assert_shapes()
     return batch
@@ -2277,6 +2371,7 @@ class SongWindows:
     t_window: int
     world_space: bool = False
     offset_s: float = 0.0
+    style_ratios: tuple[float, float, float, float] | None = None
 
     def n_lines(self) -> int:
         """K：判定线条数（模板谱面给出；R3 不生成线）。"""
@@ -2337,6 +2432,11 @@ class SongWindows:
             difficulty=torch.tensor([float(self.difficulty)], dtype=torch.float32),
             grid=grid,
             tau_start_bins=torch.tensor([start], dtype=torch.int64),
+            style_ratios=(
+                None
+                if self.style_ratios is None
+                else torch.tensor([list(self.style_ratios)], dtype=torch.float32)
+            ),
         )
         batch.assert_shapes()
         return batch

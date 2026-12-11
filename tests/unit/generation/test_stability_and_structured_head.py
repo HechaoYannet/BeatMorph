@@ -170,7 +170,9 @@ def test_phigros_masked_yaml_warmup_and_decoupled_wd() -> None:
     assert cfg.model.head_tau_bias is True
     assert cfg.data.occlusion_schedule == "cosine"
     assert cfg.optim.loss_reduction == "measure"
-    assert cfg.optim.warmup_steps == 1500
+    assert cfg.optim.warmup_steps == 1000
+    assert cfg.optim.batch_size == 4
+    assert cfg.optim.grad_accum_steps == 4
     assert cfg.optim.lr_schedule == "cosine"
     assert cfg.optim.decouple_norm_wd is True
 

@@ -147,6 +147,8 @@ SCALAR_TAGS: Mapping[str, str] = {
     "val_r0_share": "val/r0_share",
     "val_nll_shuffled": "val/nll_shuffled",
     "val_nll_shuffled_delta": "val/nll_shuffled_delta",
+    "val_nll_oracle_style": "val/nll_oracle_style",
+    "val_nll_oracle_style_delta": "val/nll_oracle_style_delta",
     "val_nll_full_event": "val/nll_full_event",
     # ── 条件干预三元组（plan 07 §9-46 ③：唯一能回答「音频条件有没有被用上」的手段）──
     "cond_audio_zero_delta": "cond/audio_zero_delta",
@@ -615,26 +617,45 @@ def evaluate_val(
     model.eval()
     try:
         with torch.no_grad():
+            from dataclasses import replace
+
             for raw in val_source.batches():
                 batch = raw.to(device)
+                # RFC-0051 R3 盲评纪律：主指标 val/ratio 与所有对照臂一律在 style_ratios=None 下评估
+                blind_batch = (
+                    batch if batch.style_ratios is None else replace(batch, style_ratios=None)
+                )
                 with autocast_context(precision, device):
-                    output = model(batch, compute_loss=False)
-                readout = masked_readout(batch, output.lam, reweight=reweight, subdomain=use_sub)
+                    output = model(blind_batch, compute_loss=False)
+                readout = masked_readout(
+                    blind_batch, output.lam, reweight=reweight, subdomain=use_sub
+                )
                 shuffled_nll: float | None = None
-                if batch.counts is not None and batch.occlusion is not None:
+                if blind_batch.counts is not None and blind_batch.occlusion is not None:
                     # RFC-0037 R5：线内置换（每线事件数不变；旧全局置换的 nuisance 见 RFC-0036 §2.5）。
                     shuffled = shuffle_counts_within_line(
-                        batch, seed=int(seed) + VAL_SHUFFLE_SEED_OFFSET
+                        blind_batch, seed=int(seed) + VAL_SHUFFLE_SEED_OFFSET
                     )
                     with autocast_context(precision, device):
                         shuffled_output = model(shuffled, compute_loss=False)
                     shuffled_nll = masked_nll(
                         shuffled, shuffled_output.lam, reweight=reweight, subdomain=use_sub
                     )
+                oracle_style_nll: float | None = None
+                if (
+                    contrast
+                    and batch.style_ratios is not None
+                    and bool(getattr(getattr(model, "config", None), "style_conditioning", False))
+                ):
+                    with autocast_context(precision, device):
+                        oracle_output = model(batch, compute_loss=False)
+                    oracle_style_nll = masked_nll(
+                        batch, oracle_output.lam, reweight=reweight, subdomain=use_sub
+                    )
                 contrasts: dict[str, float] | None = None
                 if contrast:
                     contrasts = {}
-                    for name, perturbed in condition_contrasts(batch, seed=int(seed)):
+                    for name, perturbed in condition_contrasts(blind_batch, seed=int(seed)):
                         with autocast_context(precision, device):
                             perturbed_output = model(perturbed, compute_loss=False)
                         contrasts[name] = masked_nll(
@@ -643,12 +664,11 @@ def evaluate_val(
                 full_lam = output.lam
                 if (
                     bool(getattr(getattr(model, "config", None), "mask_lambda", False))
-                    and batch.occlusion is not None
+                    and blind_batch.occlusion is not None
                 ):
-                    from dataclasses import replace
-
                     all_occluded = replace(
-                        batch, occlusion=torch.ones_like(batch.occlusion, dtype=torch.bool)
+                        blind_batch,
+                        occlusion=torch.ones_like(blind_batch.occlusion, dtype=torch.bool),
                     )
                     with autocast_context(precision, device):
                         full_output = model(all_occluded, compute_loss=False)
@@ -656,7 +676,8 @@ def evaluate_val(
                 accumulator.add(
                     readout,
                     nll_shuffled=shuffled_nll,
-                    nll_full_event=full_event_nll(batch, full_lam),
+                    nll_oracle_style=oracle_style_nll,
+                    nll_full_event=full_event_nll(blind_batch, full_lam),
                     contrasts=contrasts,
                 )
     finally:
@@ -687,6 +708,7 @@ def build_gate_inputs(
     seed = cfg.optim.seed if seed is None else seed
     gates = cfg.gates
     target_device = None if device is None else torch.device(device)
+    apply_vram_fraction_limit(cfg.optim.max_vram_fraction, target_device)
 
     def to_device(batch: FieldBatch) -> FieldBatch:
         return batch if target_device is None else batch.to(target_device)
@@ -933,6 +955,20 @@ def maintain_vram_hygiene(threshold_gib: float) -> bool:
         torch.cuda.empty_cache()
         return True
     return False
+
+
+def apply_vram_fraction_limit(
+    max_fraction: float | None,
+    device: torch.device | None,
+) -> bool:
+    """对 CUDA 设备设置单进程物理显存占比硬上限，防止 Windows WDDM 滑入共享内存触发 TDR。"""
+    if max_fraction is None or device is None or device.type != "cuda":
+        return False
+    if not torch.cuda.is_available():
+        return False
+    device_index = torch.cuda.current_device() if device.index is None else int(device.index)
+    torch.cuda.set_per_process_memory_fraction(float(max_fraction), device_index)
+    return True
 
 
 def _append_history(path: Path, rows: Sequence[Mapping[str, float]]) -> None:
@@ -1360,6 +1396,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     report.data_source = source.describe()
     first_batch = source.batch(masked=True)
     target_device = torch.device(device)
+    apply_vram_fraction_limit(cfg.optim.max_vram_fraction, target_device)
     # 注意：--device cuda 必须同时搬批次（plan 07 §9-22）；只搬模型会让训练路径直接失败。
     model = model_from_config(cfg, first_batch.grid, seed=cfg.optim.seed).to(target_device)
     if bool(cfg.optim.train_head_only):

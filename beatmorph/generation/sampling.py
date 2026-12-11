@@ -80,6 +80,7 @@ class SamplingConfig:
         salience_window: 峰值显著性的邻域半径（tau/x 格）。
         seed: `state_fill="marginal_counts"` 使用的确定性局部随机数种子。
         onset_logit_bias: 可选 4 起手通道 `(tap, drag, hold, flick)` 对数几率偏置。
+        style_cfg_scale: 可选无分类器风格引导权重（`1.0` = 关闭，仅在对数几率空间引导）。
     """
 
     steps: int = DEFAULT_STEPS
@@ -91,6 +92,7 @@ class SamplingConfig:
     salience_window: int = 1
     seed: int = 0
     onset_logit_bias: tuple[float, float, float, float] | None = None
+    style_cfg_scale: float = 1.0
 
     @classmethod
     def phigros_stage(
@@ -99,6 +101,7 @@ class SamplingConfig:
         steps: int = DEFAULT_STEPS,
         seed: int = 0,
         onset_logit_bias: tuple[float, float, float, float] | None = None,
+        style_cfg_scale: float = 1.0,
     ) -> SamplingConfig:
         """RFC-0050 R3 升级预设：舞台时间片同步分层揭示 + 边缘比例空间峰值 NMS 状态回填。"""
         return cls(
@@ -109,6 +112,7 @@ class SamplingConfig:
             reveal_granularity="stage",
             seed=seed,
             onset_logit_bias=onset_logit_bias,
+            style_cfg_scale=style_cfg_scale,
         )
 
     def __post_init__(self) -> None:
@@ -121,6 +125,8 @@ class SamplingConfig:
             raise ValueError("variance 置信度至少需要 2 次前向")
         if self.salience_window < 0:
             raise ValueError("salience_window 必须 >= 0")
+        if not math.isfinite(float(self.style_cfg_scale)) or float(self.style_cfg_scale) < 0.0:
+            raise ValueError(f"style_cfg_scale 必须非负且有限，得到 {self.style_cfg_scale!r}")
         if self.onset_logit_bias is not None:
             if len(self.onset_logit_bias) != len(_ONSET_CHANNELS):
                 raise ValueError(
@@ -378,6 +384,46 @@ def _apply_onset_logit_bias(
     new_lam = output.lam * mult.to(dtype=output.lam.dtype)
     new_prob = None if output.cell_prob is None else output.cell_prob * mult
     return replace(output, lam=new_lam, cell_prob=new_prob)
+
+
+def _apply_style_cfg(
+    cond_out: FieldOutput,
+    uncond_out: FieldOutput,
+    scale: float,
+) -> FieldOutput:
+    """在对数几率空间对 4 起手通道实施无分类器风格引导（绝不碰线性域减法，严格保持总密度与非负性）。"""
+    weight = float(scale)
+    if weight == 1.0:
+        return cond_out
+    channels = int(cond_out.lam.shape[-1])
+    onset_idx = [ch for ch in _ONSET_CHANNELS if ch < channels]
+    if not onset_idx:
+        return cond_out
+    src_c = cond_out.cell_prob if cond_out.cell_prob is not None else cond_out.lam
+    src_u = uncond_out.cell_prob if uncond_out.cell_prob is not None else uncond_out.lam
+    m_c = src_c[..., onset_idx].sum(dim=(3, 4), keepdim=True).clamp_min(1e-30)
+    m_u = src_u[..., onset_idx].sum(dim=(3, 4), keepdim=True).clamp_min(1e-30)
+    log_guided = torch.log(m_u) + weight * (torch.log(m_c) - torch.log(m_u))
+    onset_total = src_c[..., onset_idx].sum(dim=(3, 4, 5), keepdim=True)
+    guided_m = torch.softmax(log_guided, dim=-1) * onset_total
+    onset_ratios = guided_m / m_c
+    full_scale = torch.ones(
+        (
+            int(src_c.shape[0]),
+            int(src_c.shape[1]),
+            int(src_c.shape[2]),
+            1,
+            1,
+            channels,
+        ),
+        dtype=src_c.dtype,
+        device=src_c.device,
+    )
+    for pos, ch_id in enumerate(onset_idx):
+        full_scale[..., ch_id] = onset_ratios[..., pos]
+    new_lam = cond_out.lam * full_scale.to(dtype=cond_out.lam.dtype)
+    new_prob = None if cond_out.cell_prob is None else cond_out.cell_prob * full_scale
+    return replace(cond_out, lam=new_lam, cell_prob=new_prob)
 
 
 def _apply_nms_inhibition_inplace(
@@ -748,6 +794,23 @@ def _reveal_cells(
     return revealed
 
 
+def _forward_sampling_step(
+    model: MaskedFieldModel,
+    batch: FieldBatch,
+    state: Tensor,
+    occlusion: Tensor,
+    settings: SamplingConfig,
+) -> FieldOutput:
+    """执行单步前向并按配置施加对数几率域风格 CFG 与起手密度守恒偏置。"""
+    output = model.forward_state(batch, state, occlusion)
+    if batch.style_ratios is not None and float(settings.style_cfg_scale) != 1.0:
+        uncond_out = model.forward_state(replace(batch, style_ratios=None), state, occlusion)
+        output = _apply_style_cfg(output, uncond_out, settings.style_cfg_scale)
+    if settings.onset_logit_bias is not None:
+        output = _apply_onset_logit_bias(output, settings.onset_logit_bias)
+    return output
+
+
 def sample(
     model: MaskedFieldModel,
     batch: FieldBatch,
@@ -793,9 +856,7 @@ def sample(
         )
         fill_gen = _make_fill_generator(settings, device=batch.line_mask.device)
         for target in schedule:
-            output = model.forward_state(batch, state, occlusion)
-            if settings.onset_logit_bias is not None:
-                output = _apply_onset_logit_bias(output, settings.onset_logit_bias)
+            output = _forward_sampling_step(model, batch, state, occlusion, settings)
             variance = (
                 _variance_confidence(
                     model,

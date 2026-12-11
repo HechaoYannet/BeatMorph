@@ -18,20 +18,21 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0050](docs/decisions/RFC-0050-physical-repulsive-subpoisson-and-coupled-hold-decoder.md) 落地并通过 600 谱 `batch_size=2` 双 Epoch 训练与 E2E 试玩验证）
+> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0051](docs/decisions/RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md) 全链落地并通过 600 谱 `v3` 显存安全与生产超参标定）
 
 ### 当前状态
 
-- **可运行流水线**：
-  - 数据清洗与 `v3` 缓存：`scripts/clean_dataset.py`（支持 24 核 `--clean-jobs`）已建成 `pairs_600_v3.json` 紧凑缓存（`data/processed/window_cache`，`uint8_chan`）；
-  - 训练与门禁：`beatmorph.cli.train`（G1/G3/G4 全绿，`batch_size=2, grad_accum_steps=4` 均步 `0.504 s`、峰值显存 `2.095 GiB`，`runs/verify_600charts_rfc0050/20261211-051644/checkpoints/best.pt` 已就绪）；
-  - 采样与解码导出：`SamplingConfig.phigros_stage` + `ThinningConfig.phigros_physical` + `beatmorph.cli.export_phira` 端到端产出合法可玩 `.pez`（《赴大荒》`1,234` 音符、`0` 非复合贴图重叠、`0` 横条、`49` 条全配对 Hold）。
-- **静态与测试（Windows 环境注意）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行时，`pre-commit`（`ruff` / `ruff-format`）、`mypy --strict` 及 fast 单测全绿（`test_real_repository_env_is_usable` `E1` 因 `.venv\Scripts\python.exe` 触发 `0xC0000142` 除外，实跑训练传 `--skip-env-doctor`）。
+- **架构与推理管线**：
+  - `FieldHead` 已升级空间感知通道头（`spatial_channel_head` + `FieldHead` 激活检查点）+ 多尺度衍生音频瞬态（`audio_transients`）+ Leave-One-Window-Out 可控风格条件（`style_conditioning` + 盲评 `val/ratio` + `val/nll_oracle_style_delta`），零重建复用既有 `v3` 紧凑缓存；
+  - 采样层已落地 `state_fill="marginal_counts"`、密度守恒 `onset_logit_bias` 与对数几率域 `style_cfg_scale` CFG。
+- **生产训练配置与 8 GB WDDM 护栏**：
+  - [phigros_masked.yaml](configs/phigros_masked.yaml) 与 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 已锁定 `batch_size=4, grad_accum_steps=4, lr=4.24e-4, warmup_steps=1000`（`22.91 win/s`、`4.0` 独立谱/步、本地与 55G AMD `--resume latest` 无缝接力）；
+  - 本地 8 GB 配置默认启用 `optim.max_vram_fraction=0.85`（进 `RESUME_IGNORED_KEYS`），彻底阻断 WDDM 共享内存回退与驱动 TDR 重启；云端 AMD 可选独立覆写 `batch_size=8, grad_accum_steps=4, lr=5.5e-4`。
+- **测试环境（Windows）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行，`pre-commit`、`mypy --strict`、fast 单测与 CUDA `G1/G3/G4` 门禁通过（`E1` 因 `.venv\Scripts\python.exe` `0xC0000142` 除外，训练传 `--skip-env-doctor`）。
 
 ### 下一步
 
-1. **全库扩展与多尺度验证**：将 `scripts/clean_dataset.py`（`uint8_chan` v3，预估全库 `~117 GB`）扩跑至 `3,000` 谱与全库 `~8,800` 谱，或使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 在 AMD 55G VRAM 实例执行长程训练（`val/ratio` 仍呈下降趋势，未达平台期）。
-2. **模型与采样继续打磨（按需立项 RFC-0051）**：优化验证集静态构造使 `val` 与 MCAR 训练分布对齐，并进一步收敛全遮盖 `@r=1.0` `pred_over_true`（当前 `0.6995`）与长程微调精度。
+1. **构建 3,000 精选谱 `v3` 缓存并启动扩规模训练**：用 `scripts/clean_dataset.py` 生成 3,000 谱 `uint8_chan` `v3` 清单，在本地 8 GB（`max_vram_fraction=0.85`）或 55G AMD 实例跑 `phigros_masked*.yaml` 观察完整 Epoch `val/ratio`、`val/nll_oracle_style_delta` 与可控 `.pez` 生成质量；若 3,000 谱长尾含 `K >= 56` 且仅在本地 8 GB 跑，按需覆写 `optim.batch_size=2 optim.grad_accum_steps=8`。
 
 ## 系统架构
 

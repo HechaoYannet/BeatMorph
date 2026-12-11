@@ -70,6 +70,11 @@ _ADA_GATE_INIT: float = 0.2
 _CHECKPOINT_TOKEN_THRESHOLD: int = 4096
 #: 稀疏事件先验偏置（per 1/48 拍基本格 softplus(-4.0) ≈ 0.018，避免 step-1 虚高积分阶梯）
 _SPARSE_RATE_PRIOR_BIAS: float = -4.0
+#: 多尺度音频瞬态特征的时间跨度（秒，严禁写死帧号，由 batch.frame_rate 派生；红线 7）
+_AUDIO_TRANSIENT_SHORT_S: float = 0.040
+_AUDIO_TRANSIENT_MED_S: float = 0.120
+#: 四维可控风格比例在 C 轴对应的槽位（tap, drag, hold, flick）
+_ONSET_STYLE_INDICES: tuple[int, int, int, int] = (0, 1, 2, 4)
 
 
 def _softcap(logits: Tensor, cap: float) -> Tensor:
@@ -177,6 +182,10 @@ class ModelConfig:
     stage_routing: bool = False
     global_mode: GlobalMode = "axial"
     track_dropout: float = 0.0
+    spatial_channel_head: bool = False
+    audio_transients: bool = False
+    style_conditioning: bool = False
+    style_dropout: float = 0.5
 
     def __post_init__(self) -> None:
         if self.d_model % 2 != 0:
@@ -191,6 +200,8 @@ class ModelConfig:
             raise ValueError(f"global_mode 必须是 'axial' 或 'joint'，得到 {self.global_mode!r}")
         if not 0.0 <= float(self.track_dropout) < 1.0:
             raise ValueError(f"track_dropout 必须落在 [0, 1)，得到 {self.track_dropout}")
+        if not 0.0 <= float(self.style_dropout) < 1.0:
+            raise ValueError(f"style_dropout 必须落在 [0, 1)，得到 {self.style_dropout}")
 
     def layer_kinds(self) -> tuple[LayerKind, ...]:
         """层类型排布：每 `global_period` 层一个全局层；最后**必须**是全局层。"""
@@ -614,6 +625,19 @@ class FieldTokenEmbedding(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.vis_spatial_conv.weight)
+        self.vis_spatial_mix: nn.Conv1d | None = (
+            nn.Conv1d(
+                grid.sides * grid.channels,
+                grid.sides * grid.channels,
+                kernel_size=1,
+                groups=grid.sides,
+                bias=False,
+            )
+            if config.spatial_channel_head
+            else None
+        )
+        if self.vis_spatial_mix is not None:
+            nn.init.zeros_(self.vis_spatial_mix.weight)
         self.visible_norm = _RMSNorm(config.d_model, eps=1e-2)
         self.occlusion = nn.Linear(self.cells, config.d_model, bias=False)
         self.occlusion_norm = _RMSNorm(config.d_model)
@@ -660,7 +684,10 @@ class FieldTokenEmbedding(nn.Module):
             .transpose(1, 2)
             .contiguous()
         )
-        vis_spatial = self.vis_spatial_conv(vis_grid).transpose(1, 2).reshape_as(vis_in)
+        vis_sp = self.vis_spatial_conv(vis_grid)
+        if self.vis_spatial_mix is not None:
+            vis_sp = vis_sp + self.vis_spatial_mix(vis_sp)
+        vis_spatial = vis_sp.transpose(1, 2).reshape_as(vis_in)
         vis_tok = self.visible_norm(self.visible(vis_in + 0.5 * vis_spatial))
 
         occ_scale = 1.0 / math.sqrt(float(max(1, self.cells)))
@@ -729,6 +756,9 @@ class FieldHead(nn.Module):
         self.cells = grid.x_bins * grid.sides * grid.channels
         self.t_bins = grid.t_bins
         self.stage_routing: bool = bool(config.stage_routing)
+        self.spatial_channel_head: bool = bool(config.spatial_channel_head)
+        self.audio_transients: bool = bool(config.audio_transients)
+        self.style_conditioning: bool = bool(config.style_conditioning)
         enabled = config.head == "factorized"
         self.tau_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros(self.t_bins)) if enabled and config.head_tau_bias else None
@@ -761,10 +791,146 @@ class FieldHead(nn.Module):
             nn.init.zeros_(self.x_conv2.weight)
             if self.x_conv2.bias is not None:
                 nn.init.zeros_(self.x_conv2.bias)
+            if self.spatial_channel_head:
+                self._init_spatial_channel_head(config)
+            if self.style_conditioning:
+                self.style_prior_gate = nn.Parameter(torch.zeros(1, dtype=torch.float32))
         else:
             self.rate_head = nn.Linear(config.d_model, self.cells)
         self.cum_skip = nn.Linear(2 * self.cells, 1)
         self.cell_skip = nn.Linear(2 * self.cells, self.cells)
+
+    def _init_spatial_channel_head(self, config: ModelConfig) -> None:
+        """初始化 RFC-0051 R2 空间感知独立通道 MLP 与共享空间基底分支。"""
+        chan_in_dim = (
+            config.d_model
+            + self.sides
+            + (config.d_model if self.audio_transients else 0)
+            + (config.d_model if self.style_conditioning else 0)
+        )
+        self.chan_h_drop = nn.Dropout(0.2)
+        self.chan_fc1 = nn.Linear(chan_in_dim, config.d_model)
+        self.chan_norm = _RMSNorm(config.d_model)
+        self.chan_fc2 = nn.Linear(config.d_model, self.channels)
+        self.x_shared_head = nn.Linear(config.d_model, self.x_bins * self.sides)
+        self.x_shared_conv = nn.Conv1d(
+            self.sides, self.sides, kernel_size=5, padding=2, groups=self.sides
+        )
+        nn.init.zeros_(self.x_shared_conv.weight)
+        if self.x_shared_conv.bias is not None:
+            nn.init.zeros_(self.x_shared_conv.bias)
+        self.x_chan_res_gate = nn.Parameter(
+            torch.full((1, 1, 1, 1, self.sides, self.channels), 0.1, dtype=torch.float32)
+        )
+
+    def _factorized_cell_logits_pos(
+        self,
+        h: Tensor,
+        audio_trans: Tensor | None,
+        style_emb: Tensor | None,
+        style_log_odds: Tensor | None,
+    ) -> Tensor:
+        """位置参数封装，供 `_activation_checkpoint(..., use_reentrant=False)` 重算调用。"""
+        return self._factorized_cell_logits(
+            h,
+            audio_trans=audio_trans,
+            style_emb=style_emb,
+            style_log_odds=style_log_odds,
+        )
+
+    def _factorized_cell_logits(
+        self,
+        h: Tensor,
+        *,
+        audio_trans: Tensor | None,
+        style_emb: Tensor | None,
+        style_log_odds: Tensor | None,
+    ) -> Tensor:
+        """计算结构化因子分解空间的 cell logits `(B, K, T, X*S*C)`。"""
+        batch_size, n_lines, t_bins, _ = h.shape
+        side_logits = _softcap(self.side_head(h), _HEAD_LOGIT_SOFTCAP)
+        log_p_side = F.log_softmax(side_logits, dim=-1)  # (B, K, T, S)
+        side_eye = torch.eye(self.sides, dtype=torch.float32, device=h.device)
+        s_sc = side_eye.reshape(1, 1, 1, self.sides, self.sides).expand(
+            batch_size, n_lines, t_bins, -1, -1
+        )
+        xr_raw = (
+            self.x_head(h)
+            .reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides * self.channels)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        xr_ref = xr_raw + self.x_conv2(F.silu(self.x_conv1(xr_raw)))
+        if not self.spatial_channel_head:
+            h_sc = h.unsqueeze(-2).expand(batch_size, n_lines, t_bins, self.sides, self.d_model)
+            chan_logits = _softcap(
+                self.chan_head(torch.cat([h_sc, s_sc], dim=-1)),
+                _HEAD_LOGIT_SOFTCAP,
+            )
+            log_p_chan = F.log_softmax(chan_logits, dim=-1)
+            x_logits = _softcap(
+                xr_ref.transpose(1, 2).reshape(
+                    batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+                ),
+                _HEAD_LOGIT_SOFTCAP,
+            )
+            log_p_x = F.log_softmax(x_logits, dim=3)
+            return (
+                log_p_side.unsqueeze(3).unsqueeze(-1) + log_p_chan.unsqueeze(3) + log_p_x
+            ).reshape(batch_size, n_lines, t_bins, self.cells)
+
+        h_chan = (
+            self.chan_h_drop(h)
+            .unsqueeze(-2)
+            .expand(batch_size, n_lines, t_bins, self.sides, self.d_model)
+        )
+        parts_c: list[Tensor] = [h_chan, s_sc]
+        if self.audio_transients:
+            at = (
+                torch.zeros(
+                    (batch_size, 1, t_bins, 1, self.d_model), dtype=torch.float32, device=h.device
+                )
+                if audio_trans is None
+                else audio_trans.float().unsqueeze(-2)
+            )
+            parts_c.append(at.expand(batch_size, n_lines, t_bins, self.sides, self.d_model))
+        if self.style_conditioning:
+            se = (
+                torch.zeros((batch_size, self.d_model), dtype=torch.float32, device=h.device)
+                if style_emb is None
+                else style_emb.float()
+            )
+            parts_c.append(
+                se.reshape(batch_size, 1, 1, 1, self.d_model).expand(
+                    batch_size, n_lines, t_bins, self.sides, self.d_model
+                )
+            )
+        raw_chan = self.chan_fc2(F.silu(self.chan_norm(self.chan_fc1(torch.cat(parts_c, dim=-1)))))
+        if self.style_conditioning and style_log_odds is not None:
+            raw_chan = raw_chan + self.style_prior_gate * style_log_odds.float().reshape(
+                batch_size, 1, 1, 1, self.channels
+            )
+        chan_logits = _softcap(raw_chan, _HEAD_LOGIT_SOFTCAP)
+
+        xs_raw = (
+            self.x_shared_head(h)
+            .reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        xs_ref = (
+            (xs_raw + self.x_shared_conv(F.silu(xs_raw)))
+            .transpose(1, 2)
+            .reshape(batch_size, n_lines, t_bins, self.x_bins, self.sides, 1)
+        )
+        xr_6d = xr_ref.transpose(1, 2).reshape(
+            batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
+        )
+        xr_centered = xr_6d - xr_6d.mean(dim=3, keepdim=True)
+        spatial_logits = _softcap(xs_ref + self.x_chan_res_gate * xr_centered, _HEAD_LOGIT_SOFTCAP)
+        return (
+            log_p_side.unsqueeze(3).unsqueeze(-1) + chan_logits.unsqueeze(3) + spatial_logits
+        ).reshape(batch_size, n_lines, t_bins, self.cells)
 
     def forward(  # noqa: PLR0915
         self,
@@ -774,6 +940,9 @@ class FieldHead(nn.Module):
         line_mask: Tensor,
         range_mask: Tensor,
         input_features: Tensor | None = None,
+        audio_trans: Tensor | None = None,
+        style_emb: Tensor | None = None,
+        style_log_odds: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
         """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam)。"""
         batch_size, n_lines, t_bins, _ = tokens.shape
@@ -832,39 +1001,31 @@ class FieldHead(nn.Module):
                     delta = F.softplus(delta_logits)
                     log_delta = log_softplus_lambda(delta_logits)
 
-                # 自回归条件结构分解: log p(s, c, x | h) = log p(s|h) + log p(c|s,h) + log p(x|s,c,h)
-                side_logits = _softcap(self.side_head(h), _HEAD_LOGIT_SOFTCAP)
-                log_p_side = F.log_softmax(side_logits, dim=-1)  # (B, K, T, S)
-
-                side_eye = torch.eye(self.sides, dtype=torch.float32, device=h.device)
-                h_sc = h.unsqueeze(-2).expand(batch_size, n_lines, t_bins, self.sides, self.d_model)
-                s_sc = side_eye.reshape(1, 1, 1, self.sides, self.sides).expand(
-                    batch_size, n_lines, t_bins, -1, -1
+                # 自回归条件结构分解 / 空间感知联合通道头（RFC-0044 / RFC-0051 R2）
+                # 大 K/长窗在 fp32 保留 ~16 个 (B,K,T,1280) 中间张量极易撞破 8GB WDDM 物理显存：
+                # 跨阈值时对 _factorized_cell_logits 启用激活检查点（preserve_rng_state=True 保证 Drop 逐位一致）。
+                use_head_ckpt = (
+                    self.training
+                    and torch.is_grad_enabled()
+                    and batch_size * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
                 )
-                chan_logits = _softcap(
-                    self.chan_head(torch.cat([h_sc, s_sc], dim=-1)),
-                    _HEAD_LOGIT_SOFTCAP,
-                )
-                log_p_chan = F.log_softmax(chan_logits, dim=-1)  # (B, K, T, S, C)
-
-                x_raw = (
-                    self.x_head(h)
-                    .reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides * self.channels)
-                    .transpose(1, 2)
-                    .contiguous()
-                )
-                x_refined = x_raw + self.x_conv2(F.silu(self.x_conv1(x_raw)))
-                x_logits = _softcap(
-                    x_refined.transpose(1, 2).reshape(
-                        batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
-                    ),
-                    _HEAD_LOGIT_SOFTCAP,
-                )
-                log_p_x = F.log_softmax(x_logits, dim=3)  # (B, K, T, X, S, C)
-
                 cell_logits = (
-                    log_p_side.unsqueeze(3).unsqueeze(-1) + log_p_chan.unsqueeze(3) + log_p_x
-                ).reshape(batch_size, n_lines, t_bins, self.cells)
+                    _activation_checkpoint(
+                        self._factorized_cell_logits_pos,
+                        h,
+                        audio_trans,
+                        style_emb,
+                        style_log_odds,
+                        use_reentrant=False,
+                    )
+                    if use_head_ckpt
+                    else self._factorized_cell_logits(
+                        h,
+                        audio_trans=audio_trans,
+                        style_emb=style_emb,
+                        style_log_odds=style_log_odds,
+                    )
+                )
                 if feats_f is not None and self.use_cell_skip:
                     cell_logits = cell_logits + self.cell_skip(feats_f)
                 if self.cell_tau_bias is not None:
@@ -948,6 +1109,31 @@ class MaskedFieldModel(nn.Module):
             if config.audio_align
             else None
         )
+        self.audio_trans_norm: _RMSNorm | None = (
+            _RMSNorm(4 * config.audio_dim, eps=1e-2) if config.audio_transients else None
+        )
+        self.audio_trans_proj: nn.Linear | None = (
+            nn.Linear(4 * config.audio_dim, d_model) if config.audio_transients else None
+        )
+        self.audio_trans_head_proj: nn.Linear | None = (
+            nn.Linear(4 * config.audio_dim, d_model) if config.audio_transients else None
+        )
+        self.style_mlp: nn.Sequential | None = (
+            nn.Sequential(
+                nn.Linear(8, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            if config.style_conditioning
+            else None
+        )
+        self.style_norm: _RMSNorm | None = _RMSNorm(d_model) if config.style_conditioning else None
+        self.null_style_token: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(1, d_model)) if config.style_conditioning else None
+        )
+        self.style_ref_log_prior: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(4, dtype=torch.float32)) if config.style_conditioning else None
+        )
         self._band_cache: dict[tuple[int, int, torch.device, torch.dtype], Tensor] = {}
         self.cell_entropy_weight: float = 0.0
         #: 前向内部计算的默认损失归一化口径；训练器可覆写为 "measure"。
@@ -995,6 +1181,65 @@ class MaskedFieldModel(nn.Module):
         if self.audio_align_gate is not None:
             projected = torch.tanh(self.audio_align_gate).to(dtype=projected.dtype) * projected
         return projected.to(dtype=current.dtype).unsqueeze(1)
+
+    def _compute_audio_transients(
+        self, batch: FieldBatch, grid: FieldGrid, device: torch.device
+    ) -> tuple[Tensor, Tensor]:
+        """构造衍生帧距多尺度音频瞬态特征 -> `(主干门控注入 (B,1,T,d), 通道头直连 (B,1,T,d))`。"""
+        if batch.frame_rate <= 0.0:
+            raise ValueError(f"frame_rate 必须为正（派生量），得到 {batch.frame_rate!r}")
+        audio = self.audio_norm(batch.audio_emb)
+        n_frames = int(audio.shape[1])
+        frame = self._aligned_frame_index(batch, grid, device)
+        d_short = max(1, round(_AUDIO_TRANSIENT_SHORT_S * float(batch.frame_rate)))
+        d_med = max(2, round(_AUDIO_TRANSIENT_MED_S * float(batch.frame_rate)))
+        f_prev_s = torch.clamp(frame - d_short, 0, n_frames - 1)
+        f_next_s = torch.clamp(frame + d_short, 0, n_frames - 1)
+        f_prev_m = torch.clamp(frame - d_med, 0, n_frames - 1)
+        cur = audio[:, frame]
+        delta_s = cur - audio[:, f_prev_s]
+        accel_s = cur - 0.5 * (audio[:, f_prev_s] + audio[:, f_next_s])
+        flux_m = F.relu(cur - 0.5 * (audio[:, f_prev_s] + audio[:, f_prev_m]))
+        feats = torch.cat([cur, delta_s, accel_s, flux_m], dim=-1)
+        if self.audio_trans_norm is not None:
+            feats = self.audio_trans_norm(feats)
+        assert self.audio_trans_proj is not None
+        assert self.audio_trans_head_proj is not None
+        trunk_inj: Tensor = self.audio_trans_proj(feats)
+        if self.audio_align_gate is not None:
+            trunk_inj = torch.tanh(self.audio_align_gate).to(dtype=trunk_inj.dtype) * trunk_inj
+        head_byp: Tensor = self.audio_trans_head_proj(feats)
+        return trunk_inj.to(dtype=cur.dtype).unsqueeze(1), head_byp.to(dtype=cur.dtype).unsqueeze(1)
+
+    def encode_style(self, batch: FieldBatch, *, device: torch.device) -> tuple[Tensor, Tensor]:
+        """把可选整谱风格比例编码为 `(style_emb (B, d), style_log_odds (B, C))`（仅直连 chan_mlp）。"""
+        batch_size = batch.batch_size()
+        channels = int(batch.grid.channels)
+        assert self.style_mlp is not None
+        assert self.style_norm is not None
+        assert self.null_style_token is not None
+        assert self.style_ref_log_prior is not None
+        if batch.style_ratios is None:
+            return (
+                self.null_style_token.expand(batch_size, -1),
+                torch.zeros((batch_size, channels), dtype=torch.float32, device=device),
+            )
+        ratios = batch.style_ratios.to(device=device, dtype=torch.float32).clamp_min(1e-4)
+        ratios = ratios / ratios.sum(dim=-1, keepdim=True)
+        log_r = torch.log(ratios)
+        clr = log_r - log_r.mean(dim=-1, keepdim=True)
+        emb = self.style_norm(self.style_mlp(torch.cat([ratios, clr], dim=-1)))
+        centered_odds = log_r - self.style_ref_log_prior.unsqueeze(0)
+        centered_odds = centered_odds - centered_odds.mean(dim=-1, keepdim=True)
+        if self.training and float(self.config.style_dropout) > 0.0:
+            keep = torch.rand(batch_size, 1, device=device) >= float(self.config.style_dropout)
+            emb = torch.where(keep, emb, self.null_style_token.expand(batch_size, -1))
+            centered_odds = centered_odds * keep.to(dtype=torch.float32)
+        full_odds = torch.zeros((batch_size, channels), dtype=torch.float32, device=device)
+        for idx_r, ch_idx in enumerate(_ONSET_STYLE_INDICES):
+            if ch_idx < channels:
+                full_odds[:, ch_idx] = centered_odds[:, idx_r]
+        return emb, full_odds
 
     def _field_seconds(self, grid: FieldGrid, *, device: torch.device) -> Tensor:
         """窗口局部 τ 格 -> **窗口内秒数**（不缓存，严防跨窗口错位）。"""
@@ -1239,8 +1484,18 @@ class MaskedFieldModel(nn.Module):
                 tau_start_bins=batch.tau_start_bins,
                 need_features=need_features,
             )
-        if self.audio_align_proj is not None:
+        audio_trans: Tensor | None = None
+        if self.audio_trans_proj is not None:
+            trunk_trans, audio_trans = self._compute_audio_transients(
+                batch, batch.grid, state.device
+            )
+            tokens = tokens + trunk_trans
+        elif self.audio_align_proj is not None:
             tokens = tokens + self._aligned_audio(batch, batch.grid, state.device)
+        style_emb: Tensor | None = None
+        style_log_odds: Tensor | None = None
+        if self.config.style_conditioning:
+            style_emb, style_log_odds = self.encode_style(batch, device=state.device)
         tokens = self.decode(batch, tokens)
         lam, cum, probability, log_lam = self.head(
             tokens,
@@ -1248,6 +1503,9 @@ class MaskedFieldModel(nn.Module):
             line_mask=batch.line_mask_bool(),
             range_mask=batch.range_mask_bool(),
             input_features=features,
+            audio_trans=audio_trans,
+            style_emb=style_emb,
+            style_log_odds=style_log_odds,
         )
         if self.config.mask_lambda and bool(occlusion.any()):
             lam = lam * occlusion.to(dtype=lam.dtype)

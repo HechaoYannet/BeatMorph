@@ -74,6 +74,8 @@ class FieldBatch:
         valid_domain_mask: `(B, K, T)` bool；True = 非删失有效泊松积分域（RFC-0041）；
             None 视为按 line_mask 全有效。
         tau_start_bins: `(B,)` 整型；各样本窗口在原曲全球拍网格上的起始 tau bin（用于拍内相位编码）。
+        style_ratios: `(B, 4)` float32 可选可控风格向量 `(tap, drag, hold, flick)`，
+            None 表示无风格条件（默认语料分布，RFC-0051 R3）。
     """
 
     audio_emb: Tensor
@@ -88,6 +90,7 @@ class FieldBatch:
     extended_tracks: Tensor | None = None
     valid_domain_mask: Tensor | None = None
     tau_start_bins: Tensor | None = None
+    style_ratios: Tensor | None = None
 
     # ── 便捷访问（不改变数据）───────────────────────────────────
     def n_lines(self) -> int:
@@ -240,6 +243,23 @@ class FieldBatch:
                 raise AssertionError(
                     f"tau_start_bins 必须是 ({batch_size},)，得到 {tuple(self.tau_start_bins.shape)}"
                 )
+        if self.style_ratios is not None:
+            if not torch.is_floating_point(self.style_ratios):
+                raise AssertionError(f"style_ratios 必须是浮点张量，得到 {self.style_ratios.dtype}")
+            if tuple(self.style_ratios.shape) != (batch_size, 4):
+                raise AssertionError(
+                    f"style_ratios 必须是 ({batch_size}, 4)，得到 {tuple(self.style_ratios.shape)}"
+                )
+            if not bool(torch.isfinite(self.style_ratios).all()) or not bool(
+                (self.style_ratios >= 0.0).all()
+            ):
+                raise AssertionError("style_ratios 必须非负且有限")
+            row_sums = self.style_ratios.float().sum(dim=-1)
+            ones = torch.ones(batch_size, dtype=torch.float32, device=self.style_ratios.device)
+            if not bool(torch.allclose(row_sums, ones, atol=1e-3)):
+                raise AssertionError(
+                    f"style_ratios 每行之和必须近似 1.0（±1e-3），得到 {row_sums.tolist()}"
+                )
 
     def _assert_targets(self) -> None:
         """目标侧场（counts / occlusion）与网格的一致性。"""
@@ -310,6 +330,7 @@ class FieldBatch:
             extended_tracks=cut_optional(self.extended_tracks),
             valid_domain_mask=cut_optional(self.valid_domain_mask),
             tau_start_bins=cut_optional(self.tau_start_bins),
+            style_ratios=cut_optional(self.style_ratios),
         )
         sliced.assert_shapes()
         return sliced
@@ -341,6 +362,7 @@ class FieldBatch:
             extended_tracks=move_optional(self.extended_tracks),
             valid_domain_mask=move_optional(self.valid_domain_mask),
             tau_start_bins=move_optional(self.tau_start_bins),
+            style_ratios=move_optional(self.style_ratios),
         )
         moved.assert_shapes()
         return moved

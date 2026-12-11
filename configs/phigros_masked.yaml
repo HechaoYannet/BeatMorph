@@ -109,8 +109,9 @@ data:
   #     但**不要再靠加 worker 追**：内存账见下，而且端到端剩余空间本来就只有约 1.29×
   #     （compute mean 0.151 s vs step mean 0.195 s）。真正的下一层是物化侧的整谱重复
   #     （每窗口 91.3% 的 CPU 花在「一张谱只该做一次」的事上），见 RFC-0035。
-  #     每 worker 约 1 GiB；commit 曾到 38.1/40.1 GiB（95%）⇒ N=8 同时是内存上限。
-  workers: 16
+  #     每 worker 约 1 GiB；RFC-0049 v3 缓存 + in_order=False 下 workers=8 实测 data_share 仅 1.75%
+  #     （11.5-24.2 窗/s 均远非瓶颈），同时给 Windows 留出充裕系统内存余量。
+  workers: 8
   # 取批顺序：False = 旧行为（第 k 轮发各谱第 k 窗 ⇒ 前 6614 步只有前奏窗，实测 61.5% 空窗）；
   # True = 每轮每谱发它自己的随机一块（轮转/覆盖率不变，前缀成为全库无偏切片）。见 plan 07 §9-70。
   plan_window_shuffle: true
@@ -148,18 +149,28 @@ model:
   head_cell_tau_bias: false
   # RFC-0048 R6：舞台总强度 ΔΛ_stage(τ) × softmax_k 竞争路由，消除静态槽位塌缩与空线假阳性
   stage_routing: true
+  # RFC-0051：空间感知多分类通道头 + 衍生帧距多尺度音频瞬态 + 整谱可控风格条件
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
 
 optim:
-  lr: 0.0003
+  # RFC-0051 §4（600 谱 v3 标定，本地 8GB + 3k 谱双端 --resume 互操作最优帕累托点）：
+  #   B=4, M=4 (B_eff_nom=16, B_eff_actual=15.62, 4.00 独立谱/步)：
+  #     吞吐 22.91 窗/s（2.0x 于 B=1），SM 利用率 74.1%（p90 95%），梯度裁剪率 85.6%->74.9%；
+  #     FieldHead 激活检查点下 K=29 峰值 2.63/4.85 GiB、K=48 峰值 4.41/5.71 GiB。
+  #   若 3k 全库长尾含 K>=56 极端谱且纯本地 8GB 跑，按需 CLI 覆盖 optim.batch_size=2 optim.grad_accum_steps=8。
+  lr: 0.000424
   weight_decay: 0.01
-  warmup_steps: 1500
+  warmup_steps: 1000
   lr_schedule: cosine
   min_lr_ratio: 0.1
   loss_reduction: measure
   decouple_norm_wd: true
-  batch_size: 1        # 跨谱 batching 需要同一网格身份，见 beatmorph/data/dataset.py 的说明
-  # RFC-0045：跨谱虚拟大窗口梯度累积 + 无偏裁剪（消除 B=1 空/非空窗 48x 非对称裁剪偏差）
-  grad_accum_steps: 8
+  batch_size: 4
+  # RFC-0045 + RFC-0051：每步混合 4.00 张独立谱消除单谱批方差与非对称裁剪偏差
+  grad_accum_steps: 4
   grad_clip_norm: 10.0
   # 诊断开关：只训 model.head（冻结解码器与输入嵌入）。用于把「头能不能解出任务」与
   # 「联合优化能不能解出」分开（plan 04 §9-17 的手法，plan 07 §9-72 定位到解码器后必须做）。
@@ -219,6 +230,8 @@ optim:
   # 0 = 关闭。8 GB 卡上必须开着——K≈128 的大批会把保留量顶到 ~5.2 GiB 且长期不释放，
   # 驱动侧因此停在 7.86/8.15 GiB，下一次大分配就滑进 Windows 共享显存（功耗 102→31 W）。
   vram_hygiene_gib: 1.0
+  # RFC-0051：8 GB Windows WDDM 防滑入共享显存触发 TDR 重启的硬分配占比上限（~6.74 GiB；进 RESUME_IGNORED_KEYS）
+  max_vram_fraction: 0.85
   precision: bf16-mixed
   seed: 0
 

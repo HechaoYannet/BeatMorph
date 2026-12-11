@@ -70,17 +70,24 @@ model:
   head_tau_bias: true
   head_cell_tau_bias: false
   stage_routing: true
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
 
 optim:
-  lr: 0.0003
+  # 与 phigros_masked.yaml 保持完全一致的 RFC-0051 语义超参（B=4, M=4, B_eff=16）以支持 --resume 接力。
+  # 若仅在 55G AMD 独立长训无需回本地 8G 续训，可 CLI 提速覆盖：
+  #   optim.batch_size=8 optim.grad_accum_steps=4 optim.lr=0.00055 optim.warmup_steps=500（装箱率 94.4%，B_eff=32）
+  lr: 0.000424
   weight_decay: 0.01
-  warmup_steps: 1500
+  warmup_steps: 1000
   lr_schedule: cosine
   min_lr_ratio: 0.1
   loss_reduction: measure
   decouple_norm_wd: true
-  batch_size: 1
-  grad_accum_steps: 8
+  batch_size: 4
+  grad_accum_steps: 4
   grad_clip_norm: 10.0
   train_head_only: false
   max_steps: 20000
@@ -88,6 +95,7 @@ optim:
   val_windows: 512
   val_batch: 16
   vram_hygiene_gib: 4.0
+  max_vram_fraction: null
   precision: bf16-mixed
   seed: 0
 

@@ -116,6 +116,10 @@ class ModelSchema:
     stage_routing: bool = _DEFAULT_MODEL.stage_routing
     global_mode: str = str(_DEFAULT_MODEL.global_mode)
     track_dropout: float = _DEFAULT_MODEL.track_dropout
+    spatial_channel_head: bool = _DEFAULT_MODEL.spatial_channel_head
+    audio_transients: bool = _DEFAULT_MODEL.audio_transients
+    style_conditioning: bool = _DEFAULT_MODEL.style_conditioning
+    style_dropout: float = _DEFAULT_MODEL.style_dropout
 
     def to_model_config(self) -> ModelConfig:
         """构造真正的 ModelConfig（其 __post_init__ 做架构级校验）。
@@ -311,6 +315,11 @@ class OptimConfig:
     #: step 951 直接卡死；用户观测到共享显存 13.2 GB）。默认 1.0 GiB 只在「保留量远超真实
     #: 需求」时触发，正常步不付出 `empty_cache` 的重分配代价。
     vram_hygiene_gib: float = 1.0
+    #: 单进程 CUDA 物理显存分配比例硬上限 `(0, 1]`（None = 不限制）。
+    #: 在 Windows WDDM（如 8 GB 笔记本 GPU）上，未设上限时一旦逼近物理显存边界不会触发 PyTorch OOM，
+    #: 而是静默回退到系统共享内存并在大核下触发 nvlddmkm TDR 驱动重置甚至整机重启；
+    #: 设为 `0.80..0.85` 可让越界分配干净地抛出 CUDA OOM 而保护系统与训练环境。进 RESUME_IGNORED_KEYS。
+    max_vram_fraction: float | None = None
     batch_size: int = 1
     #: 跨窗梯度累积步数（RFC-0045）：每优化步累计 M 个微批的无偏梯度后再统一裁剪并更新。
     #: 消除 B=1 下空窗与非空窗的非对称裁剪偏差；O(1) 激活显存；参与续训指纹。
@@ -596,6 +605,14 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
     if optim.cell_entropy_weight < 0.0:
         problems.append(
             f"optim.cell_entropy_weight 必须 >= 0（0 = 关闭），得到 {optim.cell_entropy_weight}"
+        )
+    if optim.max_vram_fraction is not None and (
+        not math.isfinite(float(optim.max_vram_fraction))
+        or float(optim.max_vram_fraction) <= 0.0
+        or float(optim.max_vram_fraction) > 1.0
+    ):
+        problems.append(
+            f"optim.max_vram_fraction 必须落在 (0, 1] 或为 null，得到 {optim.max_vram_fraction}"
         )
 
     run = cfg.run

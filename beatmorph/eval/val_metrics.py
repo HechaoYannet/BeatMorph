@@ -430,6 +430,8 @@ class ValAccumulator:
     events: float = 0.0
     loss_shuffled: float = 0.0
     lines_shuffled: float = 0.0
+    loss_oracle_style: float = 0.0
+    lines_oracle_style: float = 0.0
     loss_full_event: float = 0.0
     lines_full_event: float = 0.0
     #: 条件对照臂：名字 -> (Σ(损失 x 有效线), Σ有效线)。
@@ -440,6 +442,7 @@ class ValAccumulator:
         readout: MaskedReadout,
         *,
         nll_shuffled: float | None = None,
+        nll_oracle_style: float | None = None,
         nll_full_event: float | None = None,
         contrasts: dict[str, float] | None = None,
     ) -> None:
@@ -460,6 +463,9 @@ class ValAccumulator:
         if nll_shuffled is not None:
             self.loss_shuffled += float(nll_shuffled) * readout.lines
             self.lines_shuffled += readout.lines
+        if nll_oracle_style is not None:
+            self.loss_oracle_style += float(nll_oracle_style) * readout.lines
+            self.lines_oracle_style += readout.lines
         if nll_full_event is not None:
             self.loss_full_event += float(nll_full_event) * readout.lines
             self.lines_full_event += readout.lines
@@ -486,6 +492,21 @@ class ValAccumulator:
             return None
         return model / baseline
 
+    def _populate_derived_scalars(self, out: dict[str, float], model: float | None) -> None:
+        if self.lines_shuffled > 0.0:
+            shuffled = self.loss_shuffled / self.lines_shuffled
+            out["val_nll_shuffled"] = float(shuffled)
+            if model is not None:
+                out["val_nll_shuffled_delta"] = float(shuffled - model)
+        if self.lines_oracle_style > 0.0:
+            oracle = self.loss_oracle_style / self.lines_oracle_style
+            out["val_nll_oracle_style"] = float(oracle)
+            if model is not None:
+                out["val_nll_oracle_style_delta"] = float(model - oracle)
+        for name, (total, weight) in sorted(self.contrasts.items()):
+            if weight > 0.0 and model is not None:
+                out[f"cond_{name}_delta"] = float(total / weight - model)
+
     def scalars(self) -> dict[str, float]:
         """落盘读数（jsonl 的 `val_*` / `cond_*` 字段；**无定义的项不出现**，不填 0）。"""
         out: dict[str, float] = {
@@ -509,16 +530,9 @@ class ValAccumulator:
             out["val_nll_empty"] = float(self.loss_empty / self.lines_empty)
         if self.lines_nonempty > 0.0:
             out["val_nll_nonempty"] = float(self.loss_nonempty / self.lines_nonempty)
-        if self.lines_shuffled > 0.0:
-            shuffled = self.loss_shuffled / self.lines_shuffled
-            out["val_nll_shuffled"] = float(shuffled)
-            if model is not None:
-                out["val_nll_shuffled_delta"] = float(shuffled - model)
         if self.lines_full_event > 0.0:
             out["val_nll_full_event"] = float(self.loss_full_event / self.lines_full_event)
         if self.events > 0.0:
             out["val_pred_over_true"] = float(self.integral / self.events)
-        for name, (total, weight) in sorted(self.contrasts.items()):
-            if weight > 0.0 and model is not None:
-                out[f"cond_{name}_delta"] = float(total / weight - model)
+        self._populate_derived_scalars(out, model)
         return out

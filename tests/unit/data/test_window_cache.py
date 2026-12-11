@@ -98,6 +98,18 @@ def _assert_same_sample(original: object, cached: object, index: int) -> None:
         assert torch.equal(
             original.valid_domain_mask, cached.valid_domain_mask
         ), f"index={index} valid_domain_mask 不是逐位一致"
+    if original.style_ratios is None or cached.style_ratios is None:
+        assert (
+            original.style_ratios is cached.style_ratios
+        ), f"index={index} style_ratios 一侧为 None"
+    else:
+        assert original.style_ratios.dtype == torch.float32
+        assert cached.style_ratios.dtype == torch.float32
+        assert tuple(original.style_ratios.shape) == (4,)
+        assert tuple(cached.style_ratios.shape) == (4,)
+        assert torch.equal(
+            original.style_ratios, cached.style_ratios
+        ), f"index={index} style_ratios 不是逐位一致"
 
 
 def _reader(tmp_path: Path, dataset: object) -> WindowCacheReader:

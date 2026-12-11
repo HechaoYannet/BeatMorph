@@ -480,8 +480,13 @@ def _run_windows(
     try:
         for index in range(total_windows):
             batch = windows.batch(index).to(device)
+            win_sampling = (
+                replace(sampling, seed=int(inputs.seed) + index)
+                if sampling.state_fill == "marginal_counts"
+                else sampling
+            )
             with autocast_context(precision, device):
-                output = sample(model, batch, config=sampling)
+                output = sample(model, batch, config=win_sampling)
             window_grid = windows.window_grid(index)
             spec = window_grid.spec(k)
             lam_np = to_numpy(output.lam[0])
@@ -800,7 +805,10 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
     from beatmorph.generation.sampling import SamplingConfig
     from beatmorph.io.formats.rpejson import dump_rpejson
 
-    sampling_defaults = SamplingConfig.phigros_stage(steps=result.steps)
+    sampling_defaults = SamplingConfig.phigros_stage(
+        steps=result.steps,
+        seed=result.inputs.seed,
+    )
     directory = Path(root) / f"{time.strftime('%Y%m%d-%H%M%S')}-step{int(step)}"
     directory.mkdir(parents=True, exist_ok=True)
     chart_path = directory / "chart.json"
@@ -833,6 +841,7 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
             "confidence": sampling_defaults.confidence,
             "state_fill": sampling_defaults.state_fill,
             "reveal_granularity": sampling_defaults.reveal_granularity,
+            "seed": sampling_defaults.seed,
         },
         "decode": {
             "method": result.inputs.method,

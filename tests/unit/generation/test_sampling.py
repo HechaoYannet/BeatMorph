@@ -350,3 +350,108 @@ def test_rfc0050_phigros_stage_sampling_is_deterministic_and_invariant_safe() ->
     a = integrate_grid(first.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
     b = integrate_cumulative(first.cum[0], line_mask=batch.line_mask_bool()[0])
     assert float(relative_error(a, b).max().item()) < 1e-6
+
+
+def test_marginal_counts_fill_preserves_minority_channel_proportions_and_nms() -> None:
+    """边缘比例空间峰值回填保留少数类比例、空间锚定到峰值、严格可复现且执行复合豁免 NMS。"""
+    from beatmorph.core.contracts.phigros import RPE_X_GRID_BINS, NoteType
+    from beatmorph.field.target import CHANNEL_INDEX
+    from beatmorph.generation.sampling import (
+        _marginal_stage_counts_fill,
+        _stage_counts_fill,
+    )
+
+    tap_c = int(CHANNEL_INDEX[NoteType.TAP])
+    flick_c = int(CHANNEL_INDEX[NoteType.FLICK])
+    t_slices = 64
+    ec = torch.zeros(1, 1, t_slices, RPE_X_GRID_BINS, 1, 5, dtype=torch.float32)
+    ec[0, 0, :, 40, 0, tap_c] = 0.75
+    ec[0, 0, :, 90, 0, flick_c] = 0.25
+
+    argmax_filled = _stage_counts_fill(ec)
+    assert int(argmax_filled[..., tap_c].sum().item()) == t_slices
+    assert int(argmax_filled[..., flick_c].sum().item()) == 0
+
+    gen_a = torch.Generator(device=ec.device).manual_seed(12345)
+    gen_b = torch.Generator(device=ec.device).manual_seed(12345)
+    marg_a = _marginal_stage_counts_fill(ec, generator=gen_a)
+    marg_b = _marginal_stage_counts_fill(ec, generator=gen_b)
+    assert torch.equal(marg_a, marg_b)
+
+    n_tap = int(marg_a[..., tap_c].sum().item())
+    n_flick = int(marg_a[..., flick_c].sum().item())
+    assert 8 <= n_flick <= 26
+    assert n_tap + n_flick == int(marg_a.sum().item())
+    assert int(marg_a[0, 0, :, 40, 0, tap_c].sum().item()) == n_tap
+    assert int(marg_a[0, 0, :, 90, 0, flick_c].sum().item()) == n_flick
+
+    # 2 事件切片：近邻 Tap (40 vs 42) 必须被 NMS 抑制，但同格复合 Flick (40) 必须被豁免
+    ec_nms = torch.zeros(1, 1, 1, RPE_X_GRID_BINS, 1, 5, dtype=torch.float32)
+    ec_nms[0, 0, 0, 40, 0, tap_c] = 1.00
+    ec_nms[0, 0, 0, 42, 0, tap_c] = 0.20
+    ec_nms[0, 0, 0, 40, 0, flick_c] = 0.80
+    gen_nms = torch.Generator(device=ec_nms.device).manual_seed(99)
+    filled_nms = _marginal_stage_counts_fill(ec_nms, generator=gen_nms)
+    assert float(filled_nms[0, 0, 0, 42, 0, tap_c].item()) == 0.0
+    if float(filled_nms.sum().item()) >= 2.0:
+        assert float(filled_nms[0, 0, 0, 40, 0, tap_c].item()) == 1.0
+        assert float(filled_nms[0, 0, 0, 40, 0, flick_c].item()) == 1.0
+
+
+def test_onset_logit_bias_conserves_total_onset_mass_and_dual_integration() -> None:
+    """起手通道对数几率偏置保持起手总期望计数与 HOLD_END 守恒，且全链路满足确定性与 M3 积分一致。"""
+    from beatmorph.core.contracts.phigros import NoteType
+    from beatmorph.field.integrate import integrate_cumulative, integrate_grid, relative_error
+    from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
+    from beatmorph.generation.sampling import _apply_onset_logit_bias
+
+    grid = make_grid(t_bins=T_BINS, x_bins=X_BINS)
+    counts = make_counts(k=K_LINES, grid=grid, events=6, holds=1, seed=17)
+    occ, _ = build_occlusion_batch(counts, ratio=0.5, seed=17)
+    batch = make_batch(k=K_LINES, grid=grid, counts=counts, occlusion=occ, audio_dim=TEST_AUDIO_DIM)
+    cfg_mask = ModelConfig(
+        d_model=16,
+        n_heads=2,
+        n_layers=2,
+        window=2,
+        global_period=2,
+        k_max=8,
+        audio_dim=TEST_AUDIO_DIM,
+        dropout=0.0,
+        mask_lambda=True,
+        stage_routing=True,
+    )
+    model = MaskedFieldModel(cfg_mask, grid).eval()
+    raw_out = model.forward_state(batch, batch.observed_counts(), occ)
+    tilted = _apply_onset_logit_bias(raw_out, (0.0, 0.0, 0.0, 0.5))
+
+    onset_idx = [
+        int(CHANNEL_INDEX[NoteType.TAP]),
+        int(CHANNEL_INDEX[NoteType.DRAG]),
+        int(CHANNEL_INDEX[NoteType.HOLD]),
+        int(CHANNEL_INDEX[NoteType.FLICK]),
+    ]
+    he_idx = int(HOLD_END_CHANNEL)
+    flick_idx = int(CHANNEL_INDEX[NoteType.FLICK])
+
+    raw_onset_mass = raw_out.lam[..., onset_idx].sum(dim=(3, 4, 5))
+    tilted_onset_mass = tilted.lam[..., onset_idx].sum(dim=(3, 4, 5))
+    assert torch.allclose(raw_onset_mass, tilted_onset_mass, atol=1e-6)
+    assert torch.allclose(raw_out.lam[..., he_idx], tilted.lam[..., he_idx], atol=1e-6)
+    assert float(tilted.lam[..., flick_idx].sum().item()) > float(
+        raw_out.lam[..., flick_idx].sum().item()
+    )
+
+    cfg_tilted = SamplingConfig.phigros_stage(
+        steps=4, seed=7, onset_logit_bias=(0.0, 0.0, 0.0, 0.5)
+    )
+    first = sample(model, batch, config=cfg_tilted)
+    second = sample(model, batch, config=cfg_tilted)
+    assert torch.equal(first.lam, second.lam)
+    assert first.cum is not None
+    assert first.cell_prob is not None
+    a = integrate_grid(first.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b = integrate_cumulative(first.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a, b).max().item()) < 1e-6
+    with pytest.raises(ValueError, match="onset_logit_bias"):
+        SamplingConfig.phigros_stage(steps=4, onset_logit_bias=(0.0, 0.0, 0.0, float("nan")))

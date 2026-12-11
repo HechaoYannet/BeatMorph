@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -28,7 +28,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from beatmorph.core.contracts.phigros import RPE_NOTE_WIDTH_RATIO_BASE, NoteType
-from beatmorph.field.target import CHANNEL_INDEX
+from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
 from beatmorph.generation.batch import FieldBatch, FieldOutput
 from beatmorph.generation.losses import cumulative_lambda_batched
 from beatmorph.generation.model import MaskedFieldModel
@@ -37,8 +37,8 @@ from beatmorph.generation.model import MaskedFieldModel
 Confidence = Literal["event_count", "peak_salience", "variance", "stratified"]
 #: 保留比例 schedule
 Schedule = Literal["linear", "cosine"]
-#: 被保留位置的写入方式：离散预期计数（默认，匹配稀疏输入）/ 二值「已确证」/ 直接写入 lambda
-StateFill = Literal["counts", "binary", "lambda"]
+#: 被保留位置的写入方式：离散确定计数 / 边缘比例空间峰值计数 / 二值「已确证」 / 直接写入 lambda
+StateFill = Literal["counts", "marginal_counts", "binary", "lambda"]
 #: 迭代揭示粒度：整 token `(b, k, t)` / 单格 / 整舞台时间片 `(b, :, t)`（RFC-0050 R3）
 RevealGranularity = Literal["token", "cell", "stage"]
 
@@ -52,7 +52,18 @@ DEFAULT_STRATIFIED_ACTIVE_THRESHOLD: float = 0.05
 _MIN_REFRAC_X_BINS: int = 9
 _TAP_CHANNEL: int = int(CHANNEL_INDEX[NoteType.TAP])
 _DRAG_CHANNEL: int = int(CHANNEL_INDEX[NoteType.DRAG])
+_HOLD_CHANNEL: int = int(CHANNEL_INDEX[NoteType.HOLD])
 _FLICK_CHANNEL: int = int(CHANNEL_INDEX[NoteType.FLICK])
+_HOLD_END_CHANNEL: int = int(HOLD_END_CHANNEL)
+_ONSET_CHANNELS: tuple[int, int, int, int] = (
+    _TAP_CHANNEL,
+    _DRAG_CHANNEL,
+    _HOLD_CHANNEL,
+    _FLICK_CHANNEL,
+)
+_SAMPLING_SEED_MULT: int = 1_000_003
+_SAMPLING_SEED_OFFSET: int = 0x5DEECE66D
+_TORCH_GEN_MASK: int = 0x7FFF_FFFF_FFFF_FFFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +73,13 @@ class SamplingConfig:
     Attributes:
         steps: 迭代步数，**必须 >= 2**。
         schedule: 保留比例 schedule（"linear" / "cosine"，两者都单调不减、末步为 1）。
-        confidence: 置信度口径（三候选之一）。
-        state_fill: 保留位置写入 "binary"（1.0）或 "lambda"（当前强度值）。
+        confidence: 置信度口径（四候选之一）。
+        state_fill: 保留位置写入 "counts" / "marginal_counts" / "binary" / "lambda"。
+        reveal_granularity: 揭示粒度（"token" / "cell" / "stage"）。
         variance_samples: `confidence="variance"` 时的随机前向次数（>= 2）。
         salience_window: 峰值显著性的邻域半径（tau/x 格）。
+        seed: `state_fill="marginal_counts"` 使用的确定性局部随机数种子。
+        onset_logit_bias: 可选 4 起手通道 `(tap, drag, hold, flick)` 对数几率偏置。
     """
 
     steps: int = DEFAULT_STEPS
@@ -75,16 +89,26 @@ class SamplingConfig:
     reveal_granularity: RevealGranularity = "token"
     variance_samples: int = 4
     salience_window: int = 1
+    seed: int = 0
+    onset_logit_bias: tuple[float, float, float, float] | None = None
 
     @classmethod
-    def phigros_stage(cls, *, steps: int = DEFAULT_STEPS) -> SamplingConfig:
-        """RFC-0050 R3 生产预设：舞台时间片同步揭示 + 分层锚点排序 + 硬核 NMS 计数回填。"""
+    def phigros_stage(
+        cls,
+        *,
+        steps: int = DEFAULT_STEPS,
+        seed: int = 0,
+        onset_logit_bias: tuple[float, float, float, float] | None = None,
+    ) -> SamplingConfig:
+        """RFC-0050 R3 升级预设：舞台时间片同步分层揭示 + 边缘比例空间峰值 NMS 状态回填。"""
         return cls(
             steps=steps,
             schedule="cosine",
             confidence="stratified",
-            state_fill="counts",
+            state_fill="marginal_counts",
             reveal_granularity="stage",
+            seed=seed,
+            onset_logit_bias=onset_logit_bias,
         )
 
     def __post_init__(self) -> None:
@@ -97,6 +121,14 @@ class SamplingConfig:
             raise ValueError("variance 置信度至少需要 2 次前向")
         if self.salience_window < 0:
             raise ValueError("salience_window 必须 >= 0")
+        if self.onset_logit_bias is not None:
+            if len(self.onset_logit_bias) != len(_ONSET_CHANNELS):
+                raise ValueError(
+                    f"onset_logit_bias 必须是长度为 {len(_ONSET_CHANNELS)} 的四元组，"
+                    f"得到 {len(self.onset_logit_bias)}",
+                )
+            if not all(math.isfinite(float(val)) for val in self.onset_logit_bias):
+                raise ValueError(f"onset_logit_bias 必须全部为有限浮点数：{self.onset_logit_bias}")
 
 
 def reveal_schedule(steps: int, schedule: Schedule = "cosine") -> tuple[float, ...]:
@@ -316,6 +348,200 @@ def _stage_counts_fill(ec: Tensor, *, line_mask: Tensor | None = None) -> Tensor
     )
 
 
+def _apply_onset_logit_bias(
+    output: FieldOutput,
+    bias: tuple[float, float, float, float],
+) -> FieldOutput:
+    """在保持起手总期望计数与 `HOLD_END` 强度严格守恒的前提下，调整 4 类起手通道概率。"""
+    if not any(float(val) != 0.0 for val in bias):
+        return output
+    channels = int(output.lam.shape[-1])
+    src = output.cell_prob if output.cell_prob is not None else output.lam
+    weights = torch.ones(channels, dtype=src.dtype, device=src.device)
+    onset_mask = torch.zeros(channels, dtype=torch.bool, device=src.device)
+    for ch_idx, b_val in zip(_ONSET_CHANNELS, bias, strict=True):
+        if ch_idx < channels:
+            weights[ch_idx] = math.exp(float(b_val))
+            onset_mask[ch_idx] = True
+    if not bool(onset_mask.any()):
+        return output
+    w_view = weights.reshape(1, 1, 1, 1, 1, channels)
+    mask_view = onset_mask.reshape(1, 1, 1, 1, 1, channels)
+    orig_onset = src[..., onset_mask].sum(dim=(3, 4, 5), keepdim=True)
+    weighted_onset = (src * w_view)[..., onset_mask].sum(dim=(3, 4, 5), keepdim=True)
+    scale = torch.where(
+        weighted_onset > 1e-30,
+        orig_onset / weighted_onset.clamp_min(1e-30),
+        torch.ones_like(weighted_onset),
+    )
+    mult = torch.where(mask_view, w_view * scale, torch.ones_like(w_view))
+    new_lam = output.lam * mult.to(dtype=output.lam.dtype)
+    new_prob = None if output.cell_prob is None else output.cell_prob * mult
+    return replace(output, lam=new_lam, cell_prob=new_prob)
+
+
+def _apply_nms_inhibition_inplace(
+    work: Tensor,
+    *,
+    k_i: int,
+    x_i: int,
+    s_i: int,
+    c_i: int,
+    refrac_bins: int,
+    x_bins: int,
+) -> None:
+    """在切片 `work (K_slice, X, S, C)` 上执行贴图硬核 NMS，并豁免 `TAP <-> DRAG/FLICK` 复合叠键。"""
+    channels = int(work.shape[-1])
+    if refrac_bins <= 0:
+        work[k_i, x_i, s_i, c_i] = 0.0
+        return
+    lo = max(0, x_i - refrac_bins)
+    hi = min(x_bins, x_i + refrac_bins + 1)
+    if channels > _HOLD_END_CHANNEL and c_i == _HOLD_END_CHANNEL:
+        work[k_i, lo:hi, s_i, _HOLD_END_CHANNEL] = 0.0
+        return
+    preserved: list[tuple[int, Tensor]] = []
+    if c_i == _TAP_CHANNEL:
+        for partner in (_DRAG_CHANNEL, _FLICK_CHANNEL):
+            if partner < channels:
+                preserved.append((partner, work[k_i, x_i, s_i, partner].clone()))
+    elif c_i in (_DRAG_CHANNEL, _FLICK_CHANNEL) and channels > _TAP_CHANNEL:
+        preserved.append((_TAP_CHANNEL, work[k_i, x_i, s_i, _TAP_CHANNEL].clone()))
+    for ch_id in range(channels):
+        if ch_id != _HOLD_END_CHANNEL:
+            work[k_i, lo:hi, s_i, ch_id] = 0.0
+    for partner_c, val in preserved:
+        work[k_i, x_i, s_i, partner_c] = val
+
+
+def _marginal_nms_fill_slice(
+    slices: Tensor,
+    *,
+    generator: torch.Generator,
+) -> Tensor:
+    """按 5 通道亚泊松无偏抽计数 + X 边缘 `(k, s, c)` 比例抽取 + 空间峰 `x*` 回填（含硬核 NMS）。"""
+    n_rows, k_slice, x_bins, sides, channels = slices.shape
+    slice_mu = slices.sum(dim=(1, 2, 3, 4))
+    base_n = torch.floor(slice_mu)
+    frac = slice_mu - base_n
+    rand_u = torch.rand(
+        slice_mu.shape,
+        generator=generator,
+        device=slices.device,
+        dtype=slice_mu.dtype,
+    )
+    max_cells = k_slice * x_bins * sides * channels
+    n_draws = (
+        (base_n + (rand_u < frac).to(dtype=slice_mu.dtype))
+        .to(dtype=torch.int64)
+        .clamp(min=0, max=max_cells)
+    )
+    out = torch.zeros_like(slices)
+    refrac_bins = _refrac_x_bins(x_bins)
+    active_rows = torch.nonzero(n_draws > 0, as_tuple=False).squeeze(-1).tolist()
+    for r_i in active_rows:
+        row_idx = int(r_i)
+        nd = int(n_draws[row_idx].item())
+        work = slices[row_idx].clone()
+        for _ in range(nd):
+            marg_ksc = work.sum(dim=1).reshape(-1)
+            tot_m = float(marg_ksc.sum().item())
+            if tot_m <= 1e-12:
+                break
+            pick = int(torch.multinomial(marg_ksc / tot_m, 1, generator=generator).item())
+            c_i = pick % channels
+            rem = pick // channels
+            s_i = rem % sides
+            k_i = rem // sides
+            x_i = int(work[k_i, :, s_i, c_i].argmax().item())
+            out[row_idx, k_i, x_i, s_i, c_i] = 1.0
+            _apply_nms_inhibition_inplace(
+                work,
+                k_i=k_i,
+                x_i=x_i,
+                s_i=s_i,
+                c_i=c_i,
+                refrac_bins=refrac_bins,
+                x_bins=x_bins,
+            )
+    return out
+
+
+def _marginal_token_counts_fill(ec: Tensor, *, generator: torch.Generator) -> Tensor:
+    """对每个 `(b, k, t)` token 执行边缘比例通道抽取 + 空间峰值 NMS 状态回填。"""
+    batch_size, n_lines, t_bins, x_bins, sides, channels = ec.shape
+    total_tokens = batch_size * n_lines * t_bins
+    slices = ec.reshape(total_tokens, 1, x_bins, sides, channels)
+    filled = _marginal_nms_fill_slice(slices, generator=generator)
+    return filled.reshape(ec.shape)
+
+
+def _marginal_stage_counts_fill(
+    ec: Tensor,
+    *,
+    generator: torch.Generator,
+    line_mask: Tensor | None = None,
+) -> Tensor:
+    """对每个整舞台时间片 `(b, :, t)` 执行 5 通道亚泊松守恒 + `(k, s, c)` 边缘比例 + 空间峰 NMS 回填。"""
+    masked_ec = (
+        ec
+        if line_mask is None
+        else ec * line_mask.reshape(ec.shape[0], ec.shape[1], 1, 1, 1, 1).to(dtype=ec.dtype)
+    )
+    batch_size, n_lines, t_bins, x_bins, sides, channels = masked_ec.shape
+    slices = (
+        masked_ec.permute(0, 2, 1, 3, 4, 5)
+        .contiguous()
+        .reshape(batch_size * t_bins, n_lines, x_bins, sides, channels)
+    )
+    filled = _marginal_nms_fill_slice(slices, generator=generator)
+    return (
+        filled.reshape(batch_size, t_bins, n_lines, x_bins, sides, channels)
+        .permute(0, 2, 1, 3, 4, 5)
+        .contiguous()
+    )
+
+
+def _make_fill_generator(
+    settings: SamplingConfig,
+    *,
+    device: torch.device,
+) -> torch.Generator | None:
+    """为 `marginal_counts` 构造隔离的确定性局部随机数发生器（不触碰全局 RNG）。"""
+    if settings.state_fill != "marginal_counts":
+        return None
+    gen = torch.Generator(device=device)
+    mixed_seed = (
+        int(settings.seed) * _SAMPLING_SEED_MULT + _SAMPLING_SEED_OFFSET
+    ) & _TORCH_GEN_MASK
+    gen.manual_seed(mixed_seed)
+    return gen
+
+
+def _fill_counts_values(
+    ec: Tensor,
+    *,
+    state_fill: StateFill,
+    reveal_granularity: RevealGranularity,
+    line_mask: Tensor,
+    generator: torch.Generator | None,
+) -> Tensor:
+    """按揭示粒度生成 `"counts"` 或 `"marginal_counts"` 的离散计数回填张量。"""
+    if state_fill == "marginal_counts":
+        if generator is None:
+            raise ValueError("marginal_counts 回填需要提供确定性 torch.Generator")
+        if reveal_granularity == "stage":
+            return _marginal_stage_counts_fill(ec, generator=generator, line_mask=line_mask)
+        if reveal_granularity == "token":
+            return _marginal_token_counts_fill(ec, generator=generator)
+        return torch.floor(ec + 0.5)
+    if reveal_granularity == "stage":
+        return _stage_counts_fill(ec, line_mask=line_mask)
+    if reveal_granularity == "token":
+        return _token_counts_fill(ec)
+    return torch.floor(ec + 0.5)
+
+
 def _fill_values(
     output: FieldOutput,
     batch: FieldBatch,
@@ -324,15 +550,18 @@ def _fill_values(
     reveal_granularity: RevealGranularity = "token",
     dtype: torch.dtype,
     ec_cached: Tensor | None = None,
+    generator: torch.Generator | None = None,
 ) -> Tensor:
-    """构造与 `output.lam` 同形的回填张量（Stage/Token/格离散计数 / 全 1 / lambda）。"""
-    if state_fill == "counts":
+    """构造与 `output.lam` 同形的回填张量（边缘计数 / 确定计数 / 全 1 / lambda）。"""
+    if state_fill in ("counts", "marginal_counts"):
         ec = expected_counts(output, batch) if ec_cached is None else ec_cached
-        if reveal_granularity == "stage":
-            return _stage_counts_fill(ec, line_mask=batch.line_mask_bool()).to(dtype=dtype)
-        if reveal_granularity == "token":
-            return _token_counts_fill(ec).to(dtype=dtype)
-        return torch.floor(ec + 0.5).to(dtype=dtype)
+        return _fill_counts_values(
+            ec,
+            state_fill=state_fill,
+            reveal_granularity=reveal_granularity,
+            line_mask=batch.line_mask_bool(),
+            generator=generator,
+        ).to(dtype=dtype)
     if state_fill == "binary":
         return torch.ones_like(output.lam, dtype=dtype)
     return output.lam.to(dtype=dtype)
@@ -562,8 +791,11 @@ def sample(
         token_agg: Literal["sum", "amax"] = (
             "sum" if settings.confidence in ("event_count", "stratified") else "amax"
         )
+        fill_gen = _make_fill_generator(settings, device=batch.line_mask.device)
         for target in schedule:
             output = model.forward_state(batch, state, occlusion)
+            if settings.onset_logit_bias is not None:
+                output = _apply_onset_logit_bias(output, settings.onset_logit_bias)
             variance = (
                 _variance_confidence(
                     model,
@@ -578,7 +810,7 @@ def sample(
             ec_step = (
                 expected_counts(output, batch)
                 if (
-                    settings.state_fill == "counts"
+                    settings.state_fill in ("counts", "marginal_counts")
                     or settings.reveal_granularity == "stage"
                     or settings.confidence == "stratified"
                 )
@@ -592,6 +824,7 @@ def sample(
                 reveal_granularity=settings.reveal_granularity,
                 dtype=state.dtype,
                 ec_cached=ec_step,
+                generator=fill_gen,
             )
             if settings.reveal_granularity == "stage":
                 assert ec_step is not None

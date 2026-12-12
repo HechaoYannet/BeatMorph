@@ -165,6 +165,10 @@ def bounded_gate_config(cfg: TrainConfig) -> TrainConfig:
         `gates.gate_samples is None` 时原样返回 `cfg`；否则返回深拷贝并只改 `data.max_samples`。
         **训练侧仍用原始 cfg**——这个副本只喂 `build_gate_inputs` 与 `gates_context`。
     """
+    if cfg.data.window_cache_standalone:
+        bounded = copy.deepcopy(cfg)
+        bounded.data.workers = 0
+        return bounded
     if cfg.gates.gate_samples is None:
         return cfg
     bounded = copy.deepcopy(cfg)

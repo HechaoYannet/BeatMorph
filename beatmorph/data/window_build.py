@@ -27,9 +27,10 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import shutil
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -91,6 +92,7 @@ class _ShardJob:
     directory: Path
     fingerprint: str
     first_shard: int
+    last_shard: int
     window_start: int
     window_stop: int
     shard_windows: int
@@ -128,10 +130,140 @@ def _run_shard_job(job: _ShardJob) -> tuple[int, int]:
     )
     for index in range(job.window_start, job.window_stop):
         writer.add(dataset[index])
-    return writer.close(), dataset.no_visible_context_fallbacks()
+    count = writer.close()
+    done_dir = job.directory / ".done_shards"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    for shard_idx in range(job.first_shard, job.last_shard):
+        (done_dir / f"shard-{shard_idx:05d}.done").write_text(
+            f"{job.fingerprint}\n", encoding="utf-8"
+        )
+    fallbacks = dataset.no_visible_context_fallbacks()
+    del dataset, writer
+    gc.collect()
+    return count, fallbacks
 
 
-def build_window_cache(  # noqa: PLR0915
+def _prepare_shard_jobs(
+    *,
+    build_config: DatasetConfig,
+    staging: Path,
+    fingerprint: str,
+    shard_windows: int,
+    n_windows: int,
+    n_shards: int,
+    jobs: int,
+    feature_dim: int,
+    has_valid_domain: bool,
+    resolved_encoding: AudioEncoding,
+    has_static_occl: bool,
+) -> tuple[list[_ShardJob], int]:
+    """清理多余历史 shard、统计可复用 shard 并生成待执行任务列表。"""
+    done_dir = staging / ".done_shards"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    for stray in staging.glob("part-*"):
+        if stray.is_dir():
+            try:
+                shard_idx = int(stray.name.split("-", 1)[1])
+            except ValueError:
+                continue
+            if shard_idx < 0 or shard_idx >= n_shards:
+                shutil.rmtree(stray, ignore_errors=True)
+
+    # 细粒度切块（每任务最多 4 个 shard）消除 tail straggler；worker 内显式 gc.collect() 控制内存，
+    # 避免 Windows 上 max_tasks_per_child 重建进程时的 NamedPipe 死锁。
+    chunk = min(4, max(1, (n_shards + jobs - 1) // jobs))
+    plan: list[_ShardJob] = []
+    resumed_windows = 0
+    for first in range(0, n_shards, chunk):
+        last = min(first + chunk, n_shards)
+        all_done = all(
+            (done_dir / f"shard-{s:05d}.done").is_file()
+            and (done_dir / f"shard-{s:05d}.done").read_text(encoding="utf-8").strip()
+            == fingerprint
+            and (staging / f"part-{s:06d}" / "meta.npy").is_file()
+            for s in range(first, last)
+        )
+        if all_done:
+            resumed_windows += min(last * shard_windows, n_windows) - first * shard_windows
+            continue
+        for s in range(first, last):
+            shutil.rmtree(staging / f"part-{s:06d}", ignore_errors=True)
+            (done_dir / f"shard-{s:05d}.done").unlink(missing_ok=True)
+        plan.append(
+            _ShardJob(
+                config=build_config,
+                directory=staging,
+                fingerprint=fingerprint,
+                first_shard=first,
+                last_shard=last,
+                window_start=first * shard_windows,
+                window_stop=min(last * shard_windows, n_windows),
+                shard_windows=int(shard_windows),
+                t_bins=int(build_config.t_window),
+                x_bins=int(build_config.x_bins),
+                sides=int(N_SIDES),
+                channels=int(N_CHANNELS),
+                feature_dim=feature_dim,
+                has_valid_domain=has_valid_domain,
+                audio_encoding=resolved_encoding,
+                has_static_occlusion=has_static_occl,
+            )
+        )
+    return plan, resumed_windows
+
+
+def _execute_shard_plan(
+    *,
+    plan: list[_ShardJob],
+    resumed_windows: int,
+    n_windows: int,
+    shard_windows: int,
+    n_workers: int,
+    started: float,
+    progress: Callable[[int, int], None] | None,
+) -> tuple[int, int]:
+    """执行未完成 shard 任务并汇报聚合进度。"""
+    written = resumed_windows
+    degraded = 0
+    log_step = max(shard_windows * 4, n_windows // 20, 1)
+    next_log = written + log_step
+    if not plan:
+        if progress is not None:
+            progress(written, n_windows)
+        return written, degraded
+    if len(plan) == 1:
+        count, fallbacks = _run_shard_job(plan[0])
+        written += count
+        degraded += fallbacks
+        if progress is not None:
+            progress(written, n_windows)
+        return written, degraded
+
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        futures = [pool.submit(_run_shard_job, job) for job in plan]
+        for fut in as_completed(futures):
+            count, fallbacks = fut.result()
+            written += count
+            degraded += fallbacks
+            if progress is not None:
+                progress(written, n_windows)
+            if written >= next_log or written == n_windows:
+                elapsed = max(time.perf_counter() - started, 1e-6)
+                rate = written / elapsed
+                eta_min = max(0.0, (n_windows - written) / rate / 60.0)
+                logger.info(
+                    "缓存进度：%d / %d 窗（%.1f%%）| %.1f win/s | ETA %.1f min",
+                    written,
+                    n_windows,
+                    100.0 * written / max(n_windows, 1),
+                    rate,
+                    eta_min,
+                )
+                next_log = written + log_step
+    return written, degraded
+
+
+def build_window_cache(
     config: DatasetConfig,
     *,
     root: Path,
@@ -196,59 +328,45 @@ def build_window_cache(  # noqa: PLR0915
     n_shards = (n_windows + shard_windows - 1) // shard_windows
 
     staging = directory.with_name(directory.name + ".partial")
-    if staging.exists():
-        shutil.rmtree(staging)
     staging.mkdir(parents=True, exist_ok=True)
 
     jobs = max(1, int(jobs))
-    chunk = max(1, (n_shards + jobs - 1) // jobs)
-    plan: list[_ShardJob] = []
-    for first in range(0, n_shards, chunk):
-        last = min(first + chunk, n_shards)
-        plan.append(
-            _ShardJob(
-                config=build_config,
-                directory=staging,
-                fingerprint=fingerprint,
-                first_shard=first,
-                window_start=first * shard_windows,
-                window_stop=min(last * shard_windows, n_windows),
-                shard_windows=int(shard_windows),
-                t_bins=int(build_config.t_window),
-                x_bins=int(build_config.x_bins),
-                sides=int(N_SIDES),
-                channels=int(N_CHANNELS),
-                feature_dim=feature_dim,
-                has_valid_domain=has_valid_domain,
-                audio_encoding=resolved_encoding,
-                has_static_occlusion=has_static_occl,
-            )
-        )
+    plan, resumed_windows = _prepare_shard_jobs(
+        build_config=build_config,
+        staging=staging,
+        fingerprint=fingerprint,
+        shard_windows=int(shard_windows),
+        n_windows=n_windows,
+        n_shards=n_shards,
+        jobs=jobs,
+        feature_dim=feature_dim,
+        has_valid_domain=has_valid_domain,
+        resolved_encoding=resolved_encoding,
+        has_static_occl=has_static_occl,
+    )
+    n_workers = min(jobs, len(plan))
     logger.info(
-        "构建窗口缓存 v3（%s / static_occl=%s）：%d 窗 / %d shard / %d 进程 ⇒ %s",
+        "构建窗口缓存 v3（%s / static_occl=%s）：%d 窗（复用 %d） / %d shard / %d 任务 / %d 进程 ⇒ %s",
         resolved_encoding,
         has_static_occl,
         n_windows,
+        resumed_windows,
         n_shards,
         len(plan),
+        n_workers,
         directory,
     )
 
     started = time.perf_counter()
-    written = 0
-    degraded = 0
-    if len(plan) == 1:
-        count, fallbacks = _run_shard_job(plan[0])
-        written, degraded = count, fallbacks
-        if progress is not None:
-            progress(written, n_windows)
-    else:
-        with ProcessPoolExecutor(max_workers=len(plan)) as pool:
-            for count, fallbacks in pool.map(_run_shard_job, plan):
-                written += count
-                degraded += fallbacks
-                if progress is not None:
-                    progress(written, n_windows)
+    written, degraded = _execute_shard_plan(
+        plan=plan,
+        resumed_windows=resumed_windows,
+        n_windows=n_windows,
+        shard_windows=int(shard_windows),
+        n_workers=n_workers,
+        started=started,
+        progress=progress,
+    )
 
     index = WindowCacheIndex(
         split=build_config.split,
@@ -274,6 +392,7 @@ def build_window_cache(  # noqa: PLR0915
             f"窗口缓存不完整：盘上 {on_disk} / 本次写入 {written} / 索引 {n_windows}"
             f"（未写 index.json，目录留在 {staging}）"
         )
+    shutil.rmtree(staging / ".done_shards", ignore_errors=True)
     if directory.exists():
         shutil.rmtree(directory)
     staging.rename(directory)

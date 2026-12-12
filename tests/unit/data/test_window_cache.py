@@ -600,3 +600,49 @@ def test_rfc0049_v3_uint8_chan_standalone_and_permute_lines(tmp_path: Path) -> N
     # standalone 找不到缓存时必须 fail-fast 抛 WindowCacheError，绝不静默回退
     with pytest.raises(WindowCacheError):
         ChartPairDataset(replace(standalone_cfg, window_cache_dir=tmp_path / "missing_wc"))
+
+
+def test_build_window_cache_resumes_verified_partial_shards(tmp_path: Path) -> None:
+    """中断留下的 `.partial` 经指纹与 `.done_shards` 校验后应跳过已完成 shard，仅重跑缺失 shard。"""
+    import shutil
+
+    ds = _dataset(tmp_path, SPECS)
+    assert len(ds) >= 3
+    wc_root = tmp_path / "wc_resume"
+    report = build_window_cache(
+        ds.config,
+        root=wc_root,
+        seed=ds.config.seed,
+        shard_windows=1,
+        jobs=1,
+    )
+    partial = report.directory.with_name(report.directory.name + ".partial")
+    shutil.move(str(report.directory), str(partial))
+    for name in ("index.json", "cache_manifest.json"):
+        (partial / name).unlink(missing_ok=True)
+
+    done_dir = partial / ".done_shards"
+    done_dir.mkdir(parents=True, exist_ok=True)
+    for s in range(report.n_shards):
+        (done_dir / f"shard-{s:05d}.done").write_text(f"{report.fingerprint}\n", encoding="utf-8")
+
+    # 模拟第 0 shard 已完成（保留哨兵文件检查不被删），第 1 shard 缺失、第 2 shard 指纹过期
+    sentinel = partial / "part-000000" / "sentinel.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    shutil.rmtree(partial / "part-000001")
+    (done_dir / "shard-00001.done").unlink()
+    if report.n_shards > 2:
+        (done_dir / "shard-00002.done").write_text("stale_fp\n", encoding="utf-8")
+
+    resumed = build_window_cache(
+        ds.config,
+        root=wc_root,
+        seed=ds.config.seed,
+        shard_windows=1,
+        jobs=report.n_shards,
+    )
+    assert resumed.n_windows == len(ds)
+    assert (resumed.directory / "part-000000" / "sentinel.txt").is_file()
+    ds_cached = ChartPairDataset(replace(ds.config, window_cache_dir=wc_root))
+    for i in range(len(ds)):
+        _assert_same_sample(ds[i], ds_cached[i], i)

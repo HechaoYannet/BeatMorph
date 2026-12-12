@@ -86,3 +86,16 @@ def test_gate_samples_must_be_positive() -> None:
     cfg.gates.gate_samples = 0
     with pytest.raises(ConfigError):
         assert_valid_config(cfg)
+
+
+def test_bounded_gate_config_preserves_max_samples_for_standalone_cache() -> None:
+    """`window_cache_standalone=True` 时必须保留 `data.max_samples`，避免便携缓存指纹失配。"""
+    cfg = _config()
+    cfg.data.window_cache_standalone = True
+    cfg.data.workers = 8
+
+    bounded = bounded_gate_config(cfg)
+
+    assert bounded is not cfg
+    assert bounded.data.max_samples is None
+    assert bounded.data.workers == 0

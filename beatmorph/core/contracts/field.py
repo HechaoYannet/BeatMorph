@@ -67,7 +67,7 @@ class ChartFieldSpec:
     dx: float = RPE_X_GRID_DX
     x_min: float = RPE_X_GRID_MIN
     x_max: float = RPE_X_GRID_MAX
-    sides: int = len(Side)
+    sides: int = len(Side)  # noqa: RUF009
     channels: int = len(NoteType) + 1
 
     def assert_grid(self) -> None:
@@ -117,12 +117,14 @@ def x_bin_index(x: float, spec: ChartFieldSpec) -> int | None:
 
     闭区间右端 x == x_max 归入最后一桶；域外返回 None（**不钳位**）。
     """
-    if x < spec.x_min or x > spec.x_max:
+    if not (spec.x_min <= x <= spec.x_max):
         return None
     if x == spec.x_max:
         return spec.x_bins - 1
     index = int((x - spec.x_min) // spec.dx)
-    if index < 0 or index >= spec.x_bins:
+    if index >= spec.x_bins:
+        return spec.x_bins - 1
+    if index < 0:
         return None
     return index
 

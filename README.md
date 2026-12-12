@@ -18,21 +18,19 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-11** ｜ 交接人：主会话（[RFC-0051](docs/decisions/RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md) 全链落地并通过 600 谱 `v3` 显存安全与生产超参标定）
+> 上次交接：**2026-12-12** ｜ 交接人：主会话（`BeatMorph-Phira-3K-v1` 精选抽选、`v3` 独立缓存、CUDA 门禁与 ModelScope 私有仓全量上传就绪）
 
 ### 当前状态
 
-- **架构与推理管线**：
-  - `FieldHead` 已升级空间感知通道头（`spatial_channel_head` + `FieldHead` 激活检查点）+ 多尺度衍生音频瞬态（`audio_transients`）+ Leave-One-Window-Out 可控风格条件（`style_conditioning` + 盲评 `val/ratio` + `val/nll_oracle_style_delta`），零重建复用既有 `v3` 紧凑缓存；
-  - 采样层已落地 `state_fill="marginal_counts"`、密度守恒 `onset_logit_bias` 与对数几率域 `style_cfg_scale` CFG。
-- **生产训练配置与 8 GB WDDM 护栏**：
-  - [phigros_masked.yaml](configs/phigros_masked.yaml) 与 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 已锁定 `batch_size=4, grad_accum_steps=4, lr=4.24e-4, warmup_steps=1000`（`22.91 win/s`、`4.0` 独立谱/步、本地与 55G AMD `--resume latest` 无缝接力）；
-  - 本地 8 GB 配置默认启用 `optim.max_vram_fraction=0.85`（进 `RESUME_IGNORED_KEYS`），彻底阻断 WDDM 共享内存回退与驱动 TDR 重启；云端 AMD 可选独立覆写 `batch_size=8, grad_accum_steps=4, lr=5.5e-4`。
-- **测试环境（Windows）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行，`pre-commit`、`mypy --strict`、fast 单测与 CUDA `G1/G3/G4` 门禁通过（`E1` 因 `.venv\Scripts\python.exe` `0xC0000142` 除外，训练传 `--skip-env-doctor`）。
+- **3K 精选集与 `v3` 便携缓存就绪**：
+  - `BeatMorph-Phira-3K-v1`（见 [phira-3000-curated-dataset-card.md](docs/knowledges/phira-3000-curated-dataset-card.md)）完成 `Train 2,600 / Val 200 / Test 200` 防泄漏切分（`chart_id=15831`《赴大荒》锁定 `test`、`K_clean <= 38`、近两年 `65.0%`）；
+  - `uint8_chan` `v3` 独立缓存（`36.97 GiB`：`train` `259,795` 窗 / `508` shard + `val` `21,066` 窗 / `42` shard）已通过 SHA-256 核验与 CUDA `G1/G3/G4` 门禁（`phigros_masked_amd --gates-only` 全绿），全量 `550/550` 分片与清单包已同步至 ModelScope 私有仓 `UnSultan/BeatMorph-Phira-3K-v1`（`v3_3000/`）。
+- **架构与生产配置**：[RFC-0051](docs/decisions/RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md)（`spatial_channel_head` + `audio_transients` + `style_conditioning` + `marginal_counts`）已落地；[phigros_masked.yaml](configs/phigros_masked.yaml) 与 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 锁定 `batch_size=4, grad_accum_steps=4, lr=4.24e-4`（8 GB WDDM 开 `max_vram_fraction=0.85`，55G AMD 可选覆写 `B=8, M=4, lr=5.5e-4`）。
+- **测试环境（Windows）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行，`pre-commit`、`mypy --strict`、单元测试与 CUDA 门禁通过（训练传 `--skip-env-doctor`）。
 
 ### 下一步
 
-1. **构建 3,000 精选谱 `v3` 缓存并启动扩规模训练**：用 `scripts/clean_dataset.py` 生成 3,000 谱 `uint8_chan` `v3` 清单，在本地 8 GB（`max_vram_fraction=0.85`）或 55G AMD 实例跑 `phigros_masked*.yaml` 观察完整 Epoch `val/ratio`、`val/nll_oracle_style_delta` 与可控 `.pez` 生成质量；若 3,000 谱长尾含 `K >= 56` 且仅在本地 8 GB 跑，按需覆写 `optim.batch_size=2 optim.grad_accum_steps=8`。
+1. **云端 55G AMD 扩规模训练**：在 AMD 实例流式下载解压 `UnSultan/BeatMorph-Phira-3K-v1`（`v3_3000/`），使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 配合 `data.manifest_path=data/processed/pairs_3000_v1.json` 跑通多 Epoch 长训，观测 `val/ratio`、`val/nll_oracle_style_delta` 与 `test` 盲测（`chart_id=15831`）可控 `.pez` 生成质量。
 
 ## 系统架构
 

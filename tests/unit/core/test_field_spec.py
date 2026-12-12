@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 
 from beatmorph.core.contracts import (
@@ -138,6 +140,14 @@ def test_x_bin_index_outside_returns_none_without_clamping() -> None:
     spec = _spec()
     assert x_bin_index(spec.x_min - 1e-9, spec) is None
     assert x_bin_index(spec.x_max + 1e-9, spec) is None
+
+
+def test_x_bin_index_float64_near_x_max_inside_domain() -> None:
+    spec = _spec()
+    assert x_bin_index(674.9999999999999, spec) == spec.x_bins - 1
+    assert x_bin_index(math.nextafter(spec.x_max, -math.inf), spec) == spec.x_bins - 1
+    assert x_bin_index(math.nextafter(spec.x_max, math.inf), spec) is None
+    assert x_bin_index(math.nan, spec) is None
 
 
 def test_x_bin_index_is_monotone_and_contiguous() -> None:

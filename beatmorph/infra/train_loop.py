@@ -19,6 +19,7 @@ Lightning 后端仍然提供，并在缺失时给出可操作的报错（而不�
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -303,8 +304,12 @@ class ValBatchSource(Protocol):
 
 
 def event_total(batch: FieldBatch) -> float:
-    """批内事件总数（`counts` 缺失时视为 0）。"""
-    return 0.0 if batch.counts is None else float(batch.counts.sum())
+    """批内事件总数（`counts` 缺失时回退读 `sparse_targets.counts_tok`）。"""
+    if batch.counts is not None:
+        return float(batch.counts.sum())
+    if batch.sparse_targets is not None:
+        return float(batch.sparse_targets.counts_tok.sum())
+    return 0.0
 
 
 def draw_until_min_events(
@@ -734,9 +739,18 @@ def build_gate_inputs(
     def to_device(batch: FieldBatch) -> FieldBatch:
         return batch if target_device is None else batch.to(target_device)
 
-    # 门禁批必须**非空**：空批上的 G1/G3 都是空过（见 `BatchSource.batch` 的说明）。
+    # 门禁批必须**非空**，且门禁始终走单 BPM 稠密 6D 张量口径（G3/G4/constant_baseline_for 依赖）。
+    gate_source: BatchSource = source
+    if isinstance(source, ManifestBatchSource) and (
+        bool(source.cfg.data.fast_sparse_targets) or bool(source.cfg.data.multi_bpm_batch)
+    ):
+        gate_src_cfg = copy.deepcopy(source.cfg)
+        gate_src_cfg.data.fast_sparse_targets = False
+        gate_src_cfg.data.multi_bpm_batch = False
+        gate_src_cfg.data.workers = 0
+        gate_source = ManifestBatchSource(gate_src_cfg, split=source.split, seed=source.seed)
     min_events = max(0, int(gates.batch_min_events))
-    g1_batch = to_device(source.batch(masked=True, min_events=min_events))
+    g1_batch = to_device(gate_source.batch(masked=True, min_events=min_events))
     # G3 的样本数显式给足：样本太少时模型可以在预算内背下小批，基线对照失效
     g3_samples = max(1, int(gates.baseline_samples))
     # G3 的前向按样本维分段（plan 07 §9-15）：真实窗口上 samples=16 一次性前向会 OOM，
@@ -746,7 +760,7 @@ def build_gate_inputs(
     # G3 的基线是**全事件**口径的闭式常数基线（`N·(1+log(|Ω|/N))`，plan 03 的 `constant_baseline_nll`），
     # 因此 G3 必须在**无遮盖**批上比：遮盖路径的 loss 是「只监督被遮盖事件 + 重标定 1/r」，
     # 与全事件基线不在同一测度上（§4.3 的配对纪律）。
-    g3_batch = to_device(source.batch(masked=False, samples=g3_samples, min_events=min_events))
+    g3_batch = to_device(gate_source.batch(masked=False, samples=g3_samples, min_events=min_events))
     # RFC-0037 R4（原 P0）：门禁臂**固定 fp32**——bf16 下同臂重复运行噪声 2.8×
     # （RFC-0036 §2.3 实测），任何阈值化读数都不可解释；fp32 同进程逐位一致。
     # 训练本身仍用 cfg.optim.precision，不受影响。
@@ -1445,6 +1459,20 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     apply_vram_fraction_limit(cfg.optim.max_vram_fraction, target_device)
     # 注意：--device cuda 必须同时搬批次（plan 07 §9-22）；只搬模型会让训练路径直接失败。
     model = model_from_config(cfg, first_batch.grid, seed=cfg.optim.seed).to(target_device)
+    if resume_from is None and getattr(cfg.run, "init_from", None):
+        init_path = Path(str(cfg.run.init_from))
+        if not init_path.is_file():
+            raise FileNotFoundError(f"run.init_from 指定的权重不存在：{init_path}")
+        raw_ckpt = torch.load(init_path, map_location=target_device, weights_only=False)
+        state_dict = (
+            raw_ckpt["model_state"]
+            if isinstance(raw_ckpt, Mapping) and "model_state" in raw_ckpt
+            else raw_ckpt
+        )
+        model.load_state_dict(dict(state_dict), strict=True)
+        logger.info(
+            "热启动（RFC-0054）：已 strict=True 载入初始权重 %s（step 从 1 起计）", init_path
+        )
     if bool(cfg.optim.train_head_only):
         # 诊断用：冻结除输出头以外的一切（见 OptimConfig.train_head_only）。
         frozen = 0
@@ -1927,6 +1955,14 @@ class ManifestBatchSource:
             from beatmorph.data.dataset import ChartPairDataset, DatasetConfig
 
             data = self.cfg.data
+            is_train_split = self.split == str(data.split_train)
+            fast_ok = (
+                bool(data.fast_sparse_targets)
+                and is_train_split
+                and bool(self.cfg.model.mask_lambda)
+                and str(self.cfg.model.head) == "factorized"
+                and float(self.cfg.optim.cell_entropy_weight) <= 0.0
+            )
             self._dataset = ChartPairDataset(
                 DatasetConfig(
                     manifest_path=Path(data.manifest_path),
@@ -1944,10 +1980,11 @@ class ManifestBatchSource:
                     scorable_target=bool(data.scorable_target),
                     clean_chart=bool(data.clean_chart),
                     world_space_tracks=bool(data.world_space_tracks),
-                    permute_lines=(
-                        bool(data.permute_lines) and self.split == str(data.split_train)
-                    ),
+                    permute_lines=(bool(data.permute_lines) and is_train_split),
                     allow_full_mask=bool(self.cfg.model.mask_lambda),
+                    mixed_occlusion=(bool(data.mixed_occlusion) and is_train_split),
+                    multi_bpm_batch=(bool(data.multi_bpm_batch) and is_train_split),
+                    fast_sparse_targets=fast_ok,
                     window_cache_standalone=bool(data.window_cache_standalone),
                     window_cache_audio_encoding=str(data.window_cache_audio_encoding),
                     index_jobs=int(data.index_jobs),
@@ -2184,13 +2221,21 @@ class ManifestBatchSource:
                     # 于是「批 <-> 槽位」这个对应关系能穿过进程边界回来。
                     yield [-(stop + 1), *(int(value) for value in order[start:stop])]
 
+            multi_bpm = bool(self.cfg.data.multi_bpm_batch) and self.split == str(
+                self.cfg.data.split_train
+            )
+            collate_impl = (
+                partial(collate_field_batch, allow_multi_bpm=True)
+                if multi_bpm
+                else collate_field_batch
+            )
             loader = DataLoader(
                 _SlotTaggedDataset(
                     dataset,
                     epoch=(self._epoch if bool(self.cfg.data.epoch_remask) else 0),
                 ),
                 batch_sampler=_indices(),
-                collate_fn=partial(_collate_with_slot, collate_field_batch),
+                collate_fn=partial(_collate_with_slot, collate_impl),
                 num_workers=workers,
                 persistent_workers=True,
                 prefetch_factor=2,
@@ -2253,7 +2298,14 @@ class ManifestBatchSource:
             windows = [sample_fn(index, epoch=eff_epoch) for index in indices]
         else:
             windows = [dataset[index] for index in indices]
-        batch = collate_field_batch(windows)
+        multi_bpm = bool(self.cfg.data.multi_bpm_batch) and self.split == str(
+            self.cfg.data.split_train
+        )
+        batch = (
+            collate_field_batch(windows, allow_multi_bpm=True)
+            if multi_bpm
+            else collate_field_batch(windows)
+        )
         if not masked:
             batch = _drop_occlusion(batch)
         return batch
@@ -2905,4 +2957,4 @@ def _drop_occlusion(batch: FieldBatch) -> FieldBatch:
     """去掉遮盖（G3 的无遮盖口径）。"""
     from dataclasses import replace
 
-    return replace(batch, occlusion=None)
+    return replace(batch, occlusion=None, token_occlusion=None)

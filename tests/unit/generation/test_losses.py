@@ -140,9 +140,9 @@ def test_unreweighted_loss_undercounts_by_exactly_r(ratio: float) -> None:
     truth = constant_baseline_lambda(n_events, omega)
     best_c, _ = _best_scale(batch, reweight="none", truth=truth)
     achieved = best_c * (truth * omega) / n_events
-    assert achieved == pytest.approx(
-        stats.ratio, rel=M4_TOL
-    ), f"r={stats.ratio:.3f} 时未重标定的积分占比 {achieved:.3f}（应约等于 r）"
+    assert achieved == pytest.approx(stats.ratio, rel=M4_TOL), (
+        f"r={stats.ratio:.3f} 时未重标定的积分占比 {achieved:.3f}（应约等于 r）"
+    )
 
 
 @pytest.mark.parametrize("ratio", [0.25, 0.5, 0.75])

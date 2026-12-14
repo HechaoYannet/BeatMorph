@@ -317,12 +317,14 @@ class WindowCacheWriter:
         self._non_token_block = 0
 
     # ── 写入 ────────────────────────────────────────────────────
-    def add(self, sample: PairSample) -> None:  # noqa: PLR0915
+    def add(self, sample: PairSample) -> None:  # noqa: PLR0912, PLR0915
         """登记一个窗口样本（顺序**必须**等于窗口下标 0,1,2,...）。
 
         Raises:
             WindowCacheError: 形状与索引声明不符，或遮盖不是 token 区块结构。
         """
+        if sample.counts is None or sample.occlusion is None:
+            raise WindowCacheError("WindowCacheWriter 需要稠密 counts 与 occlusion")
         counts = np.asarray(sample.counts.numpy(), dtype=np.int16)
         if counts.shape[1:] != (self._t_bins, self._x_bins, self._sides, self._channels):
             raise WindowCacheError(
@@ -804,8 +806,10 @@ class WindowCacheReader:
         allow_full_mask: bool = False,
         permute_lines: bool = False,
         permute_seed: int = 0,
+        mixed_topology: bool = False,
+        fast_sparse: bool = False,
     ) -> PairSample:
-        """重建第 `index` 个窗口的 `PairSample`（按编码反量化并可选动态线轴置换）。"""
+        """重建第 `index` 个窗口的 `PairSample`（支持稀疏零 6D 分配与混合拓扑遮盖）。"""
         from beatmorph.core.contracts import BpmPoint
         from beatmorph.data.dataset import (
             _OCCLUSION_SEED_STEP,
@@ -829,12 +833,9 @@ class WindowCacheReader:
         meta = shard.meta[local]
         k = int(meta[0])
         shape = (k, self._index.t_bins, self._index.x_bins, self._index.sides, self._index.channels)
-        counts = np.zeros(shape, dtype=np.int16)
         c_start, c_stop = int(shard.counts_ptr[local]), int(shard.counts_ptr[local + 1])
         nz_idx = np.asarray(shard.counts_idx[c_start:c_stop], dtype=np.int64)
         nz_val = np.asarray(shard.counts_val[c_start:c_stop], dtype=np.int64)
-        if c_stop > c_start:
-            counts.reshape(-1)[nz_idx] = shard.counts_val[c_start:c_stop]
         row_index = int(meta[6])
         window_index = int(meta[7])
         if dynamic_cosine_seed is not None:
@@ -853,6 +854,7 @@ class WindowCacheReader:
                 seed_step=_OCCLUSION_SEED_STEP,
                 seed_modulus=_SEED_MODULUS,
                 allow_full_mask=allow_full_mask,
+                mixed_topology=mixed_topology,
             )
         else:
             if shard.occl_ptr is None or shard.occl_tok is None:
@@ -865,7 +867,6 @@ class WindowCacheReader:
             if o_stop > o_start:
                 token.reshape(-1)[shard.occl_tok[o_start:o_stop]] = True
         assert_hold_pairs_not_split_sparse(shape, nz_idx, token)
-        counts_t = torch.as_tensor(counts)
         token_t = torch.as_tensor(token, dtype=torch.bool)
         t_start, t_stop = int(shard.tracks_ptr[local]), int(shard.tracks_ptr[local + 1])
         tracks = torch.as_tensor(
@@ -879,20 +880,61 @@ class WindowCacheReader:
             else:
                 vdm_np = np.array(raw_vdm, dtype=np.bool_, copy=True)
             valid_domain_mask = torch.as_tensor(vdm_np)
+
+        perm_np: NDArray[np.int64] | None = None
         if permute_lines and k > 1:
-            perm = torch.as_tensor(
-                line_slot_permutation(
-                    k,
-                    seed=_window_seed(permute_seed, row_index, window_index),
-                ),
-                dtype=torch.long,
+            perm_np = np.asarray(
+                line_slot_permutation(k, seed=_window_seed(permute_seed, row_index, window_index)),
+                dtype=np.int64,
             )
+            perm = torch.as_tensor(perm_np, dtype=torch.long)
             tracks = tracks[perm].contiguous()
-            counts_t = counts_t[perm].contiguous()
             token_t = token_t[perm].contiguous()
             if valid_domain_mask is not None:
                 valid_domain_mask = valid_domain_mask[perm].contiguous()
-        occlusion_t = token_t.reshape(k, self._index.t_bins, 1, 1, 1).expand(shape)
+
+        counts_t: torch.Tensor | None = None
+        occlusion_t: torch.Tensor | None = None
+        sparse_counts_tok: torch.Tensor | None = None
+        sparse_event_kt: torch.Tensor | None = None
+        sparse_event_cell: torch.Tensor | None = None
+        sparse_event_val: torch.Tensor | None = None
+        if fast_sparse:
+            cells_per_token = (
+                int(self._index.x_bins) * int(self._index.sides) * int(self._index.channels)
+            )
+            t_bins = int(self._index.t_bins)
+            counts_tok_np = np.zeros((k, t_bins), dtype=np.int16)
+            if nz_idx.size > 0:
+                tok_flat = nz_idx // cells_per_token
+                k_idx = tok_flat // t_bins
+                t_idx = tok_flat % t_bins
+                cell_idx = nz_idx % cells_per_token
+                np.add.at(counts_tok_np, (k_idx, t_idx), nz_val)
+                if perm_np is not None:
+                    counts_tok_np = counts_tok_np[perm_np]
+                    inv_perm = np.empty(k, dtype=np.int64)
+                    inv_perm[perm_np] = np.arange(k, dtype=np.int64)
+                    k_idx = inv_perm[k_idx]
+                sparse_event_kt = torch.as_tensor(
+                    np.stack([k_idx, t_idx], axis=-1), dtype=torch.int32
+                )
+                sparse_event_cell = torch.as_tensor(cell_idx, dtype=torch.int32)
+                sparse_event_val = torch.as_tensor(nz_val, dtype=torch.float32)
+            else:
+                sparse_event_kt = torch.zeros((0, 2), dtype=torch.int32)
+                sparse_event_cell = torch.zeros((0,), dtype=torch.int32)
+                sparse_event_val = torch.zeros((0,), dtype=torch.float32)
+            sparse_counts_tok = torch.as_tensor(counts_tok_np, dtype=torch.int16)
+        else:
+            counts = np.zeros(shape, dtype=np.int16)
+            if c_stop > c_start:
+                counts.reshape(-1)[nz_idx] = shard.counts_val[c_start:c_stop]
+            counts_t = torch.as_tensor(counts)
+            if perm_np is not None:
+                counts_t = counts_t[torch.as_tensor(perm_np, dtype=torch.long)].contiguous()
+            occlusion_t = token_t.reshape(k, self._index.t_bins, 1, 1, 1).expand(shape)
+
         a_start, a_stop = int(shard.audio_ptr[local]), int(shard.audio_ptr[local + 1])
         raw_audio = shard.audio[a_start:a_stop]
         if self._index.audio_encoding == "uint8_chan":
@@ -924,11 +966,6 @@ class WindowCacheReader:
             line_tracks=tracks,
             line_mask=torch.ones(k, dtype=torch.bool),
             difficulty=torch.tensor(diff_val, dtype=torch.float32),
-            # `meta[1]` 是构建期的 `bpm_eff = 60 / J(tau_start)`；缓存里只可能有**训练计划**
-            # 产出的窗口，而计划把 BPM 变更点当阻塞条件 ⇒ 这些窗口全是 BPM 纯的，单段列表
-            # 与 `field.grid.local_bpm_points(...)` 在精确限制下**逐位相同**（RFC-0040）。
-            # 若这条前提被打破（例如把生成侧窗口塞进缓存），下面这行就会静默错位——
-            # 因此 `_window_is_safe` 是它的前置条件，不是优化。
             grid=FieldGrid(
                 x_bins=self._index.x_bins,
                 t_bins=self._index.t_bins,
@@ -950,6 +987,10 @@ class WindowCacheReader:
             tau_start_bins=int(meta[8]),
             style_ratios=style_ratios,
             token_occlusion=token_t,
+            sparse_counts_tok=sparse_counts_tok,
+            sparse_event_kt=sparse_event_kt,
+            sparse_event_cell=sparse_event_cell,
+            sparse_event_val=sparse_event_val,
         )
 
     # ── 廉价读数（**不物化稠密数组、不读音频**）──────────────────

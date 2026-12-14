@@ -55,6 +55,56 @@ def _is_bool_tensor(tensor: Tensor) -> bool:
     return tensor.dtype == torch.bool
 
 
+#: 稀疏事件先验容量与字段（RFC-0054 P1：废除训练路径 6D counts H2D 拷贝）
+@dataclass(frozen=True, slots=True)
+class SparseFieldTargets:
+    """训练热路径的紧凑稀疏场监督目标（与 `(B, K, T, X, S, C)` `counts` 严格等价）。
+
+    Attributes:
+        counts_tok: `(B, K, T)` int16 每个 token 内的事件总数。
+        event_bkt: `(N_nz, 3)` int32 非零格的 `(b, k, t)` 坐标。
+        event_cell: `(N_nz,)` int32 非零格在 `[0, X*S*C)` 内的平坦 cell 下标。
+        event_val: `(N_nz,)` float32 非零格计数。
+    """
+
+    counts_tok: Tensor
+    event_bkt: Tensor
+    event_cell: Tensor
+    event_val: Tensor
+
+    def to(self, device: torch.device | str) -> SparseFieldTargets:
+        """将稀疏目标张量搬运到目标设备。"""
+        target = torch.device(device)
+        return SparseFieldTargets(
+            counts_tok=self.counts_tok.to(target),
+            event_bkt=self.event_bkt.to(target),
+            event_cell=self.event_cell.to(target),
+            event_val=self.event_val.to(target),
+        )
+
+    def slice_samples(self, start: int, stop: int) -> SparseFieldTargets:
+        """按 batch 维 `[start, stop)` 切分稀疏目标。"""
+        lo, hi = int(start), int(stop)
+        sub_tok = self.counts_tok[lo:hi]
+        if int(self.event_bkt.shape[0]) == 0:
+            return SparseFieldTargets(
+                counts_tok=sub_tok,
+                event_bkt=self.event_bkt,
+                event_cell=self.event_cell,
+                event_val=self.event_val,
+            )
+        b_col = self.event_bkt[:, 0]
+        keep = (b_col >= lo) & (b_col < hi)
+        sub_bkt = self.event_bkt[keep].clone()
+        sub_bkt[:, 0] -= lo
+        return SparseFieldTargets(
+            counts_tok=sub_tok,
+            event_bkt=sub_bkt,
+            event_cell=self.event_cell[keep],
+            event_val=self.event_val[keep],
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class FieldBatch:
     """一次前向所需的全部输入（Plan 04 §3.1）。
@@ -92,6 +142,11 @@ class FieldBatch:
     tau_start_bins: Tensor | None = None
     style_ratios: Tensor | None = None
     token_occlusion: Tensor | None = None
+    sparse_targets: SparseFieldTargets | None = None
+    sample_cell_seconds: Tensor | None = None
+    sample_tau_seconds: Tensor | None = None
+    audio_lengths: Tensor | None = None
+    prefix_line_mask: bool = False
 
     # ── 便捷访问（不改变数据）───────────────────────────────────
     def n_lines(self) -> int:
@@ -135,12 +190,16 @@ class FieldBatch:
         return self.range_mask
 
     def verified_token_occlusion(self) -> Tensor | None:
-        """仅当 `occlusion` 确为 `token_occlusion` 的 6D broadcast 视图时返回 `(B, K, T)` bool。"""
+        """返回经验证的 `(B, K, T)` token 遮盖视图（稀疏快速路径或 6D broadcast 视图）。"""
         tok = self.token_occlusion
-        occ = self.occlusion
-        if tok is None or occ is None or not _is_bool_tensor(tok) or not _is_bool_tensor(occ):
+        if tok is None or not _is_bool_tensor(tok):
             return None
         if tuple(tok.shape) != (self.batch_size(), self.n_lines(), self.grid.t_bins):
+            return None
+        if self.counts is None and self.sparse_targets is not None and self.occlusion is None:
+            return tok
+        occ = self.occlusion
+        if occ is None or not _is_bool_tensor(occ):
             return None
         if occ.data_ptr() != tok.data_ptr() or occ.stride()[-3:] != (0, 0, 0):
             return None
@@ -228,6 +287,7 @@ class FieldBatch:
                 f"{tuple(self.extended_tracks.shape)} vs {tuple(self.line_tracks.shape)}",
             )
         self._assert_domain_and_phase_conditions(batch_size)
+        self._assert_timing_and_style(batch_size)
 
     def _assert_domain_and_phase_conditions(self, batch_size: int) -> None:
         if self.valid_domain_mask is not None:
@@ -256,6 +316,33 @@ class FieldBatch:
                 raise AssertionError(
                     f"tau_start_bins 必须是 ({batch_size},)，得到 {tuple(self.tau_start_bins.shape)}"
                 )
+
+    def _assert_timing_and_style(self, batch_size: int) -> None:
+        t_bins = int(self.grid.t_bins)
+        if self.sample_cell_seconds is not None and (
+            not torch.is_floating_point(self.sample_cell_seconds)
+            or tuple(self.sample_cell_seconds.shape) != (batch_size, t_bins)
+        ):
+            raise AssertionError(
+                f"sample_cell_seconds 必须是 ({batch_size}, {t_bins}) 浮点张量，得到 "
+                f"{tuple(self.sample_cell_seconds.shape)} ({self.sample_cell_seconds.dtype})"
+            )
+        if self.sample_tau_seconds is not None and (
+            not torch.is_floating_point(self.sample_tau_seconds)
+            or tuple(self.sample_tau_seconds.shape) != (batch_size, t_bins)
+        ):
+            raise AssertionError(
+                f"sample_tau_seconds 必须是 ({batch_size}, {t_bins}) 浮点张量，得到 "
+                f"{tuple(self.sample_tau_seconds.shape)} ({self.sample_tau_seconds.dtype})"
+            )
+        if self.audio_lengths is not None and (
+            self.audio_lengths.dtype not in {torch.int16, torch.int32, torch.int64}
+            or tuple(self.audio_lengths.shape) != (batch_size,)
+        ):
+            raise AssertionError(
+                f"audio_lengths 必须是 ({batch_size},) 整型张量，得到 "
+                f"{tuple(self.audio_lengths.shape)} ({self.audio_lengths.dtype})"
+            )
         if self.style_ratios is not None:
             if not torch.is_floating_point(self.style_ratios):
                 raise AssertionError(f"style_ratios 必须是浮点张量，得到 {self.style_ratios.dtype}")
@@ -297,8 +384,20 @@ class FieldBatch:
                     f"token_occlusion 必须是 {expected_tok}，得到 "
                     f"{tuple(self.token_occlusion.shape)}"
                 )
-            if self.counts is None:
-                raise AssertionError("给出了 token_occlusion 却没有 counts")
+            if self.counts is None and self.sparse_targets is None:
+                raise AssertionError("给出了 token_occlusion 却没有 counts 或 sparse_targets")
+        if self.sparse_targets is not None:
+            expected_tok = (self.batch_size(), self.n_lines(), self.grid.t_bins)
+            if tuple(self.sparse_targets.counts_tok.shape) != expected_tok:
+                raise AssertionError(
+                    f"sparse_targets.counts_tok 必须是 {expected_tok}，得到 "
+                    f"{tuple(self.sparse_targets.counts_tok.shape)}"
+                )
+            n_nz = int(self.sparse_targets.event_cell.shape[0])
+            if tuple(self.sparse_targets.event_bkt.shape) != (n_nz, 3) or tuple(
+                self.sparse_targets.event_val.shape
+            ) != (n_nz,):
+                raise AssertionError("sparse_targets 稀疏坐标与计数张量长度不一致")
 
     def assert_shapes(self) -> None:
         """形状与 dtype 断言；失败即抛。
@@ -348,10 +447,16 @@ class FieldBatch:
             sliced_tok: Tensor | None = verified_tok[lo:hi]
             assert sliced_tok is not None
             sliced_occ: Tensor | None = (
-                sliced_tok.unsqueeze(-1)
-                .unsqueeze(-1)
-                .unsqueeze(-1)
-                .expand(hi - lo, *self.field_shape())
+                None
+                if self.counts is None
+                and self.sparse_targets is not None
+                and self.occlusion is None
+                else (
+                    sliced_tok.unsqueeze(-1)
+                    .unsqueeze(-1)
+                    .unsqueeze(-1)
+                    .expand(hi - lo, *self.field_shape())
+                )
             )
         else:
             sliced_tok = None
@@ -372,6 +477,13 @@ class FieldBatch:
             tau_start_bins=cut_optional(self.tau_start_bins),
             style_ratios=cut_optional(self.style_ratios),
             token_occlusion=sliced_tok,
+            sparse_targets=(
+                None if self.sparse_targets is None else self.sparse_targets.slice_samples(lo, hi)
+            ),
+            sample_cell_seconds=cut_optional(self.sample_cell_seconds),
+            sample_tau_seconds=cut_optional(self.sample_tau_seconds),
+            audio_lengths=cut_optional(self.audio_lengths),
+            prefix_line_mask=self.prefix_line_mask,
         )
         sliced.assert_shapes()
         return sliced
@@ -395,7 +507,16 @@ class FieldBatch:
             moved_tok: Tensor | None = verified_tok.to(target)
             assert moved_tok is not None
             moved_occ: Tensor | None = (
-                moved_tok.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).expand(self.batch_field_shape())
+                None
+                if self.counts is None
+                and self.sparse_targets is not None
+                and self.occlusion is None
+                else (
+                    moved_tok.unsqueeze(-1)
+                    .unsqueeze(-1)
+                    .unsqueeze(-1)
+                    .expand(self.batch_field_shape())
+                )
             )
         else:
             moved_tok = None
@@ -416,6 +537,11 @@ class FieldBatch:
             tau_start_bins=move_optional(self.tau_start_bins),
             style_ratios=move_optional(self.style_ratios),
             token_occlusion=moved_tok,
+            sparse_targets=None if self.sparse_targets is None else self.sparse_targets.to(target),
+            sample_cell_seconds=move_optional(self.sample_cell_seconds),
+            sample_tau_seconds=move_optional(self.sample_tau_seconds),
+            audio_lengths=move_optional(self.audio_lengths),
+            prefix_line_mask=self.prefix_line_mask,
         )
         moved.assert_shapes()
         return moved
@@ -507,4 +633,5 @@ __all__ = [
     "N_ORDINARY_TRACKS",
     "FieldBatch",
     "FieldOutput",
+    "SparseFieldTargets",
 ]

@@ -168,8 +168,15 @@ def bounded_gate_config(cfg: TrainConfig) -> TrainConfig:
     if cfg.data.window_cache_standalone:
         bounded = copy.deepcopy(cfg)
         bounded.data.workers = 0
+        bounded.data.fast_sparse_targets = False
+        bounded.data.multi_bpm_batch = False
         return bounded
     if cfg.gates.gate_samples is None:
+        if cfg.data.fast_sparse_targets or cfg.data.multi_bpm_batch:
+            bounded = copy.deepcopy(cfg)
+            bounded.data.fast_sparse_targets = False
+            bounded.data.multi_bpm_batch = False
+            return bounded
         return cfg
     bounded = copy.deepcopy(cfg)
     bounded.data.max_samples = int(cfg.gates.gate_samples)
@@ -177,6 +184,8 @@ def bounded_gate_config(cfg: TrainConfig) -> TrainConfig:
     # （Windows spawn 要重新 import torch）会盖过收益，而门禁要的是**确定的耗时与显存**。
     # 训练侧仍按 `data.workers` 取批——它才是有 20,000 步的地方。
     bounded.data.workers = 0
+    bounded.data.fast_sparse_targets = False
+    bounded.data.multi_bpm_batch = False
     return bounded
 
 

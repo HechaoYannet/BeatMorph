@@ -143,12 +143,25 @@ def event_normalizer(batch: FieldBatch) -> float:
     空批（E_total == 0）时 D = 1 ⇒ 损失退化为积分项本身（与旧行为一致）。
     """
     if batch.counts is None:
-        return 1.0
+        if batch.sparse_targets is None:
+            return 1.0
+        counts_tok = batch.sparse_targets.counts_tok.to(dtype=torch.float32)
+        mask_tok = batch.line_mask_bool().to(dtype=torch.float32).unsqueeze(-1)
+        return max(float((counts_tok * mask_tok).sum()), 1.0)
     counts = batch.counts.to(dtype=torch.float32)
     mask = batch.line_mask_bool().to(dtype=torch.float32)
     while mask.dim() < counts.dim():
         mask = mask.unsqueeze(-1)
     return max(float((counts * mask).sum()), 1.0)
+
+
+def batch_cell_seconds(batch: FieldBatch, *, device: torch.device) -> Tensor:
+    """每个 `(b, 1, tau)` 格的时间宽度（秒）；支持跨曲网格合批（由 `FieldGrid` 派生）。"""
+    if batch.sample_cell_seconds is None:
+        return torch.as_tensor(
+            batch.grid.cell_seconds(), dtype=torch.float32, device=device
+        ).reshape(1, 1, -1)
+    return batch.sample_cell_seconds.to(device=device, dtype=torch.float32).unsqueeze(1)
 
 
 def measure_normalizer(batch: FieldBatch, *, subdomain: bool = False) -> float:
@@ -157,18 +170,20 @@ def measure_normalizer(batch: FieldBatch, *, subdomain: bool = False) -> float:
     - `subdomain=False`: 在全有效泊松域上求均值，下界 `1.0`；
     - `subdomain=True` 且存在遮盖: 与 $\\Omega_{\\text{occ}} = \\text{occlusion} \\cap \\text{valid\\_domain}$ 对齐，下界 `0.25`。
     """
-    cell_sec = torch.as_tensor(
-        batch.grid.cell_seconds(), dtype=torch.float32, device=batch.line_mask.device
-    )
+    cell_sec = batch_cell_seconds(batch, device=batch.line_mask.device)
     valid_bkt = batch.valid_domain_mask_bool() & batch.line_mask_bool().unsqueeze(-1)
-    use_sub = bool(subdomain and batch.occlusion is not None and batch.occlusion_bool().any())
-    if use_sub:
+    tok_occ = batch.verified_token_occlusion()
+    if subdomain and tok_occ is not None and bool(tok_occ.any()):
+        use_sub = True
+        valid_bkt = valid_bkt & tok_occ.to(device=valid_bkt.device)
+    elif subdomain and batch.occlusion is not None and bool(batch.occlusion_bool().any()):
+        use_sub = True
         occ_bkt = batch.occlusion_bool().any(dim=(-1, -2, -3))
         valid_bkt = valid_bkt & occ_bkt
+    else:
+        use_sub = False
     active_k = batch.line_mask_bool().sum(dim=1).clamp_min(1).to(dtype=torch.float32)
-    mean_valid_sec = (valid_bkt.to(dtype=torch.float32) * cell_sec.reshape(1, 1, -1)).sum(
-        dim=(1, 2)
-    ) / active_k
+    mean_valid_sec = (valid_bkt.to(dtype=torch.float32) * cell_sec).sum(dim=(1, 2)) / active_k
     rho_ref = 0.25 * batch.difficulty.to(dtype=torch.float32).clamp_min(4.0)
     floor = 0.25 if use_sub else 1.0
     return max(float((rho_ref * mean_valid_sec).sum().item()), floor)
@@ -183,12 +198,11 @@ def measure_normalizer_tensor(
 ) -> Tensor:
     """`measure_normalizer` 的零同步设备张量版（供 token 折叠训练通路使用）。"""
     device = batch.line_mask.device
-    cell_sec = torch.as_tensor(batch.grid.cell_seconds(), dtype=torch.float32, device=device)
+    cell_sec = batch_cell_seconds(batch, device=device)
     line_mask = batch.line_mask_bool()
     active_k = line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
-    mean_valid_sec = (domain_bkt.to(dtype=torch.float32) * cell_sec.reshape(1, 1, -1)).sum(
-        dim=(1, 2)
-    ) / active_k
+    valid_bkt = domain_bkt & line_mask.unsqueeze(-1)
+    mean_valid_sec = (valid_bkt.to(dtype=torch.float32) * cell_sec).sum(dim=(1, 2)) / active_k
     rho_ref = 0.25 * batch.difficulty.to(dtype=torch.float32).clamp_min(4.0)
     if subdomain:
         floor_t = torch.where(
@@ -220,7 +234,13 @@ def integral_term(
         lam = lam * _valid_domain_6d(batch, device=lam.device).to(dtype=lam.dtype)
     if subdomain and batch.occlusion is not None and bool(batch.occlusion_bool().any()):
         lam = lam * batch.occlusion_bool().to(device=lam.device, dtype=lam.dtype)
-    volumes = field_cell_volumes(batch.grid, ref=lam)
+    volumes = (
+        field_cell_volumes(batch.grid, ref=lam)
+        if batch.sample_cell_seconds is None
+        else (batch_cell_seconds(batch, device=lam.device) * float(batch.grid.dx)).reshape(
+            batch.batch_size(), 1, batch.grid.t_bins, 1, 1, 1
+        )
+    )
     per_line = (lam * volumes).sum(dim=(2, 3, 4, 5))
     return apply_line_mask_batched(per_line, line_active(batch))
 
@@ -570,6 +590,7 @@ __all__ = [
     "Reduction",
     "ReweightMode",
     "apply_line_mask_batched",
+    "batch_cell_seconds",
     "cumulative_lambda_batched",
     "event_normalizer",
     "event_term",

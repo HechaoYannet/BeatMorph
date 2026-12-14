@@ -85,31 +85,31 @@ def _assert_same_sample(original: object, cached: object, index: int) -> None:
         "audio_frame_start",
         "audio_padded_frames",
     ):
-        assert getattr(original, field) == getattr(
-            cached, field
-        ), f"index={index} 字段 {field} 不同"
+        assert getattr(original, field) == getattr(cached, field), (
+            f"index={index} 字段 {field} 不同"
+        )
     if original.valid_domain_mask is None or cached.valid_domain_mask is None:
-        assert (
-            original.valid_domain_mask is cached.valid_domain_mask
-        ), f"index={index} valid_domain_mask 一侧为 None"
+        assert original.valid_domain_mask is cached.valid_domain_mask, (
+            f"index={index} valid_domain_mask 一侧为 None"
+        )
     else:
         assert original.valid_domain_mask.dtype == cached.valid_domain_mask.dtype
         assert original.valid_domain_mask.shape == cached.valid_domain_mask.shape
-        assert torch.equal(
-            original.valid_domain_mask, cached.valid_domain_mask
-        ), f"index={index} valid_domain_mask 不是逐位一致"
+        assert torch.equal(original.valid_domain_mask, cached.valid_domain_mask), (
+            f"index={index} valid_domain_mask 不是逐位一致"
+        )
     if original.style_ratios is None or cached.style_ratios is None:
-        assert (
-            original.style_ratios is cached.style_ratios
-        ), f"index={index} style_ratios 一侧为 None"
+        assert original.style_ratios is cached.style_ratios, (
+            f"index={index} style_ratios 一侧为 None"
+        )
     else:
         assert original.style_ratios.dtype == torch.float32
         assert cached.style_ratios.dtype == torch.float32
         assert tuple(original.style_ratios.shape) == (4,)
         assert tuple(cached.style_ratios.shape) == (4,)
-        assert torch.equal(
-            original.style_ratios, cached.style_ratios
-        ), f"index={index} style_ratios 不是逐位一致"
+        assert torch.equal(original.style_ratios, cached.style_ratios), (
+            f"index={index} style_ratios 不是逐位一致"
+        )
 
 
 def _reader(tmp_path: Path, dataset: object) -> WindowCacheReader:

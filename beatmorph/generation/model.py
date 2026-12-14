@@ -42,10 +42,23 @@ from beatmorph.field.integrate import (
     log_softplus_lambda,
 )
 from beatmorph.field.loss import assert_lambda_valid
-from beatmorph.generation.batch import N_ORDINARY_TRACKS, FieldBatch, FieldOutput
+from beatmorph.generation.batch import (
+    N_ORDINARY_TRACKS,
+    FieldBatch,
+    FieldOutput,
+    SparseFieldTargets,
+)
+from beatmorph.generation.kernels import (
+    apply_rope_cached,
+    banded_sliding_window_sdpa,
+    fast_rmsnorm,
+    precompute_rope_cos_sin,
+    varlen_prefix_padded_sdpa,
+)
 from beatmorph.generation.losses import (
     Reduction,
     apply_line_mask_batched,
+    batch_cell_seconds,
     cumulative_lambda_batched,
     full_poisson_loss,
     masked_poisson_loss,
@@ -168,10 +181,7 @@ class _RMSNorm(nn.Module):
         self.eps = float(eps)
 
     def forward(self, x: Tensor) -> Tensor:
-        x_f = x.float()
-        rms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        normalized = (x_f * rms).to(dtype=x.dtype)
-        return normalized * self.weight.to(dtype=x.dtype)
+        return fast_rmsnorm(x, self.weight, self.eps)
 
 
 def _apply_rope_tensor(
@@ -263,6 +273,11 @@ class ModelConfig:
     audio_transients: bool = False
     style_conditioning: bool = False
     style_dropout: float = 0.5
+    periodic_tau_bias: bool = False
+    audio_time_mask_prob: float = 0.0
+    audio_time_mask_max_s: float = 0.16
+    audio_feat_dropout: float = 0.0
+    x_smooth_sigma_bins: float = 0.0
 
     def __post_init__(self) -> None:
         if self.d_model % 2 != 0:
@@ -279,6 +294,16 @@ class ModelConfig:
             raise ValueError(f"track_dropout 必须落在 [0, 1)，得到 {self.track_dropout}")
         if not 0.0 <= float(self.style_dropout) < 1.0:
             raise ValueError(f"style_dropout 必须落在 [0, 1)，得到 {self.style_dropout}")
+        if not 0.0 <= float(self.audio_time_mask_prob) <= 1.0:
+            raise ValueError(
+                f"audio_time_mask_prob 必须落在 [0, 1]，得到 {self.audio_time_mask_prob}"
+            )
+        if float(self.audio_time_mask_max_s) < 0.0:
+            raise ValueError(f"audio_time_mask_max_s 必须 >= 0，得到 {self.audio_time_mask_max_s}")
+        if not 0.0 <= float(self.audio_feat_dropout) < 1.0:
+            raise ValueError(f"audio_feat_dropout 必须落在 [0, 1)，得到 {self.audio_feat_dropout}")
+        if float(self.x_smooth_sigma_bins) < 0.0:
+            raise ValueError(f"x_smooth_sigma_bins 必须 >= 0，得到 {self.x_smooth_sigma_bins}")
 
     def layer_kinds(self) -> tuple[LayerKind, ...]:
         """层类型排布：每 `global_period` 层一个全局层；最后**必须**是全局层。"""
@@ -330,6 +355,51 @@ class _QKNormAttention(nn.Module):
         self.q_norm = _RMSNorm(self.head_dim)
         self.k_norm = _RMSNorm(self.head_dim)
 
+    def _build_fallback_sdpa_mask(
+        self,
+        *,
+        batch_size: int,
+        q_len: int,
+        k_len: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        attn_mask: Tensor | None,
+        key_padding_mask: Tensor | None,
+    ) -> tuple[Tensor | None, Tensor | None]:
+        """构造退化路径的 SDPA 掩码与全遮蔽行标记。"""
+        if attn_mask is None and key_padding_mask is None:
+            return None, None
+        if attn_mask is None and key_padding_mask is not None:
+            pad_1d = key_padding_mask.to(dtype=torch.bool).reshape(batch_size, 1, 1, k_len)
+            all_masked_rows = pad_1d.all(dim=-1, keepdim=True)
+            keep_1d = ~pad_1d
+            col0 = torch.where(
+                all_masked_rows, torch.ones_like(keep_1d[..., 0:1]), keep_1d[..., 0:1]
+            )
+            sdpa_mask = torch.cat([col0, keep_1d[..., 1:]], dim=-1) if k_len > 1 else col0
+            return sdpa_mask, all_masked_rows
+        mask = torch.zeros((batch_size, 1, q_len, k_len), dtype=dtype, device=device)
+        if attn_mask is not None:
+            if attn_mask.dtype == torch.bool:
+                add_m = torch.zeros_like(attn_mask, dtype=dtype).masked_fill(
+                    ~attn_mask, float("-inf")
+                )
+            else:
+                add_m = attn_mask.to(dtype=dtype)
+            if add_m.dim() == 2:
+                mask = mask + add_m.unsqueeze(0).unsqueeze(0)
+            elif add_m.dim() == 3:
+                mask = mask + add_m.unsqueeze(1)
+            else:
+                mask = mask + add_m
+        if key_padding_mask is not None:
+            pad = key_padding_mask.to(dtype=torch.bool).reshape(batch_size, 1, 1, k_len)
+            mask = mask.masked_fill(pad, float("-inf"))
+        all_masked_rows = torch.isneginf(mask).all(dim=-1, keepdim=True)
+        col0_f = torch.where(all_masked_rows, torch.zeros_like(mask[..., 0:1]), mask[..., 0:1])
+        sdpa_mask = torch.cat([col0_f, mask[..., 1:]], dim=-1) if k_len > 1 else col0_f
+        return sdpa_mask, all_masked_rows
+
     def forward(
         self,
         query: Tensor,
@@ -341,6 +411,11 @@ class _QKNormAttention(nn.Module):
         need_weights: bool = False,
         q_pos: Tensor | None = None,
         k_pos: Tensor | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        band_window: int | None = None,
+        valid_k_lens: Tensor | None = None,
+        valid_q_lens: Tensor | None = None,
+        use_triton_varlen: bool = True,
     ) -> tuple[Tensor, None]:
         _ = need_weights
         batch_size, q_len, _ = query.shape
@@ -350,51 +425,64 @@ class _QKNormAttention(nn.Module):
         v = self.v_proj(value).view(batch_size, k_len, self.n_heads, self.head_dim).transpose(1, 2)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        if self.use_rope and q_pos is not None:
-            q = _apply_rope_tensor(q, q_pos, max_period=self.max_period)
-            pos_k = q_pos if k_pos is None else k_pos
-            k = _apply_rope_tensor(k, pos_k, max_period=self.max_period)
+        if self.use_rope:
+            if rope_cos_sin is not None and k_len == q_len:
+                q = apply_rope_cached(q, rope_cos_sin[0], rope_cos_sin[1])
+                k = apply_rope_cached(k, rope_cos_sin[0], rope_cos_sin[1])
+            elif q_pos is not None:
+                q = _apply_rope_tensor(q, q_pos, max_period=self.max_period)
+                pos_k = q_pos if k_pos is None else k_pos
+                k = _apply_rope_tensor(k, pos_k, max_period=self.max_period)
 
-        sdpa_mask: Tensor | None = None
-        all_masked_rows: Tensor | None = None
-        if attn_mask is not None or key_padding_mask is not None:
-            mask = torch.zeros(
-                (batch_size, 1, q_len, k_len),
-                dtype=q.dtype,
-                device=q.device,
+        drop_p = self.dropout if self.training else 0.0
+        if band_window is not None and key_padding_mask is None:
+            out = banded_sliding_window_sdpa(
+                q,
+                k,
+                v,
+                window=int(band_window),
+                band_mask=attn_mask,
+                dropout_p=drop_p,
             )
-            if attn_mask is not None:
-                if attn_mask.dtype == torch.bool:
-                    add_m = torch.zeros_like(attn_mask, dtype=q.dtype).masked_fill(
-                        ~attn_mask, float("-inf")
-                    )
-                else:
-                    add_m = attn_mask.to(dtype=q.dtype)
-                if add_m.dim() == 2:
-                    mask = mask + add_m.unsqueeze(0).unsqueeze(0)
-                elif add_m.dim() == 3:
-                    mask = mask + add_m.unsqueeze(1)
-                else:
-                    mask = mask + add_m
-            if key_padding_mask is not None:
-                pad = key_padding_mask.to(dtype=torch.bool).reshape(batch_size, 1, 1, k_len)
-                mask = mask.masked_fill(pad, float("-inf"))
-            all_masked_rows = torch.isneginf(mask).all(dim=-1, keepdim=True)
-            col0 = torch.where(all_masked_rows, torch.zeros_like(mask[..., 0:1]), mask[..., 0:1])
-            sdpa_mask = torch.cat([col0, mask[..., 1:]], dim=-1) if k_len > 1 else col0
+            merged = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.d_model)
+            projected: Tensor = self.out_proj(merged)
+            return projected, None
+        if valid_k_lens is not None and attn_mask is None and key_padding_mask is None:
+            out = varlen_prefix_padded_sdpa(
+                q,
+                k,
+                v,
+                valid_k_lens=valid_k_lens,
+                valid_q_lens=valid_q_lens,
+                dropout_p=drop_p,
+                use_triton=use_triton_varlen,
+            )
+            merged = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.d_model)
+            projected = self.out_proj(merged)
+            return projected, None
+
+        sdpa_mask, all_masked_rows = self._build_fallback_sdpa_mask(
+            batch_size=batch_size,
+            q_len=q_len,
+            k_len=k_len,
+            dtype=q.dtype,
+            device=q.device,
+            attn_mask=attn_mask,
+            key_padding_mask=key_padding_mask,
+        )
 
         out = F.scaled_dot_product_attention(
             q,
             k,
             v,
             attn_mask=sdpa_mask,
-            dropout_p=self.dropout if self.training else 0.0,
+            dropout_p=drop_p,
             is_causal=False,
         )
         if all_masked_rows is not None:
             out = out.masked_fill(all_masked_rows, 0.0)
         merged = out.transpose(1, 2).contiguous().view(batch_size, q_len, self.d_model)
-        projected: Tensor = self.out_proj(merged)
+        projected = self.out_proj(merged)
         return projected, None
 
 
@@ -506,20 +594,42 @@ class DecoderLayer(nn.Module):
         tracks: Tensor,
         *,
         tracks_padding_mask: Tensor | None = None,
+        audio_k_lens: Tensor | None = None,
+        tracks_k_lens: Tensor | None = None,
+        tracks_q_lens: Tensor | None = None,
+        prefix_line_mask: bool = False,
     ) -> Tensor:
         q_aud = self.pre_audio(tokens)
-        from_audio, _ = self.cross_audio(q_aud, audio, audio, need_weights=False)
+        from_audio, _ = self.cross_audio(
+            q_aud,
+            audio,
+            audio,
+            valid_k_lens=audio_k_lens,
+            use_triton_varlen=True,
+            need_weights=False,
+        )
         tokens = tokens + torch.tanh(self.audio_gate).to(dtype=tokens.dtype) * self.norm_audio(
             from_audio
         )
         q_trk = self.pre_tracks(tokens)
-        from_tracks, _ = self.cross_tracks(
-            q_trk,
-            tracks,
-            tracks,
-            key_padding_mask=tracks_padding_mask,
-            need_weights=False,
-        )
+        if tracks_k_lens is not None:
+            from_tracks, _ = self.cross_tracks(
+                q_trk,
+                tracks,
+                tracks,
+                valid_k_lens=tracks_k_lens,
+                valid_q_lens=tracks_q_lens,
+                use_triton_varlen=prefix_line_mask,
+                need_weights=False,
+            )
+        else:
+            from_tracks, _ = self.cross_tracks(
+                q_trk,
+                tracks,
+                tracks,
+                key_padding_mask=tracks_padding_mask,
+                need_weights=False,
+            )
         tokens = tokens + torch.tanh(self.tracks_gate).to(dtype=tokens.dtype) * self.norm_tracks(
             from_tracks
         )
@@ -539,6 +649,12 @@ class DecoderLayer(nn.Module):
         key_padding_mask: Tensor | None = None,
         tracks_padding_mask: Tensor | None = None,
         tau_positions: Tensor | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        band_window: int | None = None,
+        audio_k_lens: Tensor | None = None,
+        tracks_k_lens: Tensor | None = None,
+        tracks_q_lens: Tensor | None = None,
+        prefix_line_mask: bool = False,
     ) -> Tensor:
         """tokens (N, L, d)；cond (N, d)；audio (N, Ta, d)；tracks (N, Tl, d)。"""
         prepared, gate_self = self.ada(tokens, cond)
@@ -551,6 +667,8 @@ class DecoderLayer(nn.Module):
             need_weights=False,
             q_pos=tau_positions,
             k_pos=tau_positions,
+            rope_cos_sin=rope_cos_sin,
+            band_window=band_window,
         )
         tokens = tokens + gate_self * self.norm_self(attended)
         return self._cross_and_ffn(
@@ -559,6 +677,10 @@ class DecoderLayer(nn.Module):
             audio,
             tracks,
             tracks_padding_mask=tracks_padding_mask,
+            audio_k_lens=audio_k_lens,
+            tracks_k_lens=tracks_k_lens,
+            tracks_q_lens=tracks_q_lens,
+            prefix_line_mask=prefix_line_mask,
         )
 
     def forward_axial(
@@ -571,6 +693,12 @@ class DecoderLayer(nn.Module):
         line_mask: Tensor,
         tracks_padding_mask: Tensor | None = None,
         tau_positions: Tensor | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        audio_k_lens: Tensor | None = None,
+        line_k_lens: Tensor | None = None,
+        tracks_k_lens: Tensor | None = None,
+        tracks_q_lens: Tensor | None = None,
+        prefix_line_mask: bool = False,
     ) -> Tensor:
         """全局层轴向分解前向：tokens (B, K, T, d) -> (B, K, T, d)。"""
         batch_size, n_lines, t_bins, d_model = tokens.shape
@@ -590,6 +718,7 @@ class DecoderLayer(nn.Module):
             need_weights=False,
             q_pos=tau_pos,
             k_pos=tau_pos,
+            rope_cos_sin=rope_cos_sin,
         )
         tokens = (flat_t + gate_t * self.norm_self(att_t)).reshape(
             batch_size, n_lines, t_bins, d_model
@@ -603,20 +732,32 @@ class DecoderLayer(nn.Module):
         ):
             flat_k = tokens.permute(0, 2, 1, 3).reshape(batch_size * t_bins, n_lines, d_model)
             cond_t = cond.repeat_interleave(t_bins, dim=0)
-            kpm_line = (
-                (~line_mask)
-                .reshape(batch_size, 1, n_lines)
-                .expand(batch_size, t_bins, n_lines)
-                .reshape(batch_size * t_bins, n_lines)
-            )
             pre_k, gate_k = self.ada_line(flat_k, cond_t)
-            att_k, _ = self.cross_line_attn(
-                pre_k,
-                pre_k,
-                pre_k,
-                key_padding_mask=kpm_line,
-                need_weights=False,
-            )
+            if prefix_line_mask and line_k_lens is not None:
+                kl_bt = line_k_lens.unsqueeze(1).expand(batch_size, t_bins).reshape(-1)
+                att_k, _ = self.cross_line_attn(
+                    pre_k,
+                    pre_k,
+                    pre_k,
+                    valid_k_lens=kl_bt,
+                    valid_q_lens=kl_bt,
+                    use_triton_varlen=True,
+                    need_weights=False,
+                )
+            else:
+                kpm_line = (
+                    (~line_mask)
+                    .reshape(batch_size, 1, n_lines)
+                    .expand(batch_size, t_bins, n_lines)
+                    .reshape(batch_size * t_bins, n_lines)
+                )
+                att_k, _ = self.cross_line_attn(
+                    pre_k,
+                    pre_k,
+                    pre_k,
+                    key_padding_mask=kpm_line,
+                    need_weights=False,
+                )
             tokens = (
                 (flat_k + gate_k * self.norm_line(att_k))
                 .reshape(batch_size, t_bins, n_lines, d_model)
@@ -633,6 +774,10 @@ class DecoderLayer(nn.Module):
             audio,
             tracks,
             tracks_padding_mask=tracks_padding_mask,
+            audio_k_lens=audio_k_lens,
+            tracks_k_lens=tracks_k_lens,
+            tracks_q_lens=tracks_q_lens,
+            prefix_line_mask=prefix_line_mask,
         )
         out = out_all.reshape(batch_size, n_lines, t_bins, d_model)
         return out * line_mask.reshape(batch_size, n_lines, 1, 1).to(dtype=out.dtype)
@@ -767,18 +912,21 @@ class FieldTokenEmbedding(nn.Module):
         tokens = tokens + self.tau_phase_proj(phase_features).unsqueeze(1)
 
         if seconds is not None:
-            tokens = tokens + sinusoidal_encoding(
-                seconds.to(dtype=torch.float32).reshape(-1),
+            sec_enc = sinusoidal_encoding(
+                seconds.to(dtype=torch.float32),
                 self.d_model,
                 max_period=self.max_period,
-            ).reshape(1, 1, t_bins, -1)
+            )
+            tokens = tokens + (
+                sec_enc.reshape(1, 1, t_bins, -1) if seconds.dim() == 1 else sec_enc.unsqueeze(1)
+            )
         line_ids = torch.arange(n_lines, device=device)
         tokens = tokens + self.line_embedding(line_ids).reshape(1, n_lines, 1, -1)
         return tokens
 
     def forward_fast_tokens(
         self,
-        counts: Tensor,
+        counts: Tensor | None,
         tok_occ: Tensor,
         *,
         n_lines: int,
@@ -786,22 +934,48 @@ class FieldTokenEmbedding(nn.Module):
         device: torch.device,
         seconds: Tensor | None = None,
         tau_start_bins: Tensor | None = None,
+        sparse_targets: SparseFieldTargets | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """RFC-0052 稀疏/token 级嵌入：`((B, K, T, d), counts_tok (B, K, T))`。"""
+        """RFC-0052 / RFC-0054 稀疏/token 级嵌入：`((B, K, T, d), counts_tok (B, K, T))`。"""
         if n_lines > self.n_lines_embeddings:
             raise ValueError(
                 f"K={n_lines} 超过 line embedding 容量 k_max={self.n_lines_embeddings}"
                 "（plan 04 §9-8 的 batching 策略未定；请提高 k_max 或按 K 分桶）",
             )
-        batch_size = int(counts.shape[0])
-        counts_tok = counts.sum(dim=(3, 4, 5))
+        if sparse_targets is not None:
+            counts_tok = sparse_targets.counts_tok
+            batch_size = int(counts_tok.shape[0])
+        else:
+            assert counts is not None
+            batch_size = int(counts.shape[0])
+            counts_tok = counts.sum(dim=(3, 4, 5))
         eff_tok_occ = torch.ones_like(tok_occ) if self.blind else tok_occ
         vis_active = (
             torch.zeros_like(eff_tok_occ) if self.blind else (counts_tok > 0) & (~eff_tok_occ)
         )
         b_v, k_v, t_v = torch.nonzero(vis_active, as_tuple=True)
-        if b_v.numel() > 0:
-            vis_cells = counts[b_v, k_v, t_v].reshape(-1, self.cells).to(dtype=torch.float32)
+        n_vis = int(b_v.numel())
+        if n_vis > 0:
+            if sparse_targets is not None:
+                vis_cells = torch.zeros((n_vis, self.cells), dtype=torch.float32, device=device)
+                if int(sparse_targets.event_cell.numel()) > 0:
+                    vis_slot = torch.full(
+                        (batch_size, n_lines, t_bins), -1, dtype=torch.long, device=device
+                    )
+                    vis_slot[b_v, k_v, t_v] = torch.arange(n_vis, dtype=torch.long, device=device)
+                    eb = sparse_targets.event_bkt[:, 0].long()
+                    ek = sparse_targets.event_bkt[:, 1].long()
+                    et = sparse_targets.event_bkt[:, 2].long()
+                    slots = vis_slot[eb, ek, et]
+                    keep = slots >= 0
+                    vis_cells.index_put_(
+                        (slots[keep], sparse_targets.event_cell[keep].long()),
+                        sparse_targets.event_val[keep].float(),
+                        accumulate=True,
+                    )
+            else:
+                assert counts is not None
+                vis_cells = counts[b_v, k_v, t_v].reshape(-1, self.cells).to(dtype=torch.float32)
             vis_act = self._embed_visible_rows(vis_cells)
             vis_tok = torch.zeros(
                 (batch_size, n_lines, t_bins, self.d_model),
@@ -915,6 +1089,7 @@ class FieldHead(nn.Module):
         self.spatial_channel_head: bool = bool(config.spatial_channel_head)
         self.audio_transients: bool = bool(config.audio_transients)
         self.style_conditioning: bool = bool(config.style_conditioning)
+        self.periodic_tau_bias: bool = bool(config.periodic_tau_bias)
         enabled = config.head == "factorized"
         self.tau_bias: nn.Parameter | None = (
             nn.Parameter(torch.zeros(self.t_bins)) if enabled and config.head_tau_bias else None
@@ -1091,14 +1266,44 @@ class FieldHead(nn.Module):
             log_p_side.unsqueeze(3).unsqueeze(-1) + chan_logits.unsqueeze(3) + spatial_logits
         ).reshape(batch_size, n_lines, t_bins, self.cells)
 
+    def _tau_bias_for(
+        self,
+        *,
+        device: torch.device,
+        subdivisions_per_beat: int,
+        tau_start_bins: Tensor | None,
+    ) -> Tensor | None:
+        if self.tau_bias is None:
+            return None
+        if not self.periodic_tau_bias or tau_start_bins is None or subdivisions_per_beat <= 0:
+            return self.tau_bias.float().reshape(1, self.t_bins)
+        sub = max(1, int(subdivisions_per_beat))
+        n_full = (self.t_bins // sub) * sub
+        if n_full > 0:
+            folded = self.tau_bias.float()[:n_full].reshape(-1, sub).mean(dim=0)
+        else:
+            folded = self.tau_bias.float()
+            sub = int(folded.shape[0])
+        pos = torch.arange(self.t_bins, device=device, dtype=torch.long).unsqueeze(0)
+        idx = (pos + tau_start_bins.to(device=device, dtype=torch.long).unsqueeze(1)) % sub
+        return folded[idx]
+
     def _compute_rate_delta(
         self,
         h: Tensor,
         line_mask: Tensor,
         feats_f: Tensor | None,
+        *,
+        subdivisions_per_beat: int = 0,
+        tau_start_bins: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """计算 `(delta, log_delta)` `(B, K, T)`（fp32）。"""
         batch_size = int(h.shape[0])
+        bias_bt = self._tau_bias_for(
+            device=h.device,
+            subdivisions_per_beat=subdivisions_per_beat,
+            tau_start_bins=tau_start_bins,
+        )
         if self.stage_routing and self.route_head is not None:
             lm_f = line_mask.to(dtype=torch.float32).unsqueeze(-1).unsqueeze(-1)
             k_active = lm_f.sum(dim=1).clamp_min(1.0)
@@ -1114,8 +1319,8 @@ class FieldHead(nn.Module):
                 stage_logits = stage_logits + (
                     skip_vals * line_mask.unsqueeze(-1).to(dtype=torch.float32)
                 ).sum(dim=1) / line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
-            if self.tau_bias is not None:
-                stage_logits = stage_logits + self.tau_bias.float().reshape(1, self.t_bins)
+            if bias_bt is not None:
+                stage_logits = stage_logits + bias_bt
             stage_logits = stage_logits.clamp(max=_CUM_LOGIT_CLAMP)
             delta_stage = F.softplus(stage_logits)  # (B, T)
             log_delta_stage = log_softplus_lambda(stage_logits)  # (B, T)
@@ -1138,8 +1343,8 @@ class FieldHead(nn.Module):
         delta_logits = self.cum_head(h).squeeze(-1)
         if feats_f is not None and self.use_cum_skip:
             delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
-        if self.tau_bias is not None:
-            delta_logits = delta_logits + self.tau_bias.float().reshape(1, 1, self.t_bins)
+        if bias_bt is not None:
+            delta_logits = delta_logits + bias_bt.unsqueeze(1)
         delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
         delta = F.softplus(delta_logits)
         log_delta = log_softplus_lambda(delta_logits)
@@ -1156,6 +1361,8 @@ class FieldHead(nn.Module):
         audio_trans: Tensor | None = None,
         style_emb: Tensor | None = None,
         style_log_odds: Tensor | None = None,
+        tau_start_bins: Tensor | None = None,
+        sample_cell_seconds: Tensor | None = None,
     ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
         """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam)。"""
         batch_size, n_lines, t_bins, _ = tokens.shape
@@ -1164,7 +1371,13 @@ class FieldHead(nn.Module):
             h = tokens.float()
             feats_f = None if input_features is None else input_features.float()
             if self.mode == "factorized":
-                delta, log_delta = self._compute_rate_delta(h, line_mask, feats_f)
+                delta, log_delta = self._compute_rate_delta(
+                    h,
+                    line_mask,
+                    feats_f,
+                    subdivisions_per_beat=int(grid.subdivisions_per_beat),
+                    tau_start_bins=tau_start_bins,
+                )
 
                 # 自回归条件结构分解 / 空间感知联合通道头（RFC-0044 / RFC-0051 R2）
                 # 大 K/长窗在 fp32 保留 ~16 个 (B,K,T,1280) 中间张量极易撞破 8GB WDDM 物理显存：
@@ -1205,13 +1418,25 @@ class FieldHead(nn.Module):
                 log_probability = F.log_softmax(cell_logits, dim=-1).reshape(
                     batch_size, n_lines, t_bins, self.x_bins, self.sides, self.channels
                 )
-                lam = factorized_lambda(delta, probability, grid)
-                log_lam = factorized_log_lambda(
-                    log_delta,
-                    log_probability,
-                    grid,
-                    ref=log_probability,
-                )
+                if sample_cell_seconds is None:
+                    lam = factorized_lambda(delta, probability, grid)
+                    log_lam = factorized_log_lambda(
+                        log_delta,
+                        log_probability,
+                        grid,
+                        ref=log_probability,
+                    )
+                else:
+                    cell_vol = (
+                        sample_cell_seconds.to(device=delta.device, dtype=torch.float32)
+                        * float(grid.dx)
+                    ).reshape(batch_size, 1, t_bins, 1, 1, 1)
+                    lam = delta.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) * probability / cell_vol
+                    log_lam = (
+                        log_delta.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
+                        + log_probability
+                        - torch.log(cell_vol.clamp_min(1e-30))
+                    )
                 cum: Tensor | None = cumulative_lambda_batched(lam, grid)
             else:
                 raw = self.rate_head(h)
@@ -1301,6 +1526,7 @@ class MaskedFieldModel(nn.Module):
             nn.Parameter(torch.zeros(4, dtype=torch.float32)) if config.style_conditioning else None
         )
         self._band_cache: dict[tuple[int, int, torch.device, torch.dtype], Tensor] = {}
+        self._x_smooth_cache: dict[tuple[int, float, torch.device], Tensor] = {}
         self.cell_entropy_weight: float = 0.0
         #: 前向内部计算的默认损失归一化口径；训练器可覆写为 "measure"。
         self.loss_reduction: Reduction = "per_event"
@@ -1316,29 +1542,96 @@ class MaskedFieldModel(nn.Module):
         embedded: Tensor = self.difficulty_norm(self.difficulty_proj(encoded))
         return embedded
 
+    def _semantic_audio_normed(self, batch: FieldBatch) -> Tensor:
+        """语义音频归一化（训练期仅对 MERT 语义施加时间条带遮挡与特征 Dropout，瞬态路不遮挡）。"""
+        normed: Tensor = self.audio_norm(batch.audio_emb)
+        if not self.training:
+            return normed
+        batch_size, n_frames, _ = normed.shape
+        t_prob = float(self.config.audio_time_mask_prob)
+        if t_prob > 0.0 and n_frames > 1:
+            max_w = max(
+                1,
+                min(
+                    n_frames // 2,
+                    round(float(self.config.audio_time_mask_max_s) * float(batch.frame_rate)),
+                ),
+            )
+            apply_row = torch.rand((batch_size, 1), device=normed.device) < t_prob
+            spans_w = torch.randint(1, max_w + 1, (batch_size, 2), device=normed.device)
+            eff_lens = (
+                batch.audio_lengths.to(device=normed.device, dtype=torch.long).clamp(1, n_frames)
+                if batch.audio_lengths is not None
+                else torch.full((batch_size,), n_frames, dtype=torch.long, device=normed.device)
+            )
+            max_starts = (eff_lens.unsqueeze(1) - spans_w).clamp_min(1).float()
+            t_start = (torch.rand((batch_size, 2), device=normed.device) * max_starts).long()
+            t_idx = torch.arange(n_frames, device=normed.device).reshape(1, 1, n_frames)
+            masked = (
+                (t_idx >= t_start.unsqueeze(-1)) & (t_idx < (t_start + spans_w).unsqueeze(-1))
+            ).any(dim=1)
+            normed = normed.masked_fill((masked & apply_row).unsqueeze(-1), 0.0)
+        f_drop = float(self.config.audio_feat_dropout)
+        if f_drop > 0.0:
+            normed = F.dropout(normed, p=f_drop, training=True)
+        return normed
+
+    def _field_seconds_batched(self, batch: FieldBatch, *, device: torch.device) -> Tensor:
+        """返回 `(1, T)` 或 `(B, T)` 的窗口局部秒坐标（全部由 `FieldGrid` 派生）。"""
+        if batch.sample_tau_seconds is None:
+            return self._field_seconds(batch.grid, device=device).reshape(1, -1)
+        return batch.sample_tau_seconds.to(device=device, dtype=torch.float32)
+
+    @staticmethod
+    def _gather_audio_frames(audio: Tensor, frame_idx: Tensor) -> Tensor:
+        if frame_idx.dim() == 1:
+            return audio[:, frame_idx]
+        if int(frame_idx.shape[0]) == 1 and int(audio.shape[0]) > 1:
+            return audio[:, frame_idx[0]]
+        b_idx = torch.arange(int(audio.shape[0]), device=audio.device).unsqueeze(1)
+        return audio[b_idx, frame_idx]
+
     def _aligned_frame_index(
         self,
         batch: FieldBatch,
         grid: FieldGrid,
         device: torch.device,
     ) -> Tensor:
-        """(T,) 每个 τ 格对应的**本窗音频帧下标**（τ→秒只走 `FieldGrid.tau_seconds`）。"""
-        seconds = self._field_seconds(grid, device=device).to(dtype=torch.float32)
+        """单网格返回 `(T,)`，跨网格/变长返回 `(B, T)` 音频帧下标（不越界至尾填充帧）。"""
         n_frames = max(1, int(batch.audio_emb.shape[1]))
-        return torch.clamp(
-            (seconds * float(batch.frame_rate)).round().to(dtype=torch.long),
-            0,
-            n_frames - 1,
+        if batch.sample_tau_seconds is None and batch.audio_lengths is None:
+            seconds_1d = self._field_seconds(grid, device=device)
+            return (
+                (seconds_1d * float(batch.frame_rate))
+                .round()
+                .to(dtype=torch.long)
+                .clamp(0, n_frames - 1)
+            )
+        seconds = self._field_seconds_batched(batch, device=device)
+        raw = (seconds * float(batch.frame_rate)).round().to(dtype=torch.long).clamp_min(0)
+        if batch.audio_lengths is None:
+            return raw.clamp_max(n_frames - 1)
+        max_valid = (
+            (batch.audio_lengths.to(device=device, dtype=torch.long) - 1)
+            .clamp(0, n_frames - 1)
+            .unsqueeze(1)
         )
+        return torch.minimum(raw, max_valid)
 
-    def _aligned_audio(self, batch: FieldBatch, grid: FieldGrid, device: torch.device) -> Tensor:
+    def _aligned_audio(
+        self,
+        batch: FieldBatch,
+        grid: FieldGrid,
+        device: torch.device,
+        *,
+        semantic_normed: Tensor | None = None,
+    ) -> Tensor:
         """(B, 1, T, d)：把**该 τ 切片对应时刻**的音频帧（及其差分）投影进 token 空间。"""
-        audio = self.audio_norm(batch.audio_emb)
-        n_frames = int(audio.shape[1])
+        audio = self._semantic_audio_normed(batch) if semantic_normed is None else semantic_normed
         frame = self._aligned_frame_index(batch, grid, device)
-        previous = torch.clamp(frame - 1, 0, n_frames - 1)
-        current = audio[:, frame]
-        delta = current - audio[:, previous]
+        previous = torch.clamp_min(frame - 1, 0)
+        current = self._gather_audio_frames(audio, frame)
+        delta = current - self._gather_audio_frames(audio, previous)
         features = torch.cat([current, delta], dim=-1)
         assert self.audio_align_proj is not None
         if self.audio_align_norm is not None:
@@ -1359,13 +1652,24 @@ class MaskedFieldModel(nn.Module):
         frame = self._aligned_frame_index(batch, grid, device)
         d_short = max(1, round(_AUDIO_TRANSIENT_SHORT_S * float(batch.frame_rate)))
         d_med = max(2, round(_AUDIO_TRANSIENT_MED_S * float(batch.frame_rate)))
-        f_prev_s = torch.clamp(frame - d_short, 0, n_frames - 1)
-        f_next_s = torch.clamp(frame + d_short, 0, n_frames - 1)
-        f_prev_m = torch.clamp(frame - d_med, 0, n_frames - 1)
-        cur = audio[:, frame]
-        delta_s = cur - audio[:, f_prev_s]
-        accel_s = cur - 0.5 * (audio[:, f_prev_s] + audio[:, f_next_s])
-        flux_m = F.relu(cur - 0.5 * (audio[:, f_prev_s] + audio[:, f_prev_m]))
+        f_prev_s = torch.clamp_min(frame - d_short, 0)
+        if batch.audio_lengths is None:
+            f_next_s = torch.clamp_max(frame + d_short, n_frames - 1)
+        else:
+            max_frame = (
+                (batch.audio_lengths.to(device=device, dtype=torch.long) - 1)
+                .clamp(0, n_frames - 1)
+                .unsqueeze(1)
+            )
+            f_next_s = torch.minimum(frame + d_short, max_frame)
+        f_prev_m = torch.clamp_min(frame - d_med, 0)
+        cur = self._gather_audio_frames(audio, frame)
+        prev_s = self._gather_audio_frames(audio, f_prev_s)
+        next_s = self._gather_audio_frames(audio, f_next_s)
+        prev_m = self._gather_audio_frames(audio, f_prev_m)
+        delta_s = cur - prev_s
+        accel_s = cur - 0.5 * (prev_s + next_s)
+        flux_m = F.relu(cur - 0.5 * (prev_s + prev_m))
         feats = torch.cat([cur, delta_s, accel_s, flux_m], dim=-1)
         if self.audio_trans_norm is not None:
             feats = self.audio_trans_norm(feats)
@@ -1411,11 +1715,12 @@ class MaskedFieldModel(nn.Module):
         """窗口局部 τ 格 -> **窗口内秒数**（不缓存，严防跨窗口错位）。"""
         return torch.as_tensor(grid.tau_seconds(), dtype=torch.float32, device=device)
 
-    def encode_audio(self, batch: FieldBatch) -> Tensor:
+    def encode_audio(self, batch: FieldBatch, *, semantic_normed: Tensor | None = None) -> Tensor:
         """(B, T_audio, D) -> (B, T_audio, d)；位置编码以**秒**为基准（由 frame_rate 派生）。"""
         if batch.frame_rate <= 0.0:
             raise ValueError(f"frame_rate 必须为正（派生量），得到 {batch.frame_rate!r}")
-        audio = self.audio_proj(self.audio_norm(batch.audio_emb))
+        normed = self._semantic_audio_normed(batch) if semantic_normed is None else semantic_normed
+        audio = self.audio_proj(normed)
         time_steps = int(batch.audio_emb.shape[1])
         seconds = torch.arange(time_steps, dtype=torch.float32, device=audio.device) / float(
             batch.frame_rate,
@@ -1487,24 +1792,49 @@ class MaskedFieldModel(nn.Module):
             self._band_cache[key] = cached
         return cached
 
-    def decode(self, batch: FieldBatch, tokens: Tensor) -> Tensor:
+    def decode(
+        self,
+        batch: FieldBatch,
+        tokens: Tensor,
+        *,
+        semantic_normed: Tensor | None = None,
+    ) -> Tensor:
         """把 (B, K, T, d) 过完整解码器栈（局部 / 全局层交替）与终层 norm。"""
         batch_size, n_lines, t_bins, d_model = tokens.shape
         cond = self.difficulty_embedding(batch.difficulty)
-        audio = self.encode_audio(batch)
+        audio = self.encode_audio(batch, semantic_normed=semantic_normed)
         tracks = self.encode_tracks(batch)
         line_mask = batch.line_mask_bool()
         t_line = int(tracks.shape[1]) // n_lines
         own_tracks = tracks.reshape(batch_size, n_lines, t_line, d_model).reshape(
             batch_size * n_lines, t_line, d_model
         )
+        prefix_lm = bool(batch.prefix_line_mask)
+        k_lens = line_mask.sum(dim=1).to(dtype=torch.int32) if prefix_lm else None
+        tracks_k_lens = None if k_lens is None else k_lens * t_line
+        tracks_q_lens = None if k_lens is None else k_lens * t_bins
         tracks_kpm = (
-            (~line_mask)
+            None
+            if prefix_lm
+            else (~line_mask)
             .reshape(batch_size, n_lines, 1)
             .expand(batch_size, n_lines, t_line)
             .reshape(batch_size, n_lines * t_line)
         )
+        audio_k_lens = (
+            None
+            if batch.audio_lengths is None
+            else batch.audio_lengths.to(device=tokens.device, dtype=torch.int32)
+        )
+        audio_k_lens_k = None if audio_k_lens is None else audio_k_lens.repeat_interleave(n_lines)
         tau_pos = torch.arange(t_bins, dtype=torch.float32, device=tokens.device)
+        rope_cos_sin = precompute_rope_cos_sin(
+            tau_pos,
+            d_model // self.config.n_heads,
+            max_period=self.config.position_max_period,
+            dtype=tokens.dtype,
+            device=tokens.device,
+        )
         cond_k = cond.repeat_interleave(n_lines, dim=0)
         audio_k = audio.repeat_interleave(n_lines, dim=0)
         use_ckpt = (
@@ -1531,6 +1861,9 @@ class MaskedFieldModel(nn.Module):
                         own_tracks,
                         attn_mask=_attn_mask,
                         tau_positions=tau_pos,
+                        rope_cos_sin=rope_cos_sin,
+                        band_window=int(self.config.window),
+                        audio_k_lens=audio_k_lens_k,
                     )
                     return out.reshape(batch_size, n_lines, t_bins, d_model)
 
@@ -1550,6 +1883,12 @@ class MaskedFieldModel(nn.Module):
                         line_mask=line_mask,
                         tracks_padding_mask=tracks_kpm,
                         tau_positions=tau_pos,
+                        rope_cos_sin=rope_cos_sin,
+                        audio_k_lens=audio_k_lens,
+                        line_k_lens=k_lens,
+                        tracks_k_lens=tracks_k_lens,
+                        tracks_q_lens=tracks_q_lens,
+                        prefix_line_mask=prefix_lm,
                     )
 
                 tokens = (
@@ -1611,7 +1950,7 @@ class MaskedFieldModel(nn.Module):
         n_lines = batch.n_lines()
         t_bins = batch.grid.t_bins
         seconds = (
-            self._field_seconds(batch.grid, device=state.device)
+            self._field_seconds_batched(batch, device=state.device)
             if self.config.seconds_position
             else None
         )
@@ -1651,6 +1990,7 @@ class MaskedFieldModel(nn.Module):
                 tau_start_bins=batch.tau_start_bins,
                 need_features=need_features,
             )
+        sem_normed = self._semantic_audio_normed(batch)
         audio_trans: Tensor | None = None
         if self.audio_trans_proj is not None:
             trunk_trans, audio_trans = self._compute_audio_transients(
@@ -1658,12 +1998,14 @@ class MaskedFieldModel(nn.Module):
             )
             tokens = tokens + trunk_trans
         elif self.audio_align_proj is not None:
-            tokens = tokens + self._aligned_audio(batch, batch.grid, state.device)
+            tokens = tokens + self._aligned_audio(
+                batch, batch.grid, state.device, semantic_normed=sem_normed
+            )
         style_emb: Tensor | None = None
         style_log_odds: Tensor | None = None
         if self.config.style_conditioning:
             style_emb, style_log_odds = self.encode_style(batch, device=state.device)
-        tokens = self.decode(batch, tokens)
+        tokens = self.decode(batch, tokens, semantic_normed=sem_normed)
         lam, cum, probability, log_lam = self.head(
             tokens,
             batch.grid,
@@ -1673,6 +2015,8 @@ class MaskedFieldModel(nn.Module):
             audio_trans=audio_trans,
             style_emb=style_emb,
             style_log_odds=style_log_odds,
+            tau_start_bins=batch.tau_start_bins,
+            sample_cell_seconds=batch.sample_cell_seconds,
         )
         if self.config.mask_lambda and bool(occlusion.any()):
             lam = lam * occlusion.to(dtype=lam.dtype)
@@ -1740,16 +2084,18 @@ class MaskedFieldModel(nn.Module):
         return per_line.sum() * (self.cell_entropy_weight / ratio) / denom
 
     def can_use_fast_train(self, batch: FieldBatch) -> bool:
-        """判断是否满足 RFC-0052 Token 折叠稀疏训练前向的精确恒等前提。"""
+        """判断是否满足 RFC-0052 / RFC-0054 Token 折叠稀疏训练前向的精确恒等前提。"""
         head_ok = (
             self.head.mode == "factorized"
             and not self.head.use_cum_skip
             and not self.head.use_cell_skip
             and self.head.cell_tau_bias is None
         )
+        has_targets = (
+            batch.sparse_targets is not None and not batch.sparse_targets.counts_tok.requires_grad
+        ) or (batch.counts is not None and not batch.counts.requires_grad)
         return (
-            batch.counts is not None
-            and not batch.counts.requires_grad
+            has_targets
             and batch.verified_token_occlusion() is not None
             and bool(self.config.mask_lambda)
             and head_ok
@@ -1759,18 +2105,38 @@ class MaskedFieldModel(nn.Module):
             and bool(np.all(batch.grid.range_mask()))
         )
 
+    def _x_smooth_matrix(self, device: torch.device) -> Tensor | None:
+        """构造列归一化的截断 1D 高斯 X 轴平滑矩阵 `(X, X)`（严格质量守恒）。"""
+        sigma = float(self.config.x_smooth_sigma_bins)
+        if not self.training or sigma <= 0.0:
+            return None
+        x_bins = self.head.x_bins
+        key = (x_bins, sigma, device)
+        cached = self._x_smooth_cache.get(key)
+        if cached is not None:
+            return cached
+        radius = min(4, max(1, math.ceil(3.0 * sigma)))
+        idx = torch.arange(x_bins, dtype=torch.float32, device=device)
+        dist = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
+        weights = torch.exp(-(dist * dist) / (2.0 * sigma * sigma))
+        weights = weights.masked_fill(dist > float(radius), 0.0)
+        weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-12)
+        self._x_smooth_cache[key] = weights
+        return weights
+
     def _compute_fast_cell_event_nll(
         self,
         h: Tensor,
-        counts: Tensor,
+        counts: Tensor | None,
         sup_counts_tok: Tensor,
         *,
         audio_trans: Tensor | None,
         style_emb: Tensor | None,
         style_log_odds: Tensor | None,
+        sparse_targets: SparseFieldTargets | None = None,
     ) -> Tensor:
         """仅对含监督事件的 `(b, k, t)` 活性 token 计算空间头 `-sum n log p(x,s,c|h)`。"""
-        batch_size, n_lines = int(h.shape[0]), int(h.shape[1])
+        batch_size, n_lines, t_bins = int(h.shape[0]), int(h.shape[1]), int(h.shape[2])
         b_i, k_i, t_i = torch.nonzero(sup_counts_tok > 0, as_tuple=True)
         cell_event_per_line = torch.zeros(
             (batch_size, n_lines), dtype=torch.float32, device=h.device
@@ -1802,25 +2168,58 @@ class MaskedFieldModel(nn.Module):
             style_log_odds=slo_act,
         ).reshape(n_active, self.head.cells)
         log_p_act = F.log_softmax(logits_act, dim=-1)
-        counts_act = (
-            counts[b_i, k_i, t_i].reshape(n_active, self.head.cells).to(dtype=torch.float32)
-        )
+        if sparse_targets is not None:
+            counts_act = torch.zeros(
+                (n_active, self.head.cells), dtype=torch.float32, device=h.device
+            )
+            if int(sparse_targets.event_cell.numel()) > 0:
+                act_slot = torch.full(
+                    (batch_size, n_lines, t_bins), -1, dtype=torch.long, device=h.device
+                )
+                act_slot[b_i, k_i, t_i] = torch.arange(n_active, dtype=torch.long, device=h.device)
+                eb = sparse_targets.event_bkt[:, 0].long()
+                ek = sparse_targets.event_bkt[:, 1].long()
+                et = sparse_targets.event_bkt[:, 2].long()
+                slots = act_slot[eb, ek, et]
+                keep = slots >= 0
+                counts_act.index_put_(
+                    (slots[keep], sparse_targets.event_cell[keep].long()),
+                    sparse_targets.event_val[keep].float(),
+                    accumulate=True,
+                )
+        else:
+            assert counts is not None
+            counts_act = (
+                counts[b_i, k_i, t_i].reshape(n_active, self.head.cells).to(dtype=torch.float32)
+            )
+        smooth_mat = self._x_smooth_matrix(h.device)
+        if smooth_mat is not None:
+            sc_dim = self.head.sides * self.head.channels
+            counts_3d = counts_act.reshape(n_active, self.head.x_bins, sc_dim)
+            counts_act = torch.einsum("nxs,xy->nys", counts_3d, smooth_mat).reshape(
+                n_active, self.head.cells
+            )
         tok_nll = -(counts_act * log_p_act).sum(dim=-1)
         cell_event_per_line.view(-1).scatter_add_(0, b_i * n_lines + k_i, tok_nll)
         return cell_event_per_line
 
     def forward_train_fast(self, batch: FieldBatch) -> FastTrainStepOut:
-        """RFC-0052 数学等价极速训练前向：Token 折叠积分 + 仅活性 Token 稀疏空间头。"""
+        """RFC-0052 / RFC-0054 极速稀疏训练前向：Token 折叠积分 + 仅活性 Token 稀疏空间头。"""
         batch.assert_shapes()
         tok_occ = batch.verified_token_occlusion()
-        if tok_occ is None or batch.counts is None:
-            raise ValueError("forward_train_fast 需要 counts 与有效的 token_occlusion 视图")
+        sparse_tgt = batch.sparse_targets
+        if tok_occ is None or (batch.counts is None and sparse_tgt is None):
+            raise ValueError(
+                "forward_train_fast 需要 counts 或 sparse_targets 与有效的 token_occlusion 视图"
+            )
 
         n_lines = batch.n_lines()
         t_bins = batch.grid.t_bins
         device = batch.line_mask.device
         seconds = (
-            self._field_seconds(batch.grid, device=device) if self.config.seconds_position else None
+            self._field_seconds_batched(batch, device=device)
+            if self.config.seconds_position
+            else None
         )
         tokens, counts_tok = self.embedding.forward_fast_tokens(
             batch.counts,
@@ -1830,24 +2229,34 @@ class MaskedFieldModel(nn.Module):
             device=device,
             seconds=seconds,
             tau_start_bins=batch.tau_start_bins,
+            sparse_targets=sparse_tgt,
         )
+        sem_normed = self._semantic_audio_normed(batch)
         audio_trans: Tensor | None = None
         if self.audio_trans_proj is not None:
             trunk_trans, audio_trans = self._compute_audio_transients(batch, batch.grid, device)
             tokens = tokens + trunk_trans
         elif self.audio_align_proj is not None:
-            tokens = tokens + self._aligned_audio(batch, batch.grid, device)
+            tokens = tokens + self._aligned_audio(
+                batch, batch.grid, device, semantic_normed=sem_normed
+            )
         style_emb: Tensor | None = None
         style_log_odds: Tensor | None = None
         if self.config.style_conditioning:
             style_emb, style_log_odds = self.encode_style(batch, device=device)
-        tokens = self.decode(batch, tokens)
+        tokens = self.decode(batch, tokens, semantic_normed=sem_normed)
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
             h = tokens.float()
             line_mask = batch.line_mask_bool()
             line_f = line_mask.to(dtype=torch.float32)
-            delta, log_delta = self.head._compute_rate_delta(h, line_mask, None)
+            delta, log_delta = self.head._compute_rate_delta(
+                h,
+                line_mask,
+                None,
+                subdivisions_per_beat=int(batch.grid.subdivisions_per_beat),
+                tau_start_bins=batch.tau_start_bins,
+            )
 
             valid_bkt = batch.valid_domain_mask_bool()
             any_occ = tok_occ.any()
@@ -1855,7 +2264,11 @@ class MaskedFieldModel(nn.Module):
             per_line_integral = (delta * domain_bkt.to(dtype=torch.float32)).sum(dim=2) * line_f
 
             sup_counts_tok = counts_tok.to(dtype=torch.float32) * domain_bkt.to(dtype=torch.float32)
-            log_vol = torch.log(field_cell_volumes(batch.grid, ref=delta).reshape(1, 1, -1))
+            if batch.sample_cell_seconds is None:
+                log_vol = torch.log(field_cell_volumes(batch.grid, ref=delta).reshape(1, 1, -1))
+            else:
+                cell_vol = batch_cell_seconds(batch, device=device) * float(batch.grid.dx)
+                log_vol = torch.log(cell_vol.clamp_min(1e-30))
             safe_log_rate = torch.where(
                 sup_counts_tok > 0, log_delta - log_vol, torch.zeros_like(log_delta)
             )
@@ -1867,6 +2280,7 @@ class MaskedFieldModel(nn.Module):
                 audio_trans=audio_trans,
                 style_emb=style_emb,
                 style_log_odds=style_log_odds,
+                sparse_targets=sparse_tgt,
             )
 
             total_per_line = (

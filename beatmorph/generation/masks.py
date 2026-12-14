@@ -797,6 +797,36 @@ def _select_components_uniform(
     return masked
 
 
+def _sample_mixed_topology_mask(
+    k_dim: int,
+    t_dim: int,
+    *,
+    ratio: float,
+    u: float,
+    rng: np.random.Generator,
+    cross_pairs: Sequence[tuple[int, int]],
+    cells_per_token: int,
+) -> NDArray[np.bool_]:
+    """抽取全盲 / 前缀 / 区间填空混合拓扑遮盖，并闭合跨 token Hold 对。"""
+    if u < 0.10:
+        return np.ones((k_dim, t_dim), dtype=np.bool_)
+    edge = min(8, max(1, t_dim // 4))
+    hi_bound = max(edge, t_dim - edge)
+    masked_2d = np.zeros((k_dim, t_dim), dtype=np.bool_)
+    if u < 0.25:
+        t_cut = min(max(round((1.0 - float(ratio)) * t_dim), edge), hi_bound)
+        masked_2d[:, t_cut:] = True
+    else:
+        span = min(max(round(float(ratio) * t_dim), edge), hi_bound)
+        t0 = int(rng.integers(0, max(1, t_dim - span + 1)))
+        masked_2d[:, t0 : t0 + span] = True
+    if cross_pairs:
+        token_comps = _paired_token_components(cross_pairs, cells_per_token)
+        flat_2d = masked_2d.reshape(-1)
+        _close_paired_token_components(flat_2d, token_comps)
+    return masked_2d
+
+
 def _mcar_allow_full_mask(
     shape: tuple[int, int, int, int, int],
     nz_idx_i64: NDArray[np.int64],
@@ -804,8 +834,9 @@ def _mcar_allow_full_mask(
     ratio: float,
     seed: int,
     seed_modulus: int,
+    mixed_topology: bool = False,
 ) -> NDArray[np.bool_]:
-    """RFC-0050 R2：满足 MCAR ($M \\perp\\!\\!\\perp Y$) 且 100% 闭合 Hold 配对的动态遮盖。"""
+    """RFC-0050 R2 / RFC-0054 P3：满足 MCAR 与 Hold 闭合的混合拓扑动态遮盖。"""
     k_dim, t_dim, x_dim, s_dim, channels = shape
     total_tokens = k_dim * t_dim
     if ratio <= 0.0 or total_tokens <= 0:
@@ -813,17 +844,31 @@ def _mcar_allow_full_mask(
     if ratio >= 1.0:
         return np.ones((k_dim, t_dim), dtype=np.bool_)
     rng = np.random.default_rng(int(seed) % int(seed_modulus))
+    cells_per_token = x_dim * s_dim * channels
+    pairs = _hold_pairs_from_sparse(shape, nz_idx_i64) if nz_idx_i64.size > 0 else []
+    cross_pairs = [
+        (lt, rt) for lt, rt in pairs if (lt // cells_per_token) != (rt // cells_per_token)
+    ]
+
+    if mixed_topology and t_dim >= 4:
+        u = float(rng.random())
+        if u < 0.35:
+            return _sample_mixed_topology_mask(
+                k_dim,
+                t_dim,
+                ratio=ratio,
+                u=u,
+                rng=rng,
+                cross_pairs=cross_pairs,
+                cells_per_token=cells_per_token,
+            )
+
     if nz_idx_i64.size == 0:
         n_mask = min(max(total_tokens - 1, 1), max(1, round(float(ratio) * total_tokens)))
         masked_empty = np.zeros(total_tokens, dtype=np.bool_)
         masked_empty[rng.permutation(total_tokens)[:n_mask]] = True
         return masked_empty.reshape(k_dim, t_dim)
 
-    cells_per_token = x_dim * s_dim * channels
-    pairs = _hold_pairs_from_sparse(shape, nz_idx_i64)
-    cross_pairs = [
-        (lt, rt) for lt, rt in pairs if (lt // cells_per_token) != (rt // cells_per_token)
-    ]
     use_stage_slice = k_dim > 1 and t_dim >= 16 and (((int(seed) // 7) & 1) == 1)
     if use_stage_slice:
         tau_pairs = [
@@ -857,6 +902,7 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
     seed_step: int = 0x9E3779B1,
     seed_modulus: int = 1 << 32,
     allow_full_mask: bool = False,
+    mixed_topology: bool = False,
 ) -> tuple[NDArray[np.bool_], int, bool]:
     r"""`O(nnz + K·T)` 稀疏事件 token 遮盖（与稠密 `_window_occlusion` + `event` 逐位等价）。
 
@@ -891,6 +937,7 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
                 ratio=float(ratio),
                 seed=int(seed),
                 seed_modulus=int(seed_modulus),
+                mixed_topology=mixed_topology,
             ),
             1,
             False,

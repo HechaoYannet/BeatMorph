@@ -103,6 +103,10 @@ RESUME_IGNORED_KEYS: tuple[str, ...] = (
     "data.window_cache_audio_encoding",
     # RFC-0053 R1：仅改 train 流跨轮取样种子，不改模型/损失/val 标尺，支持无缝 --resume。
     "data.epoch_remask",
+    # RFC-0054：仅控遮盖采样/稀疏打包/热启动路径，不改变跨断点续训契约。
+    "data.mixed_occlusion",
+    "data.fast_sparse_targets",
+    "run.init_from",
     "run.max_wall_hours",
     # 显存护栏仅依赖宿主机硬件与驱动（8 GB Windows WDDM vs 55 GB AMD Linux），不改梯度或样本序列。
     "optim.vram_hygiene_gib",

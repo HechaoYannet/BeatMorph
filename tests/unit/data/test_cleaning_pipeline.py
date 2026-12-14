@@ -200,13 +200,15 @@ def test_l2_l3_cleaning_keeps_hidden_line_notes_and_censors_mixed_domain() -> No
     mask = build_valid_domain_mask(res, grid, tau_start_beats=0.0, censor_radius_beats=0.5)
     assert mask.shape == (3, grid.t_bins)
     assert not bool(mask[0].any())  # driver-only line completely masked out
-    # Mixed child (line 1): beat 1 (hidden line playable) & beat 11 kept; beat 3/5/7/9 censored
+    # Mixed child (line 1): beat 1 (playable), beat 11 (playable), and deterministic deadzones
+    # (beat 3 line_alpha_negative / beat 7 stationary_zero_fall / beat 9 off_stage_world) stay
+    # valid_domain=True so integral stops firing; only note-intrinsic beat 5 (note_alpha_zero) is censored.
     assert bool(mask[1, 1 * SUBDIVISIONS_PER_BEAT]) is True
     assert bool(mask[1, 11 * SUBDIVISIONS_PER_BEAT]) is True
-    assert bool(mask[1, 3 * SUBDIVISIONS_PER_BEAT]) is False
+    assert bool(mask[1, 3 * SUBDIVISIONS_PER_BEAT]) is True
     assert bool(mask[1, 5 * SUBDIVISIONS_PER_BEAT]) is False
-    assert bool(mask[1, 7 * SUBDIVISIONS_PER_BEAT]) is False
-    assert bool(mask[1, 9 * SUBDIVISIONS_PER_BEAT]) is False
+    assert bool(mask[1, 7 * SUBDIVISIONS_PER_BEAT]) is True
+    assert bool(mask[1, 9 * SUBDIVISIONS_PER_BEAT]) is True
     # Sweeping line (line 2): fully unmasked & kept
     assert bool(mask[2].all()) is True
 

@@ -120,6 +120,11 @@ class ModelSchema:
     audio_transients: bool = _DEFAULT_MODEL.audio_transients
     style_conditioning: bool = _DEFAULT_MODEL.style_conditioning
     style_dropout: float = _DEFAULT_MODEL.style_dropout
+    periodic_tau_bias: bool = _DEFAULT_MODEL.periodic_tau_bias
+    audio_time_mask_prob: float = _DEFAULT_MODEL.audio_time_mask_prob
+    audio_time_mask_max_s: float = _DEFAULT_MODEL.audio_time_mask_max_s
+    audio_feat_dropout: float = _DEFAULT_MODEL.audio_feat_dropout
+    x_smooth_sigma_bins: float = _DEFAULT_MODEL.x_smooth_sigma_bins
 
     def to_model_config(self) -> ModelConfig:
         """构造真正的 ModelConfig（其 __post_init__ 做架构级校验）。
@@ -257,6 +262,12 @@ class DataConfig:
     #: 训练期按当前 epoch 确定性混入动态遮盖与线置换种子（RFC-0053 R1，仅作用于 train 流；
     #: epoch=0 与既有行为逐位一致，val/门禁固定走 epoch=0；进 RESUME_IGNORED_KEYS）。
     epoch_remask: bool = True
+    #: 混合拓扑遮盖（65% 散点 MCAR + 15% 前缀续写 + 10% 区间遮盖 + 10% 全遮盖盲生；RFC-0054 P3）。
+    mixed_occlusion: bool = False
+    #: 训练期启用同构 `(K_bucket, BPM_bucket)` 跨曲混批（RFC-0054 P1）。
+    multi_bpm_batch: bool = False
+    #: 训练期跳过 6D counts/occlusion 稠密展开，仅搬运 `SparseFieldTargets`（RFC-0054 P1）。
+    fast_sparse_targets: bool = False
     #: 便携独立窗口缓存模式（RFC-0049 D2：无原 charts/features 时按便携指纹加载并 fail-fast）。
     window_cache_standalone: bool = False
     #: v3 窗口缓存音频编码（uint8_chan / float16 / float32；进 RESUME_IGNORED_KEYS）。
@@ -467,6 +478,8 @@ class RunConfig:
     e2e_dir: str = "tests/e2e-val"
     #: 墙钟运行时限（小时；None = 不限）。到达后在当前步完成参数更新、刷盘日志与完整断点后安全退出。
     max_wall_hours: float | None = None
+    #: 热启动权重快照路径（step == 0 且未传 `--resume` 时 strict=True 载入 model_state；进 RESUME_IGNORED_KEYS）。
+    init_from: str | None = None
 
     @property
     def purpose_kind(self) -> RunPurpose:

@@ -44,8 +44,10 @@ __all__ = [
     "impute_missing_difficulties",
 ]
 
-#: 清洗口径版本（进窗口缓存与索引指纹，RFC-0048 R4 宿主重绑设为 v2）。
-CLEANING_VERSION: int = 2
+#: 清洗口径版本（进窗口缓存与索引指纹，RFC-0054 P4 表演死区解封设为 v3）。
+CLEANING_VERSION: int = 3
+#: 仅音符自身不可观属性剥离时启用邻域右删失；确定性隐身/舞台外/冻结区间保持 valid_domain=True 施加停火监督。
+_CENSORED_STRIP_REASONS: frozenset[str] = frozenset({"note_alpha_zero", "visible_time_short"})
 #: 世界坐标命中区容差倍率（1.15 × 半宽 / 半高，容忍边缘擦边，剥离舞台外装饰）。
 _WORLD_BOUNDS_FACTOR: float = 1.15
 #: 胶水音符检测的前瞻秒窗（取 `min(0.25, visible_time)`）。
@@ -410,7 +412,7 @@ def clean_chart_for_training(  # noqa: PLR0912
 
     censor_acc: dict[int, list[float]] = {}
     for orig_line_id, hit_beats, reason in stripped_events:
-        if reason == "fake" or orig_line_id not in remap:
+        if reason not in _CENSORED_STRIP_REASONS or orig_line_id not in remap:
             continue
         new_id = remap[orig_line_id]
         if new_id in driver_only:

@@ -140,7 +140,7 @@ from beatmorph.field.grid import (
     tau_to_seconds,
 )
 from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL, build_target
-from beatmorph.generation.batch import FieldBatch
+from beatmorph.generation.batch import FieldBatch, SparseFieldTargets
 from beatmorph.generation.masks import (
     DEFAULT_FULL_MASK_PROB,
     Granularity,
@@ -590,6 +590,9 @@ class DatasetConfig:
     allow_full_mask: bool = False
     window_cache_standalone: bool = False
     window_cache_audio_encoding: str = "float32"
+    mixed_occlusion: bool = False
+    multi_bpm_batch: bool = False
+    fast_sparse_targets: bool = False
     seed: int = 0
     limit: int | None = None
     #: 索引构建的**进程数**（1 = 串行，保持默认行为）。
@@ -676,8 +679,8 @@ class PairSample:
     line_mask: Tensor
     difficulty: Tensor
     grid: FieldGrid
-    counts: Tensor
-    occlusion: Tensor
+    counts: Tensor | None
+    occlusion: Tensor | None
     chart_id: int | None
     song_key: str
     split: str
@@ -692,6 +695,10 @@ class PairSample:
     tau_start_bins: int = 0
     style_ratios: Tensor | None = None
     token_occlusion: Tensor | None = None
+    sparse_counts_tok: Tensor | None = None
+    sparse_event_kt: Tensor | None = None
+    sparse_event_cell: Tensor | None = None
+    sparse_event_val: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1297,6 +1304,19 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         if not 0 <= index < total:
             raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
         entry = plan.entries[index]
+        if self.config.multi_bpm_batch:
+            k_val = int(entry.n_lines)
+            k_bucket = int(self.config.k_max)
+            for bound in (2, 4, 6, 9, 13, 19, 28, 48):
+                if k_val <= bound:
+                    k_bucket = bound
+                    break
+            bpm_bucket = max(10.0, float(round(float(entry.bpm_eff) / 10.0) * 10))
+            return (
+                self.config.x_bins,
+                self.config.t_window,
+                float(k_bucket) * 100000.0 + bpm_bucket,
+            )
         return (self.config.x_bins, self.config.t_window, entry.bpm_eff)
 
     def window_row_index(self, index: int) -> int:
@@ -1336,6 +1356,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         eff_seed = int(self.config.seed) if base_seed is None else int(base_seed)
         seed = _window_seed(eff_seed, entry.row_index, entry.window_index)
         ratio = _effective_occlusion_ratio(self.config, seed)
+        assert sample.counts is not None
         occlusion, _attempts, _degraded = _window_occlusion(
             sample.counts,
             ratio=ratio,
@@ -1367,6 +1388,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                     allow_full_mask=bool(self.config.allow_full_mask),
                     permute_lines=bool(self.config.permute_lines),
                     permute_seed=eff_seed,
+                    mixed_topology=bool(self.config.mixed_occlusion),
+                    fast_sparse=bool(self.config.fast_sparse_targets),
                 )
             need_remask = (
                 self.config.occlusion_granularity != "event"
@@ -1377,6 +1400,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                 allow_full_mask=bool(self.config.allow_full_mask),
                 permute_lines=(False if need_remask else bool(self.config.permute_lines)),
                 permute_seed=eff_seed,
+                mixed_topology=bool(self.config.mixed_occlusion),
+                fast_sparse=(False if need_remask else bool(self.config.fast_sparse_targets)),
             )
             if need_remask:
                 sample = self._remask(sample, index, base_seed=eff_seed)
@@ -1923,6 +1948,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
 
 def _permute_sample_lines(sample: PairSample, *, permute: bool, seed: int) -> PairSample:
     """对单窗样本同步施加线轴随机槽位置换（RFC-0048 R5）。"""
+    assert sample.counts is not None
+    assert sample.occlusion is not None
     k = int(sample.counts.shape[0])
     if not permute or k <= 1:
         return sample
@@ -2145,19 +2172,45 @@ def _slice_audio(
     return window, frame_start, frames - copied
 
 
-def _assert_same_grid(reference: FieldGrid, other: FieldGrid, position: int) -> None:
-    """网格身份断言（`x_bins` / `t_bins` / `bpm_points` 三者完全相同）。"""
-    identity = (reference.x_bins, reference.t_bins, reference.bpm_points)
-    if identity == (other.x_bins, other.t_bins, other.bpm_points):
-        return
-    raise GridMismatchError(
-        "同批样本的网格身份不同（x_bins / t_bins / bpm_points 必须完全一致）："
-        f"样本 0 = (x_bins={reference.x_bins}, t_bins={reference.t_bins}, "
-        f"bpm_points={_format_bpm(reference)}), 样本 {position} = "
-        f"(x_bins={other.x_bins}, t_bins={other.t_bins}, bpm_points={_format_bpm(other)})。"
-        "FieldBatch 只携带一个 FieldGrid，而测度 J(tau) 与积分项都由它派生——混批会让两者"
-        "静默错掉。请按网格身份分桶组批（本数据集里 = 同一 BPM 段的窗口）。"
-    )
+def _assert_same_grid(
+    reference: FieldGrid,
+    other: FieldGrid,
+    position: int,
+    *,
+    allow_multi_bpm: bool = False,
+) -> None:
+    """网格身份断言（默认 `x_bins` / `t_bins` / `bpm_points` 全同；`allow_multi_bpm` 允许单段常速互混）。"""
+    if not allow_multi_bpm:
+        identity = (reference.x_bins, reference.t_bins, reference.bpm_points)
+        if identity == (other.x_bins, other.t_bins, other.bpm_points):
+            return
+        raise GridMismatchError(
+            "同批样本的网格身份不同（x_bins / t_bins / bpm_points 必须完全一致）："
+            f"样本 0 = (x_bins={reference.x_bins}, t_bins={reference.t_bins}, "
+            f"bpm_points={_format_bpm(reference)}), 样本 {position} = "
+            f"(x_bins={other.x_bins}, t_bins={other.t_bins}, bpm_points={_format_bpm(other)})。"
+            "FieldBatch 只携带一个 FieldGrid，而测度 J(tau) 与积分项都由它派生——混批会让两者"
+            "静默错掉。请按网格身份分桶组批（本数据集里 = 同一 BPM 段的窗口）。"
+        )
+    if (
+        len(reference.bpm_points) != 1
+        or len(other.bpm_points) != 1
+        or (
+            reference.x_bins,
+            reference.t_bins,
+            reference.sides,
+            reference.channels,
+            reference.subdivisions_per_beat,
+        )
+        != (
+            other.x_bins,
+            other.t_bins,
+            other.sides,
+            other.channels,
+            other.subdivisions_per_beat,
+        )
+    ):
+        raise GridMismatchError(f"multi_bpm 混批要求单段网格且结构一致，样本 {position} 不符")
 
 
 def _format_bpm(grid: FieldGrid) -> str:
@@ -2166,7 +2219,9 @@ def _format_bpm(grid: FieldGrid) -> str:
     return f"[{inner}]"
 
 
-def _assert_sample_shapes(sample: PairSample, grid: FieldGrid, position: int) -> None:
+def _assert_sample_shapes(
+    sample: PairSample, grid: FieldGrid, position: int, *, sparse_mode: bool = False
+) -> None:
     """单样本形状 / dtype 与网格一致（在 padding 之前逐条检查）。"""
     expected_tracks = (int(sample.line_tracks.shape[0]), grid.t_bins, N_TRACK_CHANNELS)
     if tuple(sample.line_tracks.shape) != expected_tracks:
@@ -2174,6 +2229,31 @@ def _assert_sample_shapes(sample: PairSample, grid: FieldGrid, position: int) ->
             f"样本 {position} 的 line_tracks 形状 {tuple(sample.line_tracks.shape)} != "
             f"(K, T_window, {N_TRACK_CHANNELS})={expected_tracks}",
         )
+    if sample.line_tracks.dtype != torch.float32:
+        raise ValueError(
+            f"样本 {position} 的 line_tracks 必须是 float32，得到 {sample.line_tracks.dtype}"
+        )
+    k = int(sample.line_tracks.shape[0])
+    if sparse_mode:
+        if (
+            sample.sparse_counts_tok is None
+            or sample.sparse_event_kt is None
+            or sample.sparse_event_cell is None
+            or sample.sparse_event_val is None
+            or sample.token_occlusion is None
+        ):
+            raise ValueError(
+                f"样本 {position} 在稀疏批模式下缺少 sparse_counts_tok/token_occlusion"
+            )
+        if tuple(sample.sparse_counts_tok.shape) != (k, grid.t_bins) or tuple(
+            sample.token_occlusion.shape
+        ) != (k, grid.t_bins):
+            raise GridMismatchError(
+                f"样本 {position} 的稀疏计数或 token_occlusion 形状 != {(k, grid.t_bins)}"
+            )
+        return
+    if sample.counts is None or sample.occlusion is None:
+        raise ValueError(f"样本 {position} 在稠密批模式下缺少 counts 或 occlusion")
     expected_field = (
         int(sample.counts.shape[0]),
         grid.t_bins,
@@ -2190,10 +2270,6 @@ def _assert_sample_shapes(sample: PairSample, grid: FieldGrid, position: int) ->
         raise GridMismatchError(
             f"样本 {position} 的 occlusion 形状 {tuple(sample.occlusion.shape)} != {expected_field}",
         )
-    if sample.line_tracks.dtype != torch.float32:
-        raise ValueError(
-            f"样本 {position} 的 line_tracks 必须是 float32，得到 {sample.line_tracks.dtype}"
-        )
     if sample.counts.dtype != torch.int16:
         raise ValueError(f"样本 {position} 的 counts 必须是 int16，得到 {sample.counts.dtype}")
     if sample.occlusion.dtype != torch.bool:
@@ -2204,6 +2280,7 @@ def _all_samples_share_token_occlusion(samples: Sequence[PairSample], t_bins: in
     """判断批内样本的 `occlusion` 是否全部为 `token_occlusion` 的零拷贝 broadcast 视图。"""
     return all(
         sample.token_occlusion is not None
+        and sample.occlusion is not None
         and sample.token_occlusion.dtype == torch.bool
         and tuple(sample.token_occlusion.shape) == (int(sample.line_tracks.shape[0]), t_bins)
         and sample.occlusion.data_ptr() == sample.token_occlusion.data_ptr()
@@ -2260,30 +2337,18 @@ def _stack_optional_style_ratios(samples: Sequence[PairSample]) -> Tensor | None
     )
 
 
-def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = None) -> FieldBatch:
-    """把同批窗口样本拼成 :class:`~beatmorph.generation.batch.FieldBatch` 并断言形状。
-
-    **契约约束（重要）**：`FieldBatch` 只携带**一个** `FieldGrid`，因此同一批的样本
-    必须具备**同一网格身份**（`x_bins` / `t_window` / `bpm_points` 完全一致）。
-    不一致时抛 :class:`GridMismatchError`——**不得**静默混批：测度 `J(tau)` 与积分项
-    `sum lam * J * d_tau * dx` 都由那唯一的网格派生，混批会让它们错掉且**不报错**。
-
-    K 的处理：批内 K 不同时 pad 到批内最大 K（**不超过** `k_max`），
-    `line_tracks` / `counts` / `occlusion` 同步 pad，`line_mask` 的 pad 位为 False。
-    音频长度不同时补零到批内最长（`FieldBatch` 无 `time_mask`，见模块 docstring）。
-
-    Args:
-        samples: 同批窗口样本（至少一个）。
-        k_max: 判定线容量上限；None 用 `generation.model.DEFAULT_K_MAX`。
-
-    Returns:
-        已通过 `assert_shapes()` 的 :class:`FieldBatch`。
-    """
+def collate_field_batch(  # noqa: PLR0912, PLR0915
+    samples: Sequence[PairSample],
+    *,
+    k_max: int | None = None,
+    allow_multi_bpm: bool = False,
+) -> FieldBatch:
+    """把同批窗口样本拼成 :class:`~beatmorph.generation.batch.FieldBatch` 并断言形状。"""
     if not samples:
         raise ValueError("collate_field_batch 需要至少一个样本")
     grid = samples[0].grid
     for position, sample in enumerate(samples[1:], start=1):
-        _assert_same_grid(grid, sample.grid, position)
+        _assert_same_grid(grid, sample.grid, position, allow_multi_bpm=allow_multi_bpm)
     cap = DEFAULT_K_MAX if k_max is None else int(k_max)
     n_lines = max(int(sample.line_tracks.shape[0]) for sample in samples)
     if n_lines > cap:
@@ -2307,18 +2372,36 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
     t_bins = grid.t_bins
     audio = torch.zeros(batch_size, audio_frames, audio_dim, dtype=torch.float32)
     tracks = torch.zeros(batch_size, n_lines, t_bins, N_TRACK_CHANNELS, dtype=torch.float32)
-    counts = torch.zeros(
-        batch_size,
-        n_lines,
-        t_bins,
-        grid.x_bins,
-        grid.sides,
-        grid.channels,
-        dtype=torch.int16,
+    sparse_mode = all(
+        sample.counts is None and sample.sparse_counts_tok is not None for sample in samples
     )
-    occlusion, token_occlusion = _allocate_batch_occlusion(
-        samples, batch_size=batch_size, n_lines=n_lines, t_bins=t_bins, grid=grid
-    )
+    if not sparse_mode and any(sample.counts is None for sample in samples):
+        raise ValueError("批内稀疏与稠密样本不得混拼")
+
+    counts: Tensor | None = None
+    occlusion: Tensor | None = None
+    token_occlusion: Tensor | None = None
+    counts_tok: Tensor | None = None
+    bkt_chunks: list[Tensor] = []
+    cell_chunks: list[Tensor] = []
+    val_chunks: list[Tensor] = []
+    if sparse_mode:
+        counts_tok = torch.zeros(batch_size, n_lines, t_bins, dtype=torch.int16)
+        token_occlusion = torch.zeros(batch_size, n_lines, t_bins, dtype=torch.bool)
+    else:
+        counts = torch.zeros(
+            batch_size,
+            n_lines,
+            t_bins,
+            grid.x_bins,
+            grid.sides,
+            grid.channels,
+            dtype=torch.int16,
+        )
+        occlusion, token_occlusion = _allocate_batch_occlusion(
+            samples, batch_size=batch_size, n_lines=n_lines, t_bins=t_bins, grid=grid
+        )
+
     line_mask = torch.zeros(batch_size, n_lines, dtype=torch.bool)
     difficulty = torch.zeros(batch_size, dtype=torch.float32)
     tau_start_bins = torch.zeros(batch_size, dtype=torch.int64)
@@ -2326,17 +2409,62 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
     valid_domain_mask = (
         torch.zeros(batch_size, n_lines, t_bins, dtype=torch.bool) if has_valid_domain else None
     )
+    raw_audio_lens = [int(sample.audio_emb.shape[0]) for sample in samples]
+    need_audio_lens = allow_multi_bpm or any(length != audio_frames for length in raw_audio_lens)
+    audio_lengths = torch.tensor(raw_audio_lens, dtype=torch.int32) if need_audio_lens else None
+    sample_cell_seconds = (
+        torch.stack(
+            [
+                torch.as_tensor(sample.grid.cell_seconds(), dtype=torch.float32)
+                for sample in samples
+            ],
+            dim=0,
+        )
+        if allow_multi_bpm
+        else None
+    )
+    sample_tau_seconds = (
+        torch.stack(
+            [torch.as_tensor(sample.grid.tau_seconds(), dtype=torch.float32) for sample in samples],
+            dim=0,
+        )
+        if allow_multi_bpm
+        else None
+    )
+
     for position, sample in enumerate(samples):
-        _assert_sample_shapes(sample, grid, position)
+        _assert_sample_shapes(sample, grid, position, sparse_mode=sparse_mode)
         k = int(sample.line_tracks.shape[0])
         audio[position, : int(sample.audio_emb.shape[0])] = sample.audio_emb.to(torch.float32)
         tracks[position, :k] = sample.line_tracks
-        counts[position, :k] = sample.counts
-        if token_occlusion is not None:
+        if sparse_mode:
+            assert counts_tok is not None
+            assert token_occlusion is not None
+            assert sample.sparse_counts_tok is not None
             assert sample.token_occlusion is not None
+            assert sample.sparse_event_kt is not None
+            assert sample.sparse_event_cell is not None
+            assert sample.sparse_event_val is not None
+            counts_tok[position, :k] = sample.sparse_counts_tok
             token_occlusion[position, :k] = sample.token_occlusion
+            if int(sample.sparse_event_cell.shape[0]) > 0:
+                b_col = torch.full(
+                    (int(sample.sparse_event_cell.shape[0]), 1), position, dtype=torch.int32
+                )
+                bkt_chunks.append(torch.cat([b_col, sample.sparse_event_kt], dim=-1))
+                cell_chunks.append(sample.sparse_event_cell)
+                val_chunks.append(sample.sparse_event_val)
         else:
-            occlusion[position, :k] = sample.occlusion
+            assert counts is not None
+            assert sample.counts is not None
+            counts[position, :k] = sample.counts
+            if token_occlusion is not None:
+                assert sample.token_occlusion is not None
+                token_occlusion[position, :k] = sample.token_occlusion
+            else:
+                assert occlusion is not None
+                assert sample.occlusion is not None
+                occlusion[position, :k] = sample.occlusion
         line_mask[position, :k] = True
         difficulty[position] = float(sample.difficulty)
         tau_start_bins[position] = int(sample.tau_start_bins)
@@ -2345,6 +2473,23 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
                 valid_domain_mask[position, :k] = True
             else:
                 valid_domain_mask[position, :k] = sample.valid_domain_mask.to(dtype=torch.bool)
+
+    sparse_targets: SparseFieldTargets | None = None
+    if sparse_mode:
+        assert counts_tok is not None
+        sparse_targets = SparseFieldTargets(
+            counts_tok=counts_tok,
+            event_bkt=torch.cat(bkt_chunks, dim=0)
+            if bkt_chunks
+            else torch.zeros((0, 3), dtype=torch.int32),
+            event_cell=torch.cat(cell_chunks, dim=0)
+            if cell_chunks
+            else torch.zeros((0,), dtype=torch.int32),
+            event_val=torch.cat(val_chunks, dim=0)
+            if val_chunks
+            else torch.zeros((0,), dtype=torch.float32),
+        )
+
     style_ratios = _stack_optional_style_ratios(samples)
     batch = FieldBatch(
         audio_emb=audio,
@@ -2359,6 +2504,11 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         tau_start_bins=tau_start_bins,
         style_ratios=style_ratios,
         token_occlusion=token_occlusion,
+        sparse_targets=sparse_targets,
+        sample_cell_seconds=sample_cell_seconds,
+        sample_tau_seconds=sample_tau_seconds,
+        audio_lengths=audio_lengths,
+        prefix_line_mask=True,
     )
     batch.assert_shapes()
     return batch

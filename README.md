@@ -18,19 +18,16 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-12** ｜ 交接人：主会话（`BeatMorph-Phira-3K-v1` 精选抽选、`v3` 独立缓存、CUDA 门禁与 ModelScope 私有仓全量上传就绪）
+> 上次交接：**2026-12-15** ｜ 交接人：主会话（[RFC-0054](docs/decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) 5.8K 增量扩展与双卷热启动训练就绪）
 
 ### 当前状态
 
-- **3K 精选集与 `v3` 便携缓存就绪**：
-  - `BeatMorph-Phira-3K-v1`（见 [phira-3000-curated-dataset-card.md](docs/knowledges/phira-3000-curated-dataset-card.md)）完成 `Train 2,600 / Val 200 / Test 200` 防泄漏切分（`chart_id=15831`《赴大荒》锁定 `test`、`K_clean <= 38`、近两年 `65.0%`）；
-  - `uint8_chan` `v3` 独立缓存（`36.97 GiB`：`train` `259,795` 窗 / `508` shard + `val` `21,066` 窗 / `42` shard）已通过 SHA-256 核验与 CUDA `G1/G3/G4` 门禁（`phigros_masked_amd --gates-only` 全绿），全量 `550/550` 分片与清单包已同步至 ModelScope 私有仓 `UnSultan/BeatMorph-Phira-3K-v1`（`v3_3000/`）。
-- **架构与生产配置**：[RFC-0051](docs/decisions/RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md)（`spatial_channel_head` + `audio_transients` + `style_conditioning` + `marginal_counts`）已落地；[phigros_masked.yaml](configs/phigros_masked.yaml) 与 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 锁定 `batch_size=4, grad_accum_steps=4, lr=4.24e-4`（8 GB WDDM 开 `max_vram_fraction=0.85`，55G AMD 可选覆写 `B=8, M=4, lr=5.5e-4`）。
-- **测试环境（Windows）**：使用 uv 独立 CPython 3.11 + `PYTHONPATH` 运行，`pre-commit`、`mypy --strict`、单元测试与 CUDA 门禁通过（训练传 `--skip-env-doctor`）。
+- **5.8K 增量集与双卷独立缓存就绪**：`pairs_5800_v2.json`（`Train 5,400 / Val 200 / Test 200`，`CLEANING_VERSION=3`，`chart_id=15831` 锁定 `test`）已构建；Volume-0 通过 `18.89 MB` 原位二进制补丁 `patch_v3_to_v4.tar.gz` 升级（零改动 `35.6 GB` 音频），Volume-1（`+2,800` 新曲，`04facc260ace0bb8`）经 `volumes.json` 无缝挂载（总活跃训练窗 `536,295` / 验证窗 `21,066`）。
+- **RFC-0054 算子与配置落地**：稀疏 6D 直算 `SparseFieldTargets`、`(K, BPM)` 跨曲混批、ROCm Triton / zero-4D SDPA、防锐化正则与混合遮盖已进主干；[phigros_masked_5800_amd.yaml](configs/phigros_masked_5800_amd.yaml)（8 epoch = `134,100` 步，`B=16×2`，严格载入 `Ep 12 best.pt`）通过 CUDA `G1/G3/G4` 全绿与 50 步热启动验证（`val/ratio=0.265`、`skipped_nonfinite=0`）。
 
 ### 下一步
 
-1. **云端 55G AMD 扩规模训练**：在 AMD 实例流式下载解压 `UnSultan/BeatMorph-Phira-3K-v1`（`v3_3000/`），使用 [phigros_masked_amd.yaml](configs/phigros_masked_amd.yaml) 配合 `data.manifest_path=data/processed/pairs_3000_v1.json` 跑通多 Epoch 长训，观测 `val/ratio`、`val/nll_oracle_style_delta` 与 `test` 盲测（`chart_id=15831`）可控 `.pez` 生成质量。
+1. **完成增量上云与 W7900D 8-epoch 长训**：完成 `v4_patch/` + `v4_ext2800/` 至 ModelScope `UnSultan/BeatMorph-Phira-3K-v1` 上传；在云端执行 `upgrade_and_unpack_v4.sh` 原位升级双卷（免重下 `39.78 GB`）并传 `Ep 12 best.pt`，以 [phigros_masked_5800_amd.yaml](configs/phigros_masked_5800_amd.yaml) 跑通 8 epoch 续训与 `.pez` 盲测。
 
 ## 系统架构
 

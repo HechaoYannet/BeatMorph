@@ -92,6 +92,8 @@ DEFAULT_SHARD_WINDOWS: int = 512
 INDEX_FILENAME: str = "index.json"
 #: 便携随包清单与分片 SHA-256 校验文件名（RFC-0049 D2）。
 CACHE_MANIFEST_FILENAME: str = "cache_manifest.json"
+#: 多卷复合挂载清单文件名（RFC-0054 P0）。
+VOLUMES_FILENAME: str = "volumes.json"
 
 #: `meta.npy` 的列序（**只放逐窗口的量**；逐行的量从清单读，不重复存）。
 META_COLUMNS: tuple[str, ...] = (
@@ -111,12 +113,15 @@ __all__ = [
     "CACHE_MANIFEST_FILENAME",
     "DEFAULT_SHARD_WINDOWS",
     "META_COLUMNS",
+    "VOLUMES_FILENAME",
     "WINDOW_CACHE_VERSION",
     "AudioEncoding",
+    "CompositeWindowCacheReader",
     "WindowCacheError",
     "WindowCacheIndex",
     "WindowCacheReader",
     "WindowCacheWriter",
+    "open_composite_window_cache",
     "portable_window_cache_fingerprint",
     "read_index",
     "verify_window_cache_manifest",
@@ -734,12 +739,14 @@ class WindowCacheReader:
         *,
         split: str,
         shard_cache: int = 4,
+        row_offset: int = 0,
     ) -> None:
         self._directory = directory
         self._index = index
         self._rows = rows
         self._split = split
         self._shard_cache = max(1, int(shard_cache))
+        self._row_offset = int(row_offset)
         self._shards: OrderedDict[int, _Shard] = OrderedDict()
         self._chart_onsets: dict[int, tuple[int, int, int, int]] | None = None
 
@@ -836,10 +843,11 @@ class WindowCacheReader:
         c_start, c_stop = int(shard.counts_ptr[local]), int(shard.counts_ptr[local + 1])
         nz_idx = np.asarray(shard.counts_idx[c_start:c_stop], dtype=np.int64)
         nz_val = np.asarray(shard.counts_val[c_start:c_stop], dtype=np.int64)
-        row_index = int(meta[6])
+        local_row_index = int(meta[6])
+        global_row_index = local_row_index + self._row_offset
         window_index = int(meta[7])
         if dynamic_cosine_seed is not None:
-            w_seed = _window_seed(dynamic_cosine_seed, row_index, window_index)
+            w_seed = _window_seed(dynamic_cosine_seed, global_row_index, window_index)
             ratio = sample_cosine_occlusion_ratio(
                 seed=w_seed ^ 0x9E3779B9,
                 full_mask_prob=(DEFAULT_FULL_MASK_PROB if allow_full_mask else 0.0),
@@ -884,7 +892,9 @@ class WindowCacheReader:
         perm_np: NDArray[np.int64] | None = None
         if permute_lines and k > 1:
             perm_np = np.asarray(
-                line_slot_permutation(k, seed=_window_seed(permute_seed, row_index, window_index)),
+                line_slot_permutation(
+                    k, seed=_window_seed(permute_seed, global_row_index, window_index)
+                ),
                 dtype=np.int64,
             )
             perm = torch.as_tensor(perm_np, dtype=torch.long)
@@ -945,7 +955,7 @@ class WindowCacheReader:
             audio = np.asarray(raw_audio, dtype=np.float32) * sc_f32 + mn_f32
         else:
             audio = np.array(raw_audio, dtype=np.float32, copy=True)
-        row = self._rows[row_index]
+        row = self._rows[local_row_index]
         diff_val = float(meta[3])
         if diff_val <= 0.0:
             diff_val = 1.0
@@ -958,7 +968,7 @@ class WindowCacheReader:
             int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[2]].sum()) if nz_idx.size > 0 else 0,
             int(nz_val[chans_slice == ONSET_STYLE_CHANNELS[3]].sum()) if nz_idx.size > 0 else 0,
         )
-        chart_onsets = self._ensure_chart_onsets().get(row_index, (0, 0, 0, 0))
+        chart_onsets = self._ensure_chart_onsets().get(local_row_index, (0, 0, 0, 0))
         style_ratios = compute_smoothed_style_ratios(chart_onsets, win_onsets)
         return PairSample(
             audio_emb=torch.as_tensor(audio, dtype=torch.float32),
@@ -976,7 +986,7 @@ class WindowCacheReader:
             chart_id=row.chart_id,
             song_key=row.song_key,
             split=self._split,
-            pair_index=row_index,
+            pair_index=global_row_index,
             window_index=window_index,
             tau_start=float(meta[2]),
             chart_path=row.chart_path,
@@ -1034,7 +1044,7 @@ class WindowCacheReader:
                 n_ev = int(np.asarray(val[start:stop], dtype=np.int64).sum()) if stop > start else 0
                 entries.append(
                     (
-                        int(meta[local, 6]),
+                        int(meta[local, 6]) + self._row_offset,
                         int(meta[local, 7]),
                         int(meta[local, 8]),
                         float(meta[local, 1]),
@@ -1059,3 +1069,166 @@ class WindowCacheReader:
         while len(self._shards) > self._shard_cache:
             self._shards.popitem(last=False)
         return loaded
+
+
+class CompositeWindowCacheReader:
+    """多卷窗口缓存复合只读视图（RFC-0054 P0：无缝拼接 Volume 0 + Volume 1 且支持行级剔除）。
+
+    特点：
+    - 完全支持 `pickle` / Windows `spawn` DataLoader（仅持紧凑 int32 映射与可序列化的子阅读器）；
+    - 自动兼容 Volume 0 尾分片不满 `DEFAULT_SHARD_WINDOWS` 的情况（绝不跨越 `divmod` 索引）。
+    """
+
+    def __init__(
+        self,
+        readers: Sequence[WindowCacheReader],
+        *,
+        excluded_rows: Sequence[int] | set[int] = (),
+        max_rows: int | None = None,
+    ) -> None:
+        self._readers = tuple(readers)
+        self._excluded_rows = frozenset(int(r) for r in excluded_rows)
+        self._max_rows = None if max_rows is None else int(max_rows)
+        vol_idx: list[int] = []
+        local_idx: list[int] = []
+        kept_entries: list[tuple[int, int, int, float, int, int]] = []
+        for v_i, reader in enumerate(self._readers):
+            for l_i, entry in enumerate(reader.window_entries()):
+                row_i = int(entry[0])
+                if row_i in self._excluded_rows:
+                    continue
+                if self._max_rows is not None and row_i >= self._max_rows:
+                    continue
+                vol_idx.append(v_i)
+                local_idx.append(l_i)
+                kept_entries.append(entry)
+        self._vol_idx = np.asarray(vol_idx, dtype=np.int32)
+        self._local_idx = np.asarray(local_idx, dtype=np.int32)
+        self._entries = tuple(kept_entries)
+
+    def __len__(self) -> int:
+        return int(self._vol_idx.shape[0])
+
+    @property
+    def readers(self) -> tuple[WindowCacheReader, ...]:
+        """底层子卷只读视图列表。"""
+        return self._readers
+
+    def _resolve(self, index: int) -> tuple[int, int]:
+        total = int(self._vol_idx.shape[0])
+        pos = index + total if index < 0 else index
+        if not 0 <= pos < total:
+            raise IndexError(f"复合窗口下标 {index} 越界（共 {total} 个窗口）")
+        return int(self._vol_idx[pos]), int(self._local_idx[pos])
+
+    def sample(
+        self,
+        index: int,
+        *,
+        dynamic_cosine_seed: int | None = None,
+        allow_full_mask: bool = False,
+        permute_lines: bool = False,
+        permute_seed: int = 0,
+        mixed_topology: bool = False,
+        fast_sparse: bool = False,
+    ) -> PairSample:
+        """按全局活跃窗口下标委托给对应子卷重建 `PairSample`。"""
+        v_i, l_i = self._resolve(index)
+        return self._readers[v_i].sample(
+            l_i,
+            dynamic_cosine_seed=dynamic_cosine_seed,
+            allow_full_mask=allow_full_mask,
+            permute_lines=permute_lines,
+            permute_seed=permute_seed,
+            mixed_topology=mixed_topology,
+            fast_sparse=fast_sparse,
+        )
+
+    def event_count(self, index: int) -> int:
+        """第 `index` 个活跃窗口的事件数。"""
+        v_i, l_i = self._resolve(index)
+        return self._readers[v_i].event_count(l_i)
+
+    def line_count(self, index: int) -> int:
+        """第 `index` 个活跃窗口的判定线条数 K。"""
+        v_i, l_i = self._resolve(index)
+        return self._readers[v_i].line_count(l_i)
+
+    def window_entries(self) -> tuple[tuple[int, int, int, float, int, int], ...]:
+        """按活跃全局顺序返回全部窗口元数据 `(row_index, window_index, tau_start_bins, bpm_eff, n_events, k)`。"""
+        return self._entries
+
+
+def open_composite_window_cache(
+    split_dir: Path,
+    rows: Sequence[PairRow],
+    *,
+    split: str,
+    expected_cleaning_version: int | None = CLEANING_VERSION,
+) -> CompositeWindowCacheReader:
+    """根据 `<split_dir>/volumes.json` 打开并校验多卷复合窗口缓存（fail-closed）。"""
+    spec_path = split_dir / VOLUMES_FILENAME
+    try:
+        payload = json.loads(spec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WindowCacheError(f"无法读取多卷挂载清单 {spec_path}：{exc}") from exc
+    if not isinstance(payload, dict) or int(payload.get("schema_version", 0)) != 1:
+        raise WindowCacheError(f"多卷清单格式/版本非法：{spec_path}")
+    decl_split = str(payload.get("split") or split)
+    if decl_split != split:
+        raise WindowCacheError(f"多卷清单 split={decl_split!r} 与当前 {split!r} 不符")
+    decl_clean = payload.get("cleaning_version")
+    if (
+        expected_cleaning_version is not None
+        and decl_clean is not None
+        and int(decl_clean) != int(expected_cleaning_version)
+    ):
+        raise WindowCacheError(
+            f"多卷清单 cleaning_version={decl_clean} != 期望 {expected_cleaning_version}"
+        )
+    vol_specs = payload.get("volumes")
+    if not isinstance(vol_specs, list) or not vol_specs:
+        raise WindowCacheError(f"多卷清单缺少非空 volumes 列表：{spec_path}")
+
+    declared_rows = sum(int(v["n_rows"]) for v in vol_specs)
+    if len(rows) > declared_rows:
+        raise WindowCacheError(
+            f"清单行数 {len(rows)} 超过多卷声明容量 {declared_rows}（{spec_path}）"
+        )
+
+    readers: list[WindowCacheReader] = []
+    for spec in vol_specs:
+        vol_name = str(spec["dir"])
+        row_offset = int(spec["row_offset"])
+        n_rows = int(spec["n_rows"])
+        if row_offset >= len(rows):
+            continue
+        vol_dir = split_dir / vol_name
+        index = read_index(vol_dir)
+        if index is None:
+            raise WindowCacheError(f"子卷索引不可用：{vol_dir}")
+        if expected_cleaning_version is not None and int(index.cleaning_version) != int(
+            expected_cleaning_version
+        ):
+            raise WindowCacheError(
+                f"子卷 {vol_name} cleaning_version={index.cleaning_version} != 期望 {expected_cleaning_version}"
+            )
+        on_disk = windows_on_disk(vol_dir, index)
+        if on_disk != index.n_windows:
+            raise WindowCacheError(
+                f"子卷分片不完整 {vol_dir}（盘上 {on_disk} != 索引 {index.n_windows}）"
+            )
+        sub_rows = list(rows[row_offset : min(len(rows), row_offset + n_rows)])
+        readers.append(
+            WindowCacheReader(
+                vol_dir,
+                index,
+                sub_rows,
+                split=split,
+                row_offset=row_offset,
+            )
+        )
+    if not readers:
+        raise WindowCacheError(f"多卷清单 {spec_path} 在当前行数 {len(rows)} 下未挂载任何子卷")
+    excluded = [int(r) for r in payload.get("excluded_rows", ())]
+    return CompositeWindowCacheReader(readers, excluded_rows=excluded, max_rows=len(rows))

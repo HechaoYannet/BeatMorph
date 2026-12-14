@@ -153,7 +153,7 @@ from beatmorph.generation.masks import (
 from beatmorph.generation.model import DEFAULT_K_MAX
 
 if TYPE_CHECKING:
-    from beatmorph.data.window_cache import WindowCacheReader
+    from beatmorph.data.window_cache import CompositeWindowCacheReader, WindowCacheReader
 
 logger = get_logger(__name__)
 
@@ -1162,15 +1162,17 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         """本 split 的行（`limit` 已生效；只读副本）。"""
         return list(self._rows)
 
-    def _open_window_cache(self) -> WindowCacheReader | None:
-        """尝试打开窗口预切缓存；standalone=True 时按便携指纹 fail-fast，否则不匹配返回 None。"""
+    def _open_window_cache(self) -> WindowCacheReader | CompositeWindowCacheReader | None:
+        """尝试打开窗口预切缓存；standalone=True 时优先探测 `volumes.json` 并按便携指纹 fail-fast。"""
         root = self.config.window_cache_dir
         if root is None:
             return None
         from beatmorph.data.window_cache import (
             INDEX_FILENAME,
+            VOLUMES_FILENAME,
             WindowCacheError,
             WindowCacheReader,
+            open_composite_window_cache,
             portable_window_cache_fingerprint,
             read_index,
             window_cache_directory,
@@ -1180,6 +1182,20 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
 
         root_path = Path(root)
         if self.config.window_cache_standalone:
+            split_dir = root_path / self.config.split
+            if (split_dir / VOLUMES_FILENAME).is_file():
+                composite = open_composite_window_cache(
+                    split_dir,
+                    list(self._rows),
+                    split=self.config.split,
+                )
+                logger.info(
+                    "多卷复合窗口缓存已启用（standalone）：%s（%d 卷 / %d 个活跃窗口）",
+                    split_dir / VOLUMES_FILENAME,
+                    len(composite.readers),
+                    len(composite),
+                )
+                return composite
             expected_static = (
                 self.config.occlusion_schedule == "fixed"
                 or self.config.occlusion_granularity != "event"
@@ -1194,7 +1210,6 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                 )
                 for flag in pfp_flags
             ]
-            split_dir = root_path / self.config.split
             candidate_dirs: list[Path] = []
             if (split_dir / INDEX_FILENAME).is_file():
                 candidate_dirs.append(split_dir)

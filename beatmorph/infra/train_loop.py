@@ -58,7 +58,7 @@ from beatmorph.generation.losses import (
     masked_poisson_loss,
     measure_normalizer,
 )
-from beatmorph.generation.model import MaskedFieldModel
+from beatmorph.generation.model import FastTrainStepOut, MaskedFieldModel
 from beatmorph.infra.artifacts import RunArtifacts, git_rev
 from beatmorph.infra.checkpoint import (
     BEST_CHECKPOINT_NAME,
@@ -165,6 +165,9 @@ SCALAR_TAGS: Mapping[str, str] = {
 #: val 批内**线内置换**标签的种子偏移（RFC-0037 R5；沿用被删 G2 的常量便于历史对照）。
 VAL_SHUFFLE_SEED_OFFSET: int = 991
 
+#: 仅权重快照（optimizer_state=None，如 best.pt）续训时的线性学习率再预热步数（RFC-0053 R3）。
+_WEIGHTS_ONLY_REWARMUP_STEPS: int = 300
+
 
 @dataclass(frozen=True, slots=True)
 class SlotTag:
@@ -195,8 +198,9 @@ class _SlotTaggedDataset(torch.utils.data.Dataset[object]):
         不该拿的派生状态）由 pickle **递归**调用，本类不需要转发。
     """
 
-    def __init__(self, inner: torch.utils.data.Dataset[Any]) -> None:
+    def __init__(self, inner: torch.utils.data.Dataset[Any], *, epoch: int = 0) -> None:
         self._inner = inner
+        self._epoch = int(epoch)
 
     def __len__(self) -> int:
         return len(self._inner)  # type: ignore[arg-type]
@@ -204,6 +208,10 @@ class _SlotTaggedDataset(torch.utils.data.Dataset[object]):
     def __getitem__(self, token: int) -> object:
         if token < 0:
             return SlotTag(stop=-token - 1)
+        if self._epoch > 0:
+            sample_fn = getattr(self._inner, "sample_for_epoch", None)
+            if sample_fn is not None:
+                return sample_fn(token, epoch=self._epoch)
         return self._inner[token]
 
 
@@ -666,9 +674,22 @@ def evaluate_val(
                     bool(getattr(getattr(model, "config", None), "mask_lambda", False))
                     and blind_batch.occlusion is not None
                 ):
+                    tok_ones = torch.ones(
+                        (
+                            blind_batch.batch_size(),
+                            blind_batch.n_lines(),
+                            blind_batch.grid.t_bins,
+                        ),
+                        dtype=torch.bool,
+                        device=blind_batch.line_mask.device,
+                    )
                     all_occluded = replace(
                         blind_batch,
-                        occlusion=torch.ones_like(blind_batch.occlusion, dtype=torch.bool),
+                        occlusion=tok_ones.unsqueeze(-1)
+                        .unsqueeze(-1)
+                        .unsqueeze(-1)
+                        .expand(blind_batch.batch_field_shape()),
+                        token_occlusion=tok_ones,
                     )
                     with autocast_context(precision, device):
                         full_output = model(all_occluded, compute_loss=False)
@@ -1120,8 +1141,8 @@ def _apply_resume(
     data_rev: str,
     resume_from: Path,
     report: TrainReport,
-) -> int:
-    """把 checkpoint 的状态装回模型与优化器，返回下一步的步号。
+) -> tuple[int, bool]:
+    """把 checkpoint 的状态装回模型与优化器，返回 `(下一步步号, 是否含优化器状态)`。
 
     载入经 load_checkpoint 逐项校验（配置指纹 / 门禁全绿 / data_rev），不一致即抛——
     宁可重跑，也不用「环境已变」的实验续训出不可信结论。
@@ -1133,11 +1154,18 @@ def _apply_resume(
         require_gates_green=cfg.gates.required,
     )
     model.load_state_dict(dict(loaded.model_state))
+    has_opt_state = loaded.optimizer_state is not None
     if loaded.optimizer_state is not None:
         try:
             optimizer.load_state_dict(dict(loaded.optimizer_state))
         except (KeyError, ValueError) as exc:
             raise RuntimeError(f"优化器状态无法恢复（{exc}）：拒绝从半个状态续训") from exc
+    else:
+        logger.info(
+            "续训起点 %s 不含 optimizer_state（如 best.pt 仅权重快照）：启用 %d 步线性 lr 再预热",
+            resume_from,
+            _WEIGHTS_ONLY_REWARMUP_STEPS,
+        )
     report.resumed_from = str(resume_from)
     report.resumed_step = loaded.meta.step
     raw_best_ratio = loaded.extra.get("best_ratio")
@@ -1155,7 +1183,7 @@ def _apply_resume(
         start_step,
         cfg.optim.max_steps,
     )
-    return start_step
+    return start_step, has_opt_state
 
 
 def _save_best(
@@ -1316,32 +1344,48 @@ def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
 
 
 def _component_grad_norms(model: nn.Module) -> tuple[float, float, float]:
-    """返回裁剪前 `(trunk_norm, head_norm, layer0_to_last_ratio)`（深层梯度穿透遥测）。"""
-    trunk_sq = 0.0
-    head_sq = 0.0
-    l0_sq = 0.0
-    last_sq = 0.0
+    """返回裁剪前 `(trunk_norm, head_norm, layer0_to_last_ratio)`（设备端聚合、单次同步）。"""
     layers_obj = getattr(model, "layers", None)
     n_layers = len(layers_obj) if isinstance(layers_obj, Sized) else 0
     last_prefix = f"layers.{n_layers - 1}." if n_layers > 0 else ""
+    trunk_grads: list[torch.Tensor] = []
+    head_grads: list[torch.Tensor] = []
+    l0_grads: list[torch.Tensor] = []
+    last_grads: list[torch.Tensor] = []
     for name, param in model.named_parameters():
         grad = param.grad
         if grad is None:
             continue
-        g_f = grad.detach().float()
-        sq = float((g_f * g_f).sum().item())
+        g_det = grad.detach()
         if name.startswith("head."):
-            head_sq += sq
+            head_grads.append(g_det)
         else:
-            trunk_sq += sq
+            trunk_grads.append(g_det)
         if n_layers > 0 and name.startswith("layers.0."):
-            l0_sq += sq
+            l0_grads.append(g_det)
         if n_layers > 0 and name.startswith(last_prefix):
-            last_sq += sq
-    trunk_norm = math.sqrt(trunk_sq)
-    head_norm = math.sqrt(head_sq)
-    l0_norm = math.sqrt(l0_sq)
-    last_norm = math.sqrt(last_sq)
+            last_grads.append(g_det)
+
+    def _sum_sq(tensors: list[torch.Tensor]) -> torch.Tensor:
+        if not tensors:
+            return torch.zeros((), dtype=torch.float32)
+        dev = tensors[0].device
+        norms = torch._foreach_norm([t.float() for t in tensors], 2.0)
+        return sum((n * n for n in norms), torch.zeros((), dtype=torch.float32, device=dev))
+
+    trunk_t = _sum_sq(trunk_grads)
+    head_t = _sum_sq(head_grads)
+    l0_t = _sum_sq(l0_grads)
+    last_t = _sum_sq(last_grads)
+    ref_dev = next(
+        (t.device for t in (trunk_t, head_t, l0_t, last_t) if t.device.type != "cpu"),
+        torch.device("cpu"),
+    )
+    vals = torch.stack([t.to(ref_dev) for t in (trunk_t, head_t, l0_t, last_t)]).cpu().tolist()
+    trunk_norm = math.sqrt(max(0.0, float(vals[0])))
+    head_norm = math.sqrt(max(0.0, float(vals[1])))
+    l0_norm = math.sqrt(max(0.0, float(vals[2])))
+    last_norm = math.sqrt(max(0.0, float(vals[3])))
     l0_to_last = l0_norm / last_norm if last_norm > 1e-12 else 0.0
     return trunk_norm, head_norm, l0_to_last
 
@@ -1396,6 +1440,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     report.data_source = source.describe()
     first_batch = source.batch(masked=True)
     target_device = torch.device(device)
+    if target_device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
     apply_vram_fraction_limit(cfg.optim.max_vram_fraction, target_device)
     # 注意：--device cuda 必须同时搬批次（plan 07 §9-22）；只搬模型会让训练路径直接失败。
     model = model_from_config(cfg, first_batch.grid, seed=cfg.optim.seed).to(target_device)
@@ -1412,8 +1458,9 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
         )
     optimizer = _build_optimizer(model, cfg)
     start_step = 1
+    resumed_has_opt_state = True
     if resume_from is not None:
-        start_step = _apply_resume(
+        start_step, resumed_has_opt_state = _apply_resume(
             model, optimizer, cfg, data_rev=data_rev, resume_from=resume_from, report=report
         )
     model.loss_reduction = cast(Reduction, cfg.optim.loss_reduction)
@@ -1523,6 +1570,12 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
         for step in range(start_step, cfg.optim.max_steps + 1):
             started = time.perf_counter()
             current_lr = _scheduled_lr(step, cfg.optim)
+            if resume_from is not None and not resumed_has_opt_state:
+                rewarm_idx = step - start_step + 1
+                if rewarm_idx < _WEIGHTS_ONLY_REWARMUP_STEPS:
+                    current_lr = current_lr * (
+                        float(rewarm_idx) / float(_WEIGHTS_ONLY_REWARMUP_STEPS)
+                    )
             for group in optimizer.param_groups:
                 group["lr"] = current_lr
             optimizer.zero_grad(set_to_none=True)
@@ -1536,6 +1589,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             bad_loss_val = float("nan")
             per_win_losses: list[torch.Tensor] = []
             per_win_events: list[torch.Tensor] = []
+            fast_outs: list[FastTrainStepOut] = []
             for _ in range(accum_steps):
                 t_draw0 = time.perf_counter()
                 raw = next(stream)
@@ -1544,6 +1598,17 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 if step_nonfinite:
                     continue
                 batch = raw.to(target_device)
+                if isinstance(model, MaskedFieldModel) and model.can_use_fast_train(batch):
+                    with autocast_context(cfg.optim.precision, target_device):
+                        fast_out = model.forward_train_fast(batch)
+                    scaled_loss = (
+                        fast_out.loss if accum_steps == 1 else fast_out.loss / float(accum_steps)
+                    )
+                    scaled_loss.backward()  # type: ignore[no-untyped-call]
+                    step_max_lines = max(step_max_lines, int(batch.n_lines()))
+                    fast_outs.append(fast_out)
+                    del fast_out, scaled_loss
+                    continue
                 with autocast_context(cfg.optim.precision, target_device):
                     output = model(batch)
                 loss = output.loss
@@ -1585,6 +1650,34 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                             .cpu()
                         )
                 del output, loss, scaled_loss
+            if fast_outs and not step_nonfinite:
+                stacked = (
+                    torch.stack(
+                        [
+                            torch.stack([o.loss.detach() for o in fast_outs]),
+                            torch.stack([o.loss_sum_raw for o in fast_outs]),
+                            torch.stack([o.integral_sum for o in fast_outs]),
+                            torch.stack([o.events_sum for o in fast_outs]),
+                        ]
+                    )
+                    .cpu()
+                    .tolist()
+                )
+                losses_cpu, raws_cpu, integrals_cpu, events_cpu = stacked
+                for loss_val, raw_val, integ_val, ev_val, fast_o in zip(
+                    losses_cpu, raws_cpu, integrals_cpu, events_cpu, fast_outs, strict=True
+                ):
+                    if not math.isfinite(loss_val):
+                        step_nonfinite = True
+                        bad_loss_val = float(loss_val)
+                        break
+                    step_loss_sum += float(loss_val)
+                    step_raw_sum += float(raw_val)
+                    step_integral += float(integ_val)
+                    step_events += float(ev_val)
+                    per_win_losses.append(fast_o.per_win_loss.cpu())
+                    per_win_events.append(fast_o.per_win_events.cpu())
+            fast_outs.clear()
             value = bad_loss_val if step_nonfinite else step_loss_sum / float(accum_steps)
             if not step_nonfinite:
                 grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = _component_grad_norms(model)
@@ -2092,7 +2185,10 @@ class ManifestBatchSource:
                     yield [-(stop + 1), *(int(value) for value in order[start:stop])]
 
             loader = DataLoader(
-                _SlotTaggedDataset(dataset),
+                _SlotTaggedDataset(
+                    dataset,
+                    epoch=(self._epoch if bool(self.cfg.data.epoch_remask) else 0),
+                ),
                 batch_sampler=_indices(),
                 collate_fn=partial(_collate_with_slot, collate_field_batch),
                 num_workers=workers,
@@ -2151,7 +2247,12 @@ class ManifestBatchSource:
         indices = self._consume(size=size)
         if not indices:  # pragma: no cover - 新 epoch 必然有窗口可抽
             raise ValueError("索引里有 0 个窗口：无法取批")
-        windows = [dataset[index] for index in indices]
+        eff_epoch = self._epoch if (masked and bool(self.cfg.data.epoch_remask)) else 0
+        sample_fn = getattr(dataset, "sample_for_epoch", None) if eff_epoch > 0 else None
+        if sample_fn is not None:
+            windows = [sample_fn(index, epoch=eff_epoch) for index in indices]
+        else:
+            windows = [dataset[index] for index in indices]
         batch = collate_field_batch(windows)
         if not masked:
             batch = _drop_occlusion(batch)

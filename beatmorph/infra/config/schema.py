@@ -254,6 +254,9 @@ class DataConfig:
     world_space_tracks: bool = False
     #: 训练期对每窗判定线轴做随机槽位置换（RFC-0048 R5，仅作用于 train split）。
     permute_lines: bool = False
+    #: 训练期按当前 epoch 确定性混入动态遮盖与线置换种子（RFC-0053 R1，仅作用于 train 流；
+    #: epoch=0 与既有行为逐位一致，val/门禁固定走 epoch=0；进 RESUME_IGNORED_KEYS）。
+    epoch_remask: bool = True
     #: 便携独立窗口缓存模式（RFC-0049 D2：无原 charts/features 时按便携指纹加载并 fail-fast）。
     window_cache_standalone: bool = False
     #: v3 窗口缓存音频编码（uint8_chan / float16 / float32；进 RESUME_IGNORED_KEYS）。

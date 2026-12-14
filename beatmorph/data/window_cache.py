@@ -866,12 +866,7 @@ class WindowCacheReader:
                 token.reshape(-1)[shard.occl_tok[o_start:o_stop]] = True
         assert_hold_pairs_not_split_sparse(shape, nz_idx, token)
         counts_t = torch.as_tensor(counts)
-        occlusion_t = (
-            torch.as_tensor(token, dtype=torch.bool)
-            .reshape(k, self._index.t_bins, 1, 1, 1)
-            .expand(shape)
-            .clone()
-        )
+        token_t = torch.as_tensor(token, dtype=torch.bool)
         t_start, t_stop = int(shard.tracks_ptr[local]), int(shard.tracks_ptr[local + 1])
         tracks = torch.as_tensor(
             np.array(shard.tracks[t_start:t_stop], dtype=np.float32, copy=True)
@@ -894,9 +889,10 @@ class WindowCacheReader:
             )
             tracks = tracks[perm].contiguous()
             counts_t = counts_t[perm].contiguous()
-            occlusion_t = occlusion_t[perm].contiguous()
+            token_t = token_t[perm].contiguous()
             if valid_domain_mask is not None:
                 valid_domain_mask = valid_domain_mask[perm].contiguous()
+        occlusion_t = token_t.reshape(k, self._index.t_bins, 1, 1, 1).expand(shape)
         a_start, a_stop = int(shard.audio_ptr[local]), int(shard.audio_ptr[local + 1])
         raw_audio = shard.audio[a_start:a_stop]
         if self._index.audio_encoding == "uint8_chan":
@@ -953,6 +949,7 @@ class WindowCacheReader:
             valid_domain_mask=valid_domain_mask,
             tau_start_bins=int(meta[8]),
             style_ratios=style_ratios,
+            token_occlusion=token_t,
         )
 
     # ── 廉价读数（**不物化稠密数组、不读音频**）──────────────────

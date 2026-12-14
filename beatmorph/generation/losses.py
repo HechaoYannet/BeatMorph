@@ -174,6 +174,33 @@ def measure_normalizer(batch: FieldBatch, *, subdomain: bool = False) -> float:
     return max(float((rho_ref * mean_valid_sec).sum().item()), floor)
 
 
+def measure_normalizer_tensor(
+    batch: FieldBatch,
+    *,
+    domain_bkt: Tensor,
+    any_occ: Tensor,
+    subdomain: bool = False,
+) -> Tensor:
+    """`measure_normalizer` 的零同步设备张量版（供 token 折叠训练通路使用）。"""
+    device = batch.line_mask.device
+    cell_sec = torch.as_tensor(batch.grid.cell_seconds(), dtype=torch.float32, device=device)
+    line_mask = batch.line_mask_bool()
+    active_k = line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
+    mean_valid_sec = (domain_bkt.to(dtype=torch.float32) * cell_sec.reshape(1, 1, -1)).sum(
+        dim=(1, 2)
+    ) / active_k
+    rho_ref = 0.25 * batch.difficulty.to(dtype=torch.float32).clamp_min(4.0)
+    if subdomain:
+        floor_t = torch.where(
+            any_occ,
+            torch.tensor(0.25, dtype=torch.float32, device=device),
+            torch.tensor(1.0, dtype=torch.float32, device=device),
+        )
+    else:
+        floor_t = torch.tensor(1.0, dtype=torch.float32, device=device)
+    return torch.maximum((rho_ref * mean_valid_sec).sum(), floor_t)
+
+
 def _valid_domain_6d(batch: FieldBatch, *, device: torch.device) -> Tensor:
     return (
         batch.valid_domain_mask_bool().to(device=device).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1)
@@ -554,6 +581,7 @@ __all__ = [
     "log_ratio_note",
     "masked_poisson_loss",
     "measure_normalizer",
+    "measure_normalizer_tensor",
     "occlusion_ratio",
     "penalty_reduced_focal_loss",
     "per_line_nll",

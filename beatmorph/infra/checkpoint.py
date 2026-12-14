@@ -101,6 +101,8 @@ RESUME_IGNORED_KEYS: tuple[str, ...] = (
     # RFC-0049 便携缓存与 8h 墙钟保护开关：同为纯运维字段，支持本地 <-> AMD 无缝续训。
     "data.window_cache_standalone",
     "data.window_cache_audio_encoding",
+    # RFC-0053 R1：仅改 train 流跨轮取样种子，不改模型/损失/val 标尺，支持无缝 --resume。
+    "data.epoch_remask",
     "run.max_wall_hours",
     # 显存护栏仅依赖宿主机硬件与驱动（8 GB Windows WDDM vs 55 GB AMD Linux），不改梯度或样本序列。
     "optim.vram_hygiene_gib",

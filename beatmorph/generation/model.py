@@ -22,6 +22,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -37,6 +38,7 @@ from beatmorph.field.grid import FieldGrid
 from beatmorph.field.integrate import (
     factorized_lambda,
     factorized_log_lambda,
+    field_cell_volumes,
     log_softplus_lambda,
 )
 from beatmorph.field.loss import assert_lambda_valid
@@ -47,6 +49,7 @@ from beatmorph.generation.losses import (
     cumulative_lambda_batched,
     full_poisson_loss,
     masked_poisson_loss,
+    measure_normalizer_tensor,
     occlusion_ratio,
 )
 
@@ -68,6 +71,10 @@ _CUM_LOGIT_CLAMP: float = 80.0
 _ADA_GATE_INIT: float = 0.2
 #: 大张量激活检查点阈值（B*K*T 超过它时在训练期分段重算，防止大 K/长窗溢出显存）
 _CHECKPOINT_TOKEN_THRESHOLD: int = 4096
+#: 大显存 GPU（>= 24 GiB，如 AMD W7900D 48 GiB）放宽激活重算阈值，避免常规批双倍前向开销
+_LARGE_VRAM_CHECKPOINT_THRESHOLD: int = 131072
+_LARGE_VRAM_MIN_BYTES: int = 24 * (1024**3)
+_DEVICE_CKPT_THRESHOLD_CACHE: dict[int, int] = {}
 #: 稀疏事件先验偏置（per 1/48 拍基本格 softplus(-4.0) ≈ 0.018，避免 step-1 虚高积分阶梯）
 _SPARSE_RATE_PRIOR_BIAS: float = -4.0
 #: 多尺度音频瞬态特征的时间跨度（秒，严禁写死帧号，由 batch.frame_rate 派生；红线 7）
@@ -75,6 +82,76 @@ _AUDIO_TRANSIENT_SHORT_S: float = 0.040
 _AUDIO_TRANSIENT_MED_S: float = 0.120
 #: 四维可控风格比例在 C 轴对应的槽位（tap, drag, hold, flick）
 _ONSET_STYLE_INDICES: tuple[int, int, int, int] = (0, 1, 2, 4)
+
+
+@dataclass(frozen=True, slots=True)
+class FastTrainStepOut:
+    """RFC-0052：Token 折叠稀疏泊松训练前向的单步输出（全张量、零步内同步）。"""
+
+    loss: Tensor
+    loss_sum_raw: Tensor
+    integral_sum: Tensor
+    events_sum: Tensor
+    per_win_loss: Tensor
+    per_win_events: Tensor
+
+
+def _effective_checkpoint_threshold(device: torch.device) -> int:
+    """按设备显存容量返回激活检查点阈值（大显存卡仅在极端长尾兜底启用）。"""
+    if device.type != "cuda":
+        return _CHECKPOINT_TOKEN_THRESHOLD
+    idx = 0 if device.index is None else int(device.index)
+    cached = _DEVICE_CKPT_THRESHOLD_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    try:
+        total_mem = int(torch.cuda.get_device_properties(idx).total_memory)
+    except RuntimeError:
+        total_mem = 0
+    threshold = (
+        _LARGE_VRAM_CHECKPOINT_THRESHOLD
+        if total_mem >= _LARGE_VRAM_MIN_BYTES
+        else _CHECKPOINT_TOKEN_THRESHOLD
+    )
+    _DEVICE_CKPT_THRESHOLD_CACHE[idx] = threshold
+    return threshold
+
+
+def _conv_compute_dtype(x: Tensor) -> torch.dtype:
+    """在 CUDA/ROCm autocast 上下文内返回对应激活精度，否则保留原 dtype。"""
+    if x.is_cuda and torch.is_autocast_enabled():
+        return torch.get_autocast_gpu_dtype()
+    return x.dtype
+
+
+def _depthwise_conv1d_native(x: Tensor, conv: nn.Conv1d) -> Tensor:
+    """用原生 `pad + unfold` 等价执行 depthwise `Conv1d`（绕开 ROCm MIOpen 退化内核）。"""
+    dtype = _conv_compute_dtype(x)
+    x_c = x.to(dtype=dtype)
+    k_w = int(conv.weight.shape[-1])
+    pad = int(conv.padding[0])
+    xp = F.pad(x_c, (pad, pad)) if pad > 0 else x_c
+    w = conv.weight.to(dtype=dtype).squeeze(1).unsqueeze(1)
+    out = (xp.unfold(-1, k_w, 1) * w).sum(dim=-1)
+    if conv.bias is not None:
+        out = out + conv.bias.to(dtype=dtype).reshape(1, -1, 1)
+    return out
+
+
+def _grouped_pointwise_conv1d_native(x: Tensor, conv: nn.Conv1d) -> Tensor:
+    """用原生 `einsum` 等价执行 `kernel_size=1` 分组点卷积（保留原 `nn.Conv1d` 权重）。"""
+    dtype = _conv_compute_dtype(x)
+    x_c = x.to(dtype=dtype)
+    batch_n, sc, x_len = x_c.shape
+    groups = int(conv.groups)
+    cg = sc // groups
+    w = conv.weight.to(dtype=dtype).squeeze(-1).reshape(groups, cg, cg)
+    out = torch.einsum("ngix,goi->ngox", x_c.reshape(batch_n, groups, cg, x_len), w).reshape(
+        batch_n, sc, x_len
+    )
+    if conv.bias is not None:
+        out = out + conv.bias.to(dtype=dtype).reshape(1, sc, 1)
+    return out
 
 
 def _softcap(logits: Tensor, cap: float) -> Tensor:
@@ -303,15 +380,8 @@ class _QKNormAttention(nn.Module):
                 pad = key_padding_mask.to(dtype=torch.bool).reshape(batch_size, 1, 1, k_len)
                 mask = mask.masked_fill(pad, float("-inf"))
             all_masked_rows = torch.isneginf(mask).all(dim=-1, keepdim=True)
-            if bool(all_masked_rows.any()):
-                first_unmask = torch.zeros(
-                    (batch_size, 1, q_len, k_len),
-                    dtype=torch.bool,
-                    device=q.device,
-                )
-                first_unmask[..., 0:1] = all_masked_rows
-                mask = mask.masked_fill(first_unmask, 0.0)
-            sdpa_mask = mask
+            col0 = torch.where(all_masked_rows, torch.zeros_like(mask[..., 0:1]), mask[..., 0:1])
+            sdpa_mask = torch.cat([col0, mask[..., 1:]], dim=-1) if k_len > 1 else col0
 
         out = F.scaled_dot_product_attention(
             q,
@@ -650,6 +720,124 @@ class FieldTokenEmbedding(nn.Module):
         self.use_seconds_position: bool = bool(config.seconds_position)
         self.blind: bool = not bool(config.visible_input)
 
+    def _embed_visible_rows(self, flat_rows: Tensor) -> Tensor:
+        """对展平可见格子 `(N, cells)` 执行 log1p + 空间卷积 + 线性归一化 -> `(N, d)`。"""
+        vis_in = torch.log1p(flat_rows.clamp_min(0.0))
+        vis_grid = (
+            vis_in.reshape(-1, self.x_bins, self.sides * self.channels).transpose(1, 2).contiguous()
+        )
+        vis_sp = _depthwise_conv1d_native(vis_grid, self.vis_spatial_conv)
+        if self.vis_spatial_mix is not None:
+            vis_sp = vis_sp + _grouped_pointwise_conv1d_native(vis_sp, self.vis_spatial_mix)
+        vis_spatial = vis_sp.transpose(1, 2).reshape_as(vis_in)
+        embedded: Tensor = self.visible_norm(self.visible(vis_in + 0.5 * vis_spatial))
+        return embedded
+
+    def _add_pos_and_line_embeddings(
+        self,
+        tokens: Tensor,
+        *,
+        n_lines: int,
+        t_bins: int,
+        device: torch.device,
+        seconds: Tensor | None,
+        tau_start_bins: Tensor | None,
+    ) -> Tensor:
+        """叠加 τ 正弦编码、拍内相位周期编码、可选秒编码与判定线 embedding。"""
+        batch_size = int(tokens.shape[0])
+        positions = torch.arange(t_bins, dtype=torch.float32, device=device)
+        tokens = tokens + sinusoidal_encoding(
+            positions,
+            self.d_model,
+            max_period=self.max_period,
+        ).reshape(1, 1, t_bins, -1)
+
+        if tau_start_bins is None:
+            tau_global = positions.unsqueeze(0).expand(batch_size, -1)
+        else:
+            tau_global = positions.unsqueeze(0) + tau_start_bins.to(
+                dtype=torch.float32, device=device
+            ).unsqueeze(1)
+        phase = (2.0 * math.pi / float(self.subdivisions_per_beat)) * tau_global.unsqueeze(-1)
+        harmonics = torch.tensor(self._phase_harmonics, dtype=torch.float32, device=device)
+        angles = phase * harmonics
+        phase_features = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(
+            dtype=tokens.dtype
+        )
+        tokens = tokens + self.tau_phase_proj(phase_features).unsqueeze(1)
+
+        if seconds is not None:
+            tokens = tokens + sinusoidal_encoding(
+                seconds.to(dtype=torch.float32).reshape(-1),
+                self.d_model,
+                max_period=self.max_period,
+            ).reshape(1, 1, t_bins, -1)
+        line_ids = torch.arange(n_lines, device=device)
+        tokens = tokens + self.line_embedding(line_ids).reshape(1, n_lines, 1, -1)
+        return tokens
+
+    def forward_fast_tokens(
+        self,
+        counts: Tensor,
+        tok_occ: Tensor,
+        *,
+        n_lines: int,
+        t_bins: int,
+        device: torch.device,
+        seconds: Tensor | None = None,
+        tau_start_bins: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """RFC-0052 稀疏/token 级嵌入：`((B, K, T, d), counts_tok (B, K, T))`。"""
+        if n_lines > self.n_lines_embeddings:
+            raise ValueError(
+                f"K={n_lines} 超过 line embedding 容量 k_max={self.n_lines_embeddings}"
+                "（plan 04 §9-8 的 batching 策略未定；请提高 k_max 或按 K 分桶）",
+            )
+        batch_size = int(counts.shape[0])
+        counts_tok = counts.sum(dim=(3, 4, 5))
+        eff_tok_occ = torch.ones_like(tok_occ) if self.blind else tok_occ
+        vis_active = (
+            torch.zeros_like(eff_tok_occ) if self.blind else (counts_tok > 0) & (~eff_tok_occ)
+        )
+        b_v, k_v, t_v = torch.nonzero(vis_active, as_tuple=True)
+        if b_v.numel() > 0:
+            vis_cells = counts[b_v, k_v, t_v].reshape(-1, self.cells).to(dtype=torch.float32)
+            vis_act = self._embed_visible_rows(vis_cells)
+            vis_tok = torch.zeros(
+                (batch_size, n_lines, t_bins, self.d_model),
+                dtype=vis_act.dtype,
+                device=device,
+            )
+            vis_tok[b_v, k_v, t_v] = vis_act
+        else:
+            dummy_vis = self._embed_visible_rows(
+                torch.zeros((1, self.cells), dtype=torch.float32, device=device)
+            )
+            vis_tok = (
+                torch.zeros(
+                    (batch_size, n_lines, t_bins, self.d_model),
+                    dtype=dummy_vis.dtype,
+                    device=device,
+                )
+                + 0.0 * dummy_vis.sum()
+            )
+        occ_scale = 1.0 / math.sqrt(float(max(1, self.cells)))
+        ones_cell = torch.full((1, self.cells), occ_scale, dtype=torch.float32, device=device)
+        occ_one_vec = self.occlusion_norm(self.occlusion(ones_cell))
+        occ_tok = eff_tok_occ.unsqueeze(-1).to(dtype=occ_one_vec.dtype) * occ_one_vec.reshape(
+            1, 1, 1, self.d_model
+        )
+        tokens = self._add_pos_and_line_embeddings(
+            vis_tok + occ_tok,
+            n_lines=n_lines,
+            t_bins=t_bins,
+            device=device,
+            seconds=seconds,
+            tau_start_bins=tau_start_bins,
+        )
+        normed: Tensor = self.norm(tokens)
+        return normed, counts_tok
+
     def forward(
         self,
         state: Tensor,
@@ -678,52 +866,20 @@ class FieldTokenEmbedding(nn.Module):
             occlusion_flat = torch.ones_like(occlusion_flat)
 
         # 平衡可见场与遮盖通道范数（消除 134× 输入失衡，保留对可见态与遮盖态梯度）
-        vis_in = torch.log1p(flattened.clamp_min(0.0))
-        vis_grid = (
-            vis_in.reshape(batch_size * n_lines * t_bins, self.x_bins, self.sides * self.channels)
-            .transpose(1, 2)
-            .contiguous()
+        vis_tok = self._embed_visible_rows(flattened.reshape(-1, self.cells)).reshape(
+            batch_size, n_lines, t_bins, self.d_model
         )
-        vis_sp = self.vis_spatial_conv(vis_grid)
-        if self.vis_spatial_mix is not None:
-            vis_sp = vis_sp + self.vis_spatial_mix(vis_sp)
-        vis_spatial = vis_sp.transpose(1, 2).reshape_as(vis_in)
-        vis_tok = self.visible_norm(self.visible(vis_in + 0.5 * vis_spatial))
 
         occ_scale = 1.0 / math.sqrt(float(max(1, self.cells)))
         occ_tok = self.occlusion_norm(self.occlusion(occlusion_flat * occ_scale))
-        tokens = vis_tok + occ_tok
-
-        positions = torch.arange(t_bins, dtype=torch.float32, device=device)
-        tokens = tokens + sinusoidal_encoding(
-            positions,
-            self.d_model,
-            max_period=self.max_period,
-        ).reshape(1, 1, t_bins, -1)
-
-        # 拍内细分周期嵌入（周期由 grid.subdivisions_per_beat 派生）
-        if tau_start_bins is None:
-            tau_global = positions.unsqueeze(0).expand(batch_size, -1)
-        else:
-            tau_global = positions.unsqueeze(0) + tau_start_bins.to(
-                dtype=torch.float32, device=device
-            ).unsqueeze(1)
-        phase = (2.0 * math.pi / float(self.subdivisions_per_beat)) * tau_global.unsqueeze(-1)
-        harmonics = torch.tensor(self._phase_harmonics, dtype=torch.float32, device=device)
-        angles = phase * harmonics
-        phase_features = torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1).to(
-            dtype=tokens.dtype
+        tokens = self._add_pos_and_line_embeddings(
+            vis_tok + occ_tok,
+            n_lines=n_lines,
+            t_bins=t_bins,
+            device=device,
+            seconds=seconds,
+            tau_start_bins=tau_start_bins,
         )
-        tokens = tokens + self.tau_phase_proj(phase_features).unsqueeze(1)
-
-        if seconds is not None:
-            tokens = tokens + sinusoidal_encoding(
-                seconds.to(dtype=torch.float32).reshape(-1),
-                self.d_model,
-                max_period=self.max_period,
-            ).reshape(1, 1, t_bins, -1)
-        line_ids = torch.arange(n_lines, device=device)
-        tokens = tokens + self.line_embedding(line_ids).reshape(1, n_lines, 1, -1)
         features = torch.cat([flattened, occlusion_flat], dim=-1) if need_features else None
         normed: Tensor = self.norm(tokens)
         return normed, features
@@ -860,7 +1016,10 @@ class FieldHead(nn.Module):
             .transpose(1, 2)
             .contiguous()
         )
-        xr_ref = xr_raw + self.x_conv2(F.silu(self.x_conv1(xr_raw)))
+        xr_ref = xr_raw + _depthwise_conv1d_native(
+            F.silu(_depthwise_conv1d_native(xr_raw, self.x_conv1)),
+            self.x_conv2,
+        )
         if not self.spatial_channel_head:
             h_sc = h.unsqueeze(-2).expand(batch_size, n_lines, t_bins, self.sides, self.d_model)
             chan_logits = _softcap(
@@ -919,7 +1078,7 @@ class FieldHead(nn.Module):
             .contiguous()
         )
         xs_ref = (
-            (xs_raw + self.x_shared_conv(F.silu(xs_raw)))
+            (xs_raw + _depthwise_conv1d_native(F.silu(xs_raw), self.x_shared_conv))
             .transpose(1, 2)
             .reshape(batch_size, n_lines, t_bins, self.x_bins, self.sides, 1)
         )
@@ -932,7 +1091,61 @@ class FieldHead(nn.Module):
             log_p_side.unsqueeze(3).unsqueeze(-1) + chan_logits.unsqueeze(3) + spatial_logits
         ).reshape(batch_size, n_lines, t_bins, self.cells)
 
-    def forward(  # noqa: PLR0915
+    def _compute_rate_delta(
+        self,
+        h: Tensor,
+        line_mask: Tensor,
+        feats_f: Tensor | None,
+    ) -> tuple[Tensor, Tensor]:
+        """计算 `(delta, log_delta)` `(B, K, T)`（fp32）。"""
+        batch_size = int(h.shape[0])
+        if self.stage_routing and self.route_head is not None:
+            lm_f = line_mask.to(dtype=torch.float32).unsqueeze(-1).unsqueeze(-1)
+            k_active = lm_f.sum(dim=1).clamp_min(1.0)
+            h_mean = (h * lm_f).sum(dim=1) / k_active
+            all_padded = (~line_mask.any(dim=1)).reshape(batch_size, 1, 1)
+            h_masked_max = h.masked_fill(~line_mask.unsqueeze(-1).unsqueeze(-1), -1e9).amax(dim=1)
+            h_max = torch.where(all_padded, torch.zeros_like(h_mean), h_masked_max)
+            h_pool = 0.5 * (h_mean + h_max)  # (B, T, d)
+
+            stage_logits = self.cum_head(h_pool).squeeze(-1)  # (B, T)
+            if feats_f is not None and self.use_cum_skip:
+                skip_vals = self.cum_skip(feats_f).squeeze(-1)
+                stage_logits = stage_logits + (
+                    skip_vals * line_mask.unsqueeze(-1).to(dtype=torch.float32)
+                ).sum(dim=1) / line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
+            if self.tau_bias is not None:
+                stage_logits = stage_logits + self.tau_bias.float().reshape(1, self.t_bins)
+            stage_logits = stage_logits.clamp(max=_CUM_LOGIT_CLAMP)
+            delta_stage = F.softplus(stage_logits)  # (B, T)
+            log_delta_stage = log_softplus_lambda(stage_logits)  # (B, T)
+
+            raw_route = _softcap(self.route_head(h).squeeze(-1), _HEAD_LOGIT_SOFTCAP)  # (B, K, T)
+            has_any_line = line_mask.any(dim=1, keepdim=True).unsqueeze(-1)
+            safe_route = torch.where(
+                line_mask.unsqueeze(-1) | (~has_any_line),
+                raw_route,
+                torch.full_like(raw_route, float("-inf")),
+            )
+            p_line = torch.softmax(safe_route, dim=1) * line_mask.unsqueeze(-1).to(
+                dtype=torch.float32
+            )
+            log_p_line = F.log_softmax(safe_route, dim=1)
+            delta = delta_stage.unsqueeze(1) * p_line
+            log_delta = log_delta_stage.unsqueeze(1) + log_p_line
+            return delta, log_delta
+
+        delta_logits = self.cum_head(h).squeeze(-1)
+        if feats_f is not None and self.use_cum_skip:
+            delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
+        if self.tau_bias is not None:
+            delta_logits = delta_logits + self.tau_bias.float().reshape(1, 1, self.t_bins)
+        delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
+        delta = F.softplus(delta_logits)
+        log_delta = log_softplus_lambda(delta_logits)
+        return delta, log_delta
+
+    def forward(
         self,
         tokens: Tensor,
         grid: FieldGrid,
@@ -951,55 +1164,7 @@ class FieldHead(nn.Module):
             h = tokens.float()
             feats_f = None if input_features is None else input_features.float()
             if self.mode == "factorized":
-                if self.stage_routing and self.route_head is not None:
-                    lm_f = line_mask.to(dtype=torch.float32).unsqueeze(-1).unsqueeze(-1)
-                    k_active = lm_f.sum(dim=1).clamp_min(1.0)
-                    h_mean = (h * lm_f).sum(dim=1) / k_active
-                    all_padded = (~line_mask.any(dim=1)).reshape(batch_size, 1, 1)
-                    h_masked_max = h.masked_fill(~line_mask.unsqueeze(-1).unsqueeze(-1), -1e9).amax(
-                        dim=1
-                    )
-                    h_max = torch.where(all_padded, torch.zeros_like(h_mean), h_masked_max)
-                    h_pool = 0.5 * (h_mean + h_max)  # (B, T, d)
-
-                    stage_logits = self.cum_head(h_pool).squeeze(-1)  # (B, T)
-                    if feats_f is not None and self.use_cum_skip:
-                        skip_vals = self.cum_skip(feats_f).squeeze(-1)
-                        stage_logits = stage_logits + (
-                            skip_vals * line_mask.unsqueeze(-1).to(dtype=torch.float32)
-                        ).sum(dim=1) / line_mask.sum(dim=1).clamp_min(1).to(dtype=torch.float32)
-                    if self.tau_bias is not None:
-                        stage_logits = stage_logits + self.tau_bias.float().reshape(1, self.t_bins)
-                    stage_logits = stage_logits.clamp(max=_CUM_LOGIT_CLAMP)
-                    delta_stage = F.softplus(stage_logits)  # (B, T)
-                    log_delta_stage = log_softplus_lambda(stage_logits)  # (B, T)
-
-                    raw_route = _softcap(
-                        self.route_head(h).squeeze(-1), _HEAD_LOGIT_SOFTCAP
-                    )  # (B, K, T)
-                    has_any_line = line_mask.any(dim=1, keepdim=True).unsqueeze(-1)
-                    safe_route = torch.where(
-                        line_mask.unsqueeze(-1) | (~has_any_line),
-                        raw_route,
-                        torch.full_like(raw_route, float("-inf")),
-                    )
-                    p_line = torch.softmax(safe_route, dim=1) * line_mask.unsqueeze(-1).to(
-                        dtype=torch.float32
-                    )
-                    log_p_line = F.log_softmax(safe_route, dim=1)
-                    delta = delta_stage.unsqueeze(1) * p_line
-                    log_delta = log_delta_stage.unsqueeze(1) + log_p_line
-                else:
-                    delta_logits = self.cum_head(h).squeeze(-1)
-                    if feats_f is not None and self.use_cum_skip:
-                        delta_logits = delta_logits + self.cum_skip(feats_f).squeeze(-1)
-                    if self.tau_bias is not None:
-                        delta_logits = delta_logits + self.tau_bias.float().reshape(
-                            1, 1, self.t_bins
-                        )
-                    delta_logits = delta_logits.clamp(max=_CUM_LOGIT_CLAMP)
-                    delta = F.softplus(delta_logits)
-                    log_delta = log_softplus_lambda(delta_logits)
+                delta, log_delta = self._compute_rate_delta(h, line_mask, feats_f)
 
                 # 自回归条件结构分解 / 空间感知联合通道头（RFC-0044 / RFC-0051 R2）
                 # 大 K/长窗在 fp32 保留 ~16 个 (B,K,T,1280) 中间张量极易撞破 8GB WDDM 物理显存：
@@ -1007,7 +1172,8 @@ class FieldHead(nn.Module):
                 use_head_ckpt = (
                     self.training
                     and torch.is_grad_enabled()
-                    and batch_size * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
+                    and batch_size * n_lines * t_bins
+                    >= _effective_checkpoint_threshold(tokens.device)
                 )
                 cell_logits = (
                     _activation_checkpoint(
@@ -1344,7 +1510,7 @@ class MaskedFieldModel(nn.Module):
         use_ckpt = (
             self.training
             and torch.is_grad_enabled()
-            and batch_size * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
+            and batch_size * n_lines * t_bins >= _effective_checkpoint_threshold(tokens.device)
         )
         for module in self.layers:
             assert isinstance(module, DecoderLayer)
@@ -1453,7 +1619,8 @@ class MaskedFieldModel(nn.Module):
             self.training
             and torch.is_grad_enabled()
             and not need_features
-            and batch.batch_size() * n_lines * t_bins >= _CHECKPOINT_TOKEN_THRESHOLD
+            and batch.batch_size() * n_lines * t_bins
+            >= _effective_checkpoint_threshold(state.device)
         )
         if use_ckpt:
 
@@ -1572,6 +1739,166 @@ class MaskedFieldModel(nn.Module):
         )
         return per_line.sum() * (self.cell_entropy_weight / ratio) / denom
 
+    def can_use_fast_train(self, batch: FieldBatch) -> bool:
+        """判断是否满足 RFC-0052 Token 折叠稀疏训练前向的精确恒等前提。"""
+        head_ok = (
+            self.head.mode == "factorized"
+            and not self.head.use_cum_skip
+            and not self.head.use_cell_skip
+            and self.head.cell_tau_bias is None
+        )
+        return (
+            batch.counts is not None
+            and not batch.counts.requires_grad
+            and batch.verified_token_occlusion() is not None
+            and bool(self.config.mask_lambda)
+            and head_ok
+            and self.cell_entropy_weight <= 0.0
+            and self.loss_reduction in {"measure", "per_event"}
+            and batch.range_mask is None
+            and bool(np.all(batch.grid.range_mask()))
+        )
+
+    def _compute_fast_cell_event_nll(
+        self,
+        h: Tensor,
+        counts: Tensor,
+        sup_counts_tok: Tensor,
+        *,
+        audio_trans: Tensor | None,
+        style_emb: Tensor | None,
+        style_log_odds: Tensor | None,
+    ) -> Tensor:
+        """仅对含监督事件的 `(b, k, t)` 活性 token 计算空间头 `-sum n log p(x,s,c|h)`。"""
+        batch_size, n_lines = int(h.shape[0]), int(h.shape[1])
+        b_i, k_i, t_i = torch.nonzero(sup_counts_tok > 0, as_tuple=True)
+        cell_event_per_line = torch.zeros(
+            (batch_size, n_lines), dtype=torch.float32, device=h.device
+        )
+        n_active = int(b_i.numel())
+        if n_active <= 0:
+            at_dummy = None if audio_trans is None else audio_trans[:1, :1, :1]
+            se_dummy = None if style_emb is None else style_emb[:1]
+            slo_dummy = None if style_log_odds is None else style_log_odds[:1]
+            dummy_logits = self.head._factorized_cell_logits(
+                h[:1, :1, :1],
+                audio_trans=at_dummy,
+                style_emb=se_dummy,
+                style_log_odds=slo_dummy,
+            )
+            return cell_event_per_line + 0.0 * dummy_logits.sum()
+        h_act = h[b_i, k_i, t_i].reshape(n_active, 1, 1, self.config.d_model)
+        at_act = (
+            None
+            if audio_trans is None
+            else audio_trans[b_i, 0, t_i].reshape(n_active, 1, 1, self.config.d_model)
+        )
+        se_act = None if style_emb is None else style_emb[b_i]
+        slo_act = None if style_log_odds is None else style_log_odds[b_i]
+        logits_act = self.head._factorized_cell_logits(
+            h_act,
+            audio_trans=at_act,
+            style_emb=se_act,
+            style_log_odds=slo_act,
+        ).reshape(n_active, self.head.cells)
+        log_p_act = F.log_softmax(logits_act, dim=-1)
+        counts_act = (
+            counts[b_i, k_i, t_i].reshape(n_active, self.head.cells).to(dtype=torch.float32)
+        )
+        tok_nll = -(counts_act * log_p_act).sum(dim=-1)
+        cell_event_per_line.view(-1).scatter_add_(0, b_i * n_lines + k_i, tok_nll)
+        return cell_event_per_line
+
+    def forward_train_fast(self, batch: FieldBatch) -> FastTrainStepOut:
+        """RFC-0052 数学等价极速训练前向：Token 折叠积分 + 仅活性 Token 稀疏空间头。"""
+        batch.assert_shapes()
+        tok_occ = batch.verified_token_occlusion()
+        if tok_occ is None or batch.counts is None:
+            raise ValueError("forward_train_fast 需要 counts 与有效的 token_occlusion 视图")
+
+        n_lines = batch.n_lines()
+        t_bins = batch.grid.t_bins
+        device = batch.line_mask.device
+        seconds = (
+            self._field_seconds(batch.grid, device=device) if self.config.seconds_position else None
+        )
+        tokens, counts_tok = self.embedding.forward_fast_tokens(
+            batch.counts,
+            tok_occ,
+            n_lines=n_lines,
+            t_bins=t_bins,
+            device=device,
+            seconds=seconds,
+            tau_start_bins=batch.tau_start_bins,
+        )
+        audio_trans: Tensor | None = None
+        if self.audio_trans_proj is not None:
+            trunk_trans, audio_trans = self._compute_audio_transients(batch, batch.grid, device)
+            tokens = tokens + trunk_trans
+        elif self.audio_align_proj is not None:
+            tokens = tokens + self._aligned_audio(batch, batch.grid, device)
+        style_emb: Tensor | None = None
+        style_log_odds: Tensor | None = None
+        if self.config.style_conditioning:
+            style_emb, style_log_odds = self.encode_style(batch, device=device)
+        tokens = self.decode(batch, tokens)
+
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            h = tokens.float()
+            line_mask = batch.line_mask_bool()
+            line_f = line_mask.to(dtype=torch.float32)
+            delta, log_delta = self.head._compute_rate_delta(h, line_mask, None)
+
+            valid_bkt = batch.valid_domain_mask_bool()
+            any_occ = tok_occ.any()
+            domain_bkt = torch.where(any_occ, tok_occ & valid_bkt, valid_bkt)
+            per_line_integral = (delta * domain_bkt.to(dtype=torch.float32)).sum(dim=2) * line_f
+
+            sup_counts_tok = counts_tok.to(dtype=torch.float32) * domain_bkt.to(dtype=torch.float32)
+            log_vol = torch.log(field_cell_volumes(batch.grid, ref=delta).reshape(1, 1, -1))
+            safe_log_rate = torch.where(
+                sup_counts_tok > 0, log_delta - log_vol, torch.zeros_like(log_delta)
+            )
+            rate_event_per_line = -(sup_counts_tok * safe_log_rate).sum(dim=2)
+            cell_event_per_line = self._compute_fast_cell_event_nll(
+                h,
+                batch.counts,
+                sup_counts_tok,
+                audio_trans=audio_trans,
+                style_emb=style_emb,
+                style_log_odds=style_log_odds,
+            )
+
+            total_per_line = (
+                rate_event_per_line + cell_event_per_line
+            ) * line_f + per_line_integral
+            events_active = (counts_tok.to(dtype=torch.float32) * line_f.unsqueeze(-1)).sum()
+            denom = (
+                measure_normalizer_tensor(
+                    batch, domain_bkt=domain_bkt, any_occ=any_occ, subdomain=True
+                )
+                if self.loss_reduction == "measure"
+                else events_active.clamp_min(1.0)
+            )
+            raw_sum = total_per_line.sum()
+            loss = raw_sum / denom
+            if self.config.check_lambda:
+                ok_lam = (
+                    torch.isfinite(delta).all() & (delta >= 0.0).all() & torch.isfinite(h).all()
+                )
+                loss = torch.where(
+                    ok_lam, loss, torch.tensor(float("nan"), dtype=loss.dtype, device=device)
+                )
+            counts_tok_f = counts_tok.detach().to(dtype=torch.float32)
+            return FastTrainStepOut(
+                loss=loss,
+                loss_sum_raw=raw_sum.detach(),
+                integral_sum=per_line_integral.detach().sum(),
+                events_sum=counts_tok_f.sum(),
+                per_win_loss=total_per_line.detach().sum(dim=1),
+                per_win_events=counts_tok_f.sum(dim=(1, 2)),
+            )
+
     def forward(self, batch: FieldBatch, *, compute_loss: bool = True) -> FieldOutput:
         """标准前向：可见场 = counts * (~occlusion)（RFC-0029 §3.3-1 的输入约定）。"""
         batch.assert_shapes()
@@ -1587,6 +1914,7 @@ __all__ = [
     "DEFAULT_K_MAX",
     "AdaNorm",
     "DecoderLayer",
+    "FastTrainStepOut",
     "FieldHead",
     "FieldTokenEmbedding",
     "GlobalMode",

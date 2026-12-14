@@ -177,6 +177,7 @@ __all__ = [
     "compute_smoothed_style_ratios",
     "line_slot_permutation",
     "load_pairs",
+    "mix_epoch_seed",
 ]
 
 
@@ -213,6 +214,17 @@ MAX_OCCLUSION_SEED_ATTEMPTS: int = 8
 _OCCLUSION_SEED_STEP: int = 0x9E3779B1
 #: 种子取模（`np.random.default_rng` 接受任意非负整数，这里统一到 32 位便于留痕）。
 _SEED_MODULUS: int = 1 << 32
+_SEED_31_MASK: int = 0x7FFFFFFF
+
+
+def mix_epoch_seed(base_seed: int, epoch: int) -> int:
+    """按 `(base_seed, epoch)` 派生确定性非负 31 位种子（`epoch <= 0` 原样返回 `int(base_seed)`）。"""
+    ep = int(epoch)
+    if ep <= 0:
+        return int(base_seed)
+    return (
+        (int(base_seed) & _SEED_31_MASK) ^ ((ep * _OCCLUSION_SEED_STEP) & _SEED_31_MASK)
+    ) & _SEED_31_MASK
 
 
 #: 可控风格比例的四维起手通道顺序 `(tap, drag, hold, flick)`（RFC-0051 R3）。
@@ -679,6 +691,7 @@ class PairSample:
     valid_domain_mask: Tensor | None = None
     tau_start_bins: int = 0
     style_ratios: Tensor | None = None
+    token_occlusion: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1314,11 +1327,14 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         ]
         return "\n".join(lines)
 
-    def _remask(self, sample: PairSample, index: int) -> PairSample:
+    def _remask(
+        self, sample: PairSample, index: int, *, base_seed: int | None = None
+    ) -> PairSample:
         """按 `occlusion_granularity` **从计数重算**遮盖（非 `event` 粒度下必须走这一步）。"""
         plan = self._ensure_plan()
         entry = plan.entries[index]
-        seed = _window_seed(self.config.seed, entry.row_index, entry.window_index)
+        eff_seed = int(self.config.seed) if base_seed is None else int(base_seed)
+        seed = _window_seed(eff_seed, entry.row_index, entry.window_index)
         ratio = _effective_occlusion_ratio(self.config, seed)
         occlusion, _attempts, _degraded = _window_occlusion(
             sample.counts,
@@ -1337,8 +1353,9 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         """窗口总数（**不含**被丢弃的尾巴与被跳过的窗口）。"""
         return len(self._ensure_plan().entries)
 
-    def __getitem__(self, index: int) -> PairSample:
-        """取第 `index` 个窗口（**确定性**：同一 index 两次取值逐位一致）。"""
+    def sample_for_epoch(self, index: int, *, epoch: int = 0) -> PairSample:
+        """按指定 `epoch` 取第 `index` 个窗口（`epoch=0` 与原 `__getitem__` 逐位一致）。"""
+        eff_seed = mix_epoch_seed(int(self.config.seed), epoch)
         if self._window_cache is not None:
             if (
                 self.config.occlusion_granularity == "event"
@@ -1346,10 +1363,10 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             ):
                 return self._window_cache.sample(
                     index,
-                    dynamic_cosine_seed=self.config.seed,
+                    dynamic_cosine_seed=eff_seed,
                     allow_full_mask=bool(self.config.allow_full_mask),
                     permute_lines=bool(self.config.permute_lines),
-                    permute_seed=int(self.config.seed),
+                    permute_seed=eff_seed,
                 )
             need_remask = (
                 self.config.occlusion_granularity != "event"
@@ -1359,10 +1376,10 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                 index,
                 allow_full_mask=bool(self.config.allow_full_mask),
                 permute_lines=(False if need_remask else bool(self.config.permute_lines)),
-                permute_seed=int(self.config.seed),
+                permute_seed=eff_seed,
             )
             if need_remask:
-                sample = self._remask(sample, index)
+                sample = self._remask(sample, index, base_seed=eff_seed)
             return sample
         plan = self._ensure_plan()
         total = len(plan.entries)
@@ -1371,7 +1388,13 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         if not 0 <= index < total:
             raise IndexError(f"窗口下标 {index} 越界（共 {total} 个窗口）")
         entry = plan.entries[index]
-        return self._build_sample(self._rows[entry.row_index], entry, row_index=entry.row_index)
+        return self._build_sample(
+            self._rows[entry.row_index], entry, row_index=entry.row_index, base_seed=eff_seed
+        )
+
+    def __getitem__(self, index: int) -> PairSample:
+        """取第 `index` 个窗口（**确定性**：同一 index 两次取值逐位一致）。"""
+        return self.sample_for_epoch(index, epoch=0)
 
     # ── τ 轴终点口径（模块 docstring 的实测依据）────────────────────
     def _feature_meta(self, row: PairRow) -> FeatureCacheMeta | None:
@@ -1763,7 +1786,9 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         self._row_onset_totals[row_index] = result
         return result
 
-    def _build_sample(self, row: PairRow, entry: _WindowEntry, *, row_index: int) -> PairSample:
+    def _build_sample(
+        self, row: PairRow, entry: _WindowEntry, *, row_index: int, base_seed: int | None = None
+    ) -> PairSample:
         """构建一个窗口样本（纯函数式：全部输入来自 config / 行 / 索引项）。
 
         `row_index` 只用于**行级 LRU 的键**（不影响输出：同一行两次取值逐位一致）。
@@ -1799,7 +1824,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
         # 但内存从 K*T_full*X*S*C（真实谱面约 1e9 格）降到 K*t_window*X*S*C。
         target = build_target(window_chart, window_grid)
         window_counts = torch.as_tensor(np.ascontiguousarray(target.counts))
-        seed = _window_seed(config.seed, entry.row_index, entry.window_index)
+        eff_seed = int(config.seed) if base_seed is None else int(base_seed)
+        seed = _window_seed(eff_seed, entry.row_index, entry.window_index)
         ratio = _effective_occlusion_ratio(config, seed)
         occlusion, attempts, degraded = _window_occlusion(
             window_counts,
@@ -2174,6 +2200,66 @@ def _assert_sample_shapes(sample: PairSample, grid: FieldGrid, position: int) ->
         raise ValueError(f"样本 {position} 的 occlusion 必须是 bool，得到 {sample.occlusion.dtype}")
 
 
+def _all_samples_share_token_occlusion(samples: Sequence[PairSample], t_bins: int) -> bool:
+    """判断批内样本的 `occlusion` 是否全部为 `token_occlusion` 的零拷贝 broadcast 视图。"""
+    return all(
+        sample.token_occlusion is not None
+        and sample.token_occlusion.dtype == torch.bool
+        and tuple(sample.token_occlusion.shape) == (int(sample.line_tracks.shape[0]), t_bins)
+        and sample.occlusion.data_ptr() == sample.token_occlusion.data_ptr()
+        and sample.occlusion.stride()[-3:] == (0, 0, 0)
+        for sample in samples
+    )
+
+
+def _allocate_batch_occlusion(
+    samples: Sequence[PairSample],
+    *,
+    batch_size: int,
+    n_lines: int,
+    t_bins: int,
+    grid: FieldGrid,
+) -> tuple[Tensor, Tensor | None]:
+    """按批内样本是否全部携带零拷贝 token 视图，分配 `(occlusion, token_occlusion)`。"""
+    if _all_samples_share_token_occlusion(samples, t_bins):
+        tok_occ = torch.zeros(batch_size, n_lines, t_bins, dtype=torch.bool)
+        occ = (
+            tok_occ.unsqueeze(-1)
+            .unsqueeze(-1)
+            .unsqueeze(-1)
+            .expand(batch_size, n_lines, t_bins, grid.x_bins, grid.sides, grid.channels)
+        )
+        return occ, tok_occ
+    return (
+        torch.zeros(
+            batch_size,
+            n_lines,
+            t_bins,
+            grid.x_bins,
+            grid.sides,
+            grid.channels,
+            dtype=torch.bool,
+        ),
+        None,
+    )
+
+
+def _stack_optional_style_ratios(samples: Sequence[PairSample]) -> Tensor | None:
+    """校验并堆叠可选的整谱风格比例向量 `(B, 4)`。"""
+    has_style_ratios = any(sample.style_ratios is not None for sample in samples)
+    if not has_style_ratios:
+        return None
+    if not all(sample.style_ratios is not None for sample in samples):
+        raise ValueError("批内样本 style_ratios 存在性不一致")
+    return torch.stack(
+        [
+            sample.style_ratios.to(dtype=torch.float32)  # type: ignore[union-attr]
+            for sample in samples
+        ],
+        dim=0,
+    )
+
+
 def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = None) -> FieldBatch:
     """把同批窗口样本拼成 :class:`~beatmorph.generation.batch.FieldBatch` 并断言形状。
 
@@ -2230,14 +2316,8 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         grid.channels,
         dtype=torch.int16,
     )
-    occlusion = torch.zeros(
-        batch_size,
-        n_lines,
-        t_bins,
-        grid.x_bins,
-        grid.sides,
-        grid.channels,
-        dtype=torch.bool,
+    occlusion, token_occlusion = _allocate_batch_occlusion(
+        samples, batch_size=batch_size, n_lines=n_lines, t_bins=t_bins, grid=grid
     )
     line_mask = torch.zeros(batch_size, n_lines, dtype=torch.bool)
     difficulty = torch.zeros(batch_size, dtype=torch.float32)
@@ -2252,7 +2332,11 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         audio[position, : int(sample.audio_emb.shape[0])] = sample.audio_emb.to(torch.float32)
         tracks[position, :k] = sample.line_tracks
         counts[position, :k] = sample.counts
-        occlusion[position, :k] = sample.occlusion
+        if token_occlusion is not None:
+            assert sample.token_occlusion is not None
+            token_occlusion[position, :k] = sample.token_occlusion
+        else:
+            occlusion[position, :k] = sample.occlusion
         line_mask[position, :k] = True
         difficulty[position] = float(sample.difficulty)
         tau_start_bins[position] = int(sample.tau_start_bins)
@@ -2261,20 +2345,7 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
                 valid_domain_mask[position, :k] = True
             else:
                 valid_domain_mask[position, :k] = sample.valid_domain_mask.to(dtype=torch.bool)
-    has_style_ratios = any(sample.style_ratios is not None for sample in samples)
-    if has_style_ratios and not all(sample.style_ratios is not None for sample in samples):
-        raise ValueError("批内样本 style_ratios 存在性不一致")
-    style_ratios = (
-        torch.stack(
-            [
-                sample.style_ratios.to(dtype=torch.float32)  # type: ignore[union-attr]
-                for sample in samples
-            ],
-            dim=0,
-        )
-        if has_style_ratios
-        else None
-    )
+    style_ratios = _stack_optional_style_ratios(samples)
     batch = FieldBatch(
         audio_emb=audio,
         frame_rate=frame_rate,
@@ -2287,6 +2358,7 @@ def collate_field_batch(samples: Sequence[PairSample], *, k_max: int | None = No
         valid_domain_mask=valid_domain_mask,
         tau_start_bins=tau_start_bins,
         style_ratios=style_ratios,
+        token_occlusion=token_occlusion,
     )
     batch.assert_shapes()
     return batch
@@ -2372,6 +2444,17 @@ class SongWindows:
     world_space: bool = False
     offset_s: float = 0.0
     style_ratios: tuple[float, float, float, float] | None = None
+    stride_bins: int | None = None
+    window_phase_offsets: tuple[int, ...] | None = None
+
+    def effective_stride(self) -> int:
+        """窗步长（τ 格）：未指定时等于 `t_window`（无重叠非滑动）。"""
+        stride = int(self.t_window) if self.stride_bins is None else int(self.stride_bins)
+        if not 1 <= stride <= int(self.t_window):
+            raise ValueError(
+                f"stride_bins 必须落在 [1, t_window={self.t_window}] 内，得到 {stride}",
+            )
+        return stride
 
     def n_lines(self) -> int:
         """K：判定线条数（模板谱面给出；R3 不生成线）。"""
@@ -2379,21 +2462,58 @@ class SongWindows:
 
     def n_windows(self) -> int:
         """可生成的窗口数（末尾不足一窗的余量不计，见 `dropped_tail_bins`）。"""
-        return int(self.grid.t_bins) // int(self.t_window)
+        t_tot = int(self.grid.t_bins)
+        t_win = int(self.t_window)
+        if self.stride_bins is None:
+            return t_tot // t_win
+        stride = self.effective_stride()
+        return 0 if t_tot < t_win else 1 + (t_tot - t_win) // stride
+
+    def base_start_bin(self, index: int) -> int:
+        """第 `index` 个窗口的名义格起点（始终保持整拍步长网格对齐）。"""
+        return int(index) * self.effective_stride()
+
+    def actual_start_bin(self, index: int) -> int:
+        """第 `index` 个窗口的物理切片起点（叠加可选亚拍音频相位微调，钳在合法域内）。"""
+        raw = self.base_start_bin(index)
+        if self.window_phase_offsets is not None:
+            if len(self.window_phase_offsets) != self.n_windows():
+                raise ValueError(
+                    f"window_phase_offsets 长度 {len(self.window_phase_offsets)} "
+                    f"与窗口数 {self.n_windows()} 不符",
+                )
+            raw += int(self.window_phase_offsets[index])
+        max_start = max(0, int(self.grid.t_bins) - int(self.t_window))
+        return max(0, min(raw, max_start))
 
     def dropped_tail_bins(self) -> int:
         """被丢弃的 τ 尾部格数（0 表示整条轴都被覆盖）。"""
-        return int(self.grid.t_bins) - self.n_windows() * int(self.t_window)
+        n_win = self.n_windows()
+        if n_win == 0:
+            return int(self.grid.t_bins)
+        if self.stride_bins is None and self.window_phase_offsets is None:
+            return int(self.grid.t_bins) - n_win * int(self.t_window)
+        return max(
+            0,
+            int(self.grid.t_bins) - (self.actual_start_bin(n_win - 1) + int(self.t_window)),
+        )
+
+    def slice_grid(self, start_bin: int, length: int) -> FieldGrid:
+        """任意起点格与长度的窗口局部网格（`bpm_points` = 谱面 BPMList 精确限制）。"""
+        return _window_grid(
+            int(self.x_bins),
+            int(length),
+            self.grid.bpm_points,
+            float(start_bin) * TAU_GRID_DT,
+        )
 
     def tau_start(self, index: int) -> float:
         """第 `index` 个窗口的**绝对** τ 起点（拍）。"""
-        return float(index * int(self.t_window)) * TAU_GRID_DT
+        return float(self.actual_start_bin(index)) * TAU_GRID_DT
 
     def window_grid(self, index: int) -> FieldGrid:
         """窗口局部网格（`bpm_points` = 谱面 BPMList 在窗口上的精确限制；与训练同口径）。"""
-        return _window_grid(
-            int(self.x_bins), int(self.t_window), self.grid.bpm_points, self.tau_start(index)
-        )
+        return self.slice_grid(self.actual_start_bin(index), int(self.t_window))
 
     def window_start_seconds(self, index: int) -> float:
         """窗口起点的**绝对**秒（解码出的窗内事件据此平移回整谱时间基）。"""
@@ -2403,18 +2523,19 @@ class SongWindows:
         """第 `index` 个窗口的 :class:`FieldBatch`（B=1；counts / occlusion 均为 None）。"""
         if not 0 <= index < self.n_windows():
             raise IndexError(f"窗口下标 {index} 越界（共 {self.n_windows()} 个）")
-        start = int(index) * int(self.t_window)
+        start_bin = self.actual_start_bin(index)
+        tau_start_val = self.tau_start(index)
         grid = self.window_grid(index)
         tracks = line_tracks_at(
             self.chart,
-            np.asarray(grid.tau_centers() + self.tau_start(index), dtype=np.float64),
+            np.asarray(grid.tau_centers() + tau_start_val, dtype=np.float64),
             world_space=bool(self.world_space),
         )
         audio, _frame_start, padded = _slice_audio(
             self.embedding,
             self.grid.bpm_points,
-            self.tau_start(index),
-            float(start + int(self.t_window)) * TAU_GRID_DT,
+            tau_start_val,
+            float(start_bin + int(self.t_window)) * TAU_GRID_DT,
             offset_s=float(self.offset_s),
         )
         if padded > 0:
@@ -2431,7 +2552,8 @@ class SongWindows:
             line_mask=torch.ones(1, self.n_lines(), dtype=torch.bool),
             difficulty=torch.tensor([float(self.difficulty)], dtype=torch.float32),
             grid=grid,
-            tau_start_bins=torch.tensor([start], dtype=torch.int64),
+            # 保持整拍模对齐以匹配训练期 tau_phase_proj / tau_bias 分布；相位微调作用在物理切片端
+            tau_start_bins=torch.tensor([self.base_start_bin(index)], dtype=torch.int64),
             style_ratios=(
                 None
                 if self.style_ratios is None

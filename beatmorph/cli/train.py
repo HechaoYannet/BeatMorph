@@ -155,6 +155,13 @@ def _open_resume_target(
         raise FileNotFoundError(f"{experiment_dir} 下的实验目录都没有 step-*.pt：没有可续训的起点")
     given = Path(target)
     for candidate in (given, experiment_dir / target, root / target):
+        if candidate.is_file() and candidate.suffix == ".pt":
+            run_root = (
+                candidate.parent.parent
+                if candidate.parent.name == "checkpoints"
+                else candidate.parent
+            )
+            return RunArtifacts.open_existing(run_root), candidate
         if candidate.is_dir():
             artifacts = RunArtifacts.open_existing(candidate)
             found = list_checkpoints(candidate)

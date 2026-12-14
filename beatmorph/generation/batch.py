@@ -91,6 +91,7 @@ class FieldBatch:
     valid_domain_mask: Tensor | None = None
     tau_start_bins: Tensor | None = None
     style_ratios: Tensor | None = None
+    token_occlusion: Tensor | None = None
 
     # ── 便捷访问（不改变数据）───────────────────────────────────
     def n_lines(self) -> int:
@@ -132,6 +133,18 @@ class FieldBatch:
         if not _is_bool_tensor(self.range_mask):
             raise AssertionError(f"range_mask 必须是 bool，得到 {self.range_mask.dtype}")
         return self.range_mask
+
+    def verified_token_occlusion(self) -> Tensor | None:
+        """仅当 `occlusion` 确为 `token_occlusion` 的 6D broadcast 视图时返回 `(B, K, T)` bool。"""
+        tok = self.token_occlusion
+        occ = self.occlusion
+        if tok is None or occ is None or not _is_bool_tensor(tok) or not _is_bool_tensor(occ):
+            return None
+        if tuple(tok.shape) != (self.batch_size(), self.n_lines(), self.grid.t_bins):
+            return None
+        if occ.data_ptr() != tok.data_ptr() or occ.stride()[-3:] != (0, 0, 0):
+            return None
+        return tok
 
     def occlusion_bool(self) -> Tensor:
         """遮盖通道（None -> 全 False = 无遮盖）。"""
@@ -273,6 +286,19 @@ class FieldBatch:
                 )
         if self.occlusion is not None and self.counts is None:
             raise AssertionError("给出了 occlusion 却没有 counts：遮盖通道的语义依赖桶内计数目标")
+        if self.token_occlusion is not None:
+            if not _is_bool_tensor(self.token_occlusion):
+                raise AssertionError(
+                    f"token_occlusion 必须是 bool，得到 {self.token_occlusion.dtype}"
+                )
+            expected_tok = (self.batch_size(), self.n_lines(), self.grid.t_bins)
+            if tuple(self.token_occlusion.shape) != expected_tok:
+                raise AssertionError(
+                    f"token_occlusion 必须是 {expected_tok}，得到 "
+                    f"{tuple(self.token_occlusion.shape)}"
+                )
+            if self.counts is None:
+                raise AssertionError("给出了 token_occlusion 却没有 counts")
 
     def assert_shapes(self) -> None:
         """形状与 dtype 断言；失败即抛。
@@ -317,6 +343,20 @@ class FieldBatch:
         def cut_optional(tensor: Tensor | None) -> Tensor | None:
             return None if tensor is None else tensor[lo:hi]
 
+        verified_tok = self.verified_token_occlusion()
+        if verified_tok is not None:
+            sliced_tok: Tensor | None = verified_tok[lo:hi]
+            assert sliced_tok is not None
+            sliced_occ: Tensor | None = (
+                sliced_tok.unsqueeze(-1)
+                .unsqueeze(-1)
+                .unsqueeze(-1)
+                .expand(hi - lo, *self.field_shape())
+            )
+        else:
+            sliced_tok = None
+            sliced_occ = cut_optional(self.occlusion)
+
         sliced = FieldBatch(
             audio_emb=cut_required(self.audio_emb),
             frame_rate=self.frame_rate,
@@ -325,12 +365,13 @@ class FieldBatch:
             difficulty=cut_required(self.difficulty),
             grid=self.grid,
             counts=cut_optional(self.counts),
-            occlusion=cut_optional(self.occlusion),
+            occlusion=sliced_occ,
             range_mask=self.range_mask,
             extended_tracks=cut_optional(self.extended_tracks),
             valid_domain_mask=cut_optional(self.valid_domain_mask),
             tau_start_bins=cut_optional(self.tau_start_bins),
             style_ratios=cut_optional(self.style_ratios),
+            token_occlusion=sliced_tok,
         )
         sliced.assert_shapes()
         return sliced
@@ -349,6 +390,17 @@ class FieldBatch:
         def move_optional(tensor: Tensor | None) -> Tensor | None:
             return None if tensor is None else tensor.to(target)
 
+        verified_tok = self.verified_token_occlusion()
+        if verified_tok is not None:
+            moved_tok: Tensor | None = verified_tok.to(target)
+            assert moved_tok is not None
+            moved_occ: Tensor | None = (
+                moved_tok.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).expand(self.batch_field_shape())
+            )
+        else:
+            moved_tok = None
+            moved_occ = move_optional(self.occlusion)
+
         moved = FieldBatch(
             audio_emb=move_required(self.audio_emb),
             frame_rate=self.frame_rate,
@@ -357,12 +409,13 @@ class FieldBatch:
             difficulty=move_required(self.difficulty),
             grid=self.grid,
             counts=move_optional(self.counts),
-            occlusion=move_optional(self.occlusion),
+            occlusion=moved_occ,
             range_mask=move_optional(self.range_mask),
             extended_tracks=move_optional(self.extended_tracks),
             valid_domain_mask=move_optional(self.valid_domain_mask),
             tau_start_bins=move_optional(self.tau_start_bins),
             style_ratios=move_optional(self.style_ratios),
+            token_occlusion=moved_tok,
         )
         moved.assert_shapes()
         return moved

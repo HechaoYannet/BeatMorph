@@ -366,3 +366,50 @@ def test_coupled_holds_pairs_downstream_release_peak_without_orphans() -> None:
     assert pairing.n_orphan_ends == 0
     hold = next(ev for ev in decoded if ev.note_type is NoteType.HOLD)
     assert hold.hold_time_s > 0.0
+
+
+def test_opposite_side_chord_preserved_within_sprite_width() -> None:
+    """硬核排斥仅屏蔽同侧；同一时刻不同侧别 (FRONT/BACK) 的窄距双押应完整保留。"""
+    bpm = make_bpm_points((0.0, 150.0))
+    grid = make_grid(bpm_points=bpm, t_bins=SUBDIVISIONS_PER_BEAT * 2)
+    spec = spec_for(grid, 1)
+    cell_vol = float(grid.cell_volumes()[12])
+    field = empty_field(1, spec)
+    field[0, 12, 64, 0, CHANNEL_INDEX[NoteType.TAP]] = 1.0 / cell_vol
+    field[0, 12, 66, 1, CHANNEL_INDEX[NoteType.TAP]] = 1.0 / cell_vol
+
+    events, _ = decode_thinning(field, grid, spec, config=ThinningConfig.phigros_physical(seed=7))
+    assert len(events) == 2
+    assert {ev.side for ev in events} == {Side.FRONT, Side.BACK}
+
+
+def test_physical_silence_floor_suppresses_diffuse_tails_without_dropping_isolated_note() -> None:
+    """phigros_physical 抑制极低密度弥散静默尾（如 tok_exp=0.01），同时完整保留孤立真实单音符。"""
+    bpm = make_bpm_points((0.0, 150.0))
+    grid = make_grid(bpm_points=bpm, t_bins=SUBDIVISIONS_PER_BEAT * 4)
+    spec = spec_for(grid, 1)
+    vols = grid.cell_volumes()
+
+    # 1) 弥散背景噪声：单格 0.015（且跨越多个格累计约 0.045 < 0.28），50 个 seed 应全归零
+    diffuse = empty_field(1, spec)
+    for t_idx in (10, 40, 75, 110):
+        diffuse[0, t_idx, 64, 0, CHANNEL_INDEX[NoteType.FLICK]] = 0.015 / float(vols[t_idx])
+    total_events = 0
+    for seed in range(50):
+        events, stats = decode_thinning(
+            diffuse, grid, spec, config=ThinningConfig.phigros_physical(seed=seed)
+        )
+        total_events += len(events)
+        assert stats["d2_suppressed_noise_mass"] > 0.0
+    assert total_events == 0
+
+    # 2) 孤立真实单音符（ΔΛ = 0.85，周围全 0）：必须保留无衰减
+    isolated = empty_field(1, spec)
+    isolated[0, 60, 64, 0, CHANNEL_INDEX[NoteType.TAP]] = 0.85 / float(vols[60])
+    kept_counts = [
+        len(
+            decode_thinning(isolated, grid, spec, config=ThinningConfig.phigros_physical(seed=s))[0]
+        )
+        for s in range(100)
+    ]
+    assert sum(kept_counts) / 100.0 == pytest.approx(0.85, abs=0.10)

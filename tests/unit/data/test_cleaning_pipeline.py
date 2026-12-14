@@ -324,3 +324,55 @@ def test_rfc0048_difficulty_imputation_from_nps() -> None:
     assert flag_hi is True
     assert flag_lo is True
     assert 1.0 <= low_imp < high_imp <= 18.0
+
+
+def test_rebind_shadow_note_rejects_zero_speed_host_for_falling_note() -> None:
+    """下落中的隐线音符（speed=11）不得被重绑到 speed=0 静止装饰宿主线上。"""
+    shadow_line = _make_line(
+        notes=[note(int(NoteType.FLICK), _beat(4.0), position_x=0.0)],
+        name="falling_shadow",
+        alpha=0.0,
+        move_x=0.0,
+        move_y=0.0,
+        rotate=0.0,
+        speed=11.0,
+    )
+    frozen_host = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(12.0), position_x=0.0)],
+        name="frozen_storyboard_host",
+        alpha=RPE_ALPHA_MAX,
+        move_x=0.0,
+        move_y=0.0,
+        rotate=0.0,
+        speed_events=[
+            keyframe(_beat(0.0), _beat(8.0), 0.0, 0.0),
+            keyframe(_beat(8.0), _beat(16.0), 11.0, 11.0),
+        ],
+    )
+    moving_host = _make_line(
+        notes=[note(int(NoteType.TAP), _beat(2.0), position_x=0.0)],
+        name="moving_host",
+        alpha=RPE_ALPHA_MAX,
+        move_x=0.0,
+        move_y=0.0,
+        rotate=0.0,
+        speed=11.0,
+    )
+    chart_only_frozen = parse_rpejson(
+        json.dumps(build_rpe(lines=[shadow_line, frozen_host], chart_time=8.0)).encode("utf-8"),
+        ChartSource(sniff_evidence="unit"),
+    )
+    res_frozen = clean_chart_for_training(chart_only_frozen, rebind_invisible=True)
+    assert res_frozen.n_notes_rebound == 0
+    assert res_frozen.stripped_by_reason.get("unhosted_invisible_note") == 1
+
+    chart_with_moving = parse_rpejson(
+        json.dumps(build_rpe(lines=[shadow_line, frozen_host, moving_host], chart_time=8.0)).encode(
+            "utf-8"
+        ),
+        ChartSource(sniff_evidence="unit"),
+    )
+    res_moving = clean_chart_for_training(chart_with_moving, rebind_invisible=True)
+    assert res_moving.n_notes_rebound == 1
+    rebound_flick = next(n for n in res_moving.chart.notes if int(n.type) == int(NoteType.FLICK))
+    assert res_moving.kept_line_ids[rebound_flick.line_id] == 2

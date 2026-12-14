@@ -33,9 +33,12 @@ from beatmorph.core.logging import get_logger
 from beatmorph.decoder.events import (
     DecodedEvent,
     PairingStats,
+    approach_speed_required_lines,
     events_to_notes,
     note_is_scorable,
     pair_events,
+    point_is_kinematically_playable,
+    pre_hit_approach_horizon,
 )
 from beatmorph.decoder.fieldops import to_numpy
 from beatmorph.decoder.peaks import PeakConfig, decode_peaks
@@ -140,19 +143,18 @@ def keep_scorable_notes(
     chart: PhigrosChart,
     *,
     template: PhigrosChart | None,
+    strict_positive_alpha: bool = False,
+    kinematic_filter: bool = False,
+    stage_bounds_factor: float = 1.0,
 ) -> tuple[PhigrosChart, int]:
-    """落盘前的**资格复检**：丢掉「在最终时刻不可见 / 落在不该承载 note 的线上」的 note。
+    """落盘前的**资格复检**：丢掉「在最终时刻不可见 / 处于表演态 / 不该承载 note」的 note。
 
     为什么需要第二道闸（RFC-0040 §6）：解码层的 `filter_field_events_by_line` 跑在**配对之前**的
     场事件上、用的是**吸附前**的连续时刻；而 R2 把 note 吸附到**格起点**时会把它往前挪最多一格
     （120 BPM 谱面 = 7.6 ms）⇒ 恰好压在透明度淡入边界上的事件会「闸内通过、落盘时不可见」。
-    实测（`20261006-112344-step248000`）：633 枚里有 **5 枚**这样漏过去，且它们与淡入点的距离
-    都不超过一格。
-
-    口径必须与**训练目标**一致：`unknown_alpha_is_visible` 的默认值两条路径**故意相反**
-    （见 `decoder.events.note_is_scorable`）——真实语料的 A 级语义是「没有 alphaEvents 的层求和
-    为 0 ⇒ 不可见」，所以模板**带 alpha 轨**时按训练口径（False）判；合成模板没有这个信息，
-    才退回「未知 ⇒ 不算不可见」，否则合成路径会被一次清空。
+    当 `strict_positive_alpha=True` 时（与 `clean_chart=True` 口径对齐），也会拦掉吸附后落在
+    `raw_alpha == 0` 边界的 note 及跨越 `raw_alpha < 0` 区间的 Hold；`kinematic_filter=True`
+    进一步拦截处于 `speed=0` 静止胶水/表演态、瞬移态或飞出舞台区的混合线 note。
 
     Returns:
         (复检后的谱面, 被丢弃的 note 数)。丢弃的是**整枚** note（Hold 也是一枚），不会留孤儿端点。
@@ -160,14 +162,52 @@ def keep_scorable_notes(
     if template is None or not chart.notes:
         return chart, 0
     has_alpha = any(layer.alpha for line in template.lines for layer in line.event_layers)
-    kept = [
-        note
-        for note in chart.notes
-        if note_is_scorable(template, note, unknown_alpha_is_visible=not has_alpha)
-    ]
-    if len(kept) == len(chart.notes):
+    req_lines = (
+        approach_speed_required_lines(template, strict_positive_alpha=strict_positive_alpha)
+        if kinematic_filter
+        else None
+    )
+    kept: list[PhigrosNote] = []
+    changed_vis = False
+    for note in chart.notes:
+        if not note_is_scorable(
+            template,
+            note,
+            unknown_alpha_is_visible=not has_alpha,
+            strict_positive_alpha=strict_positive_alpha,
+            check_hold_span=strict_positive_alpha,
+        ):
+            continue
+        if kinematic_filter:
+            if not point_is_kinematically_playable(
+                template,
+                line_id=int(note.line_id),
+                t_s=float(note.t),
+                position_x=float(note.position_x),
+                speed_required_lines=req_lines,
+                stage_bounds_factor=stage_bounds_factor,
+            ):
+                continue
+            ok_horizon, clamped_vis = pre_hit_approach_horizon(
+                template,
+                line_id=int(note.line_id),
+                t_s=float(note.t),
+                note_speed=float(note.speed),
+                speed_required_lines=req_lines,
+            )
+            if not ok_horizon:
+                continue
+            kept_note = note
+            if clamped_vis is not None and clamped_vis < float(note.visible_time):
+                kept_note = note.model_copy(update={"visible_time": float(clamped_vis)})
+                changed_vis = True
+            kept.append(kept_note)
+        else:
+            kept.append(note)
+    dropped = len(chart.notes) - len(kept)
+    if dropped == 0 and not changed_vis:
         return chart, 0
-    return chart.model_copy(update={"notes": kept}), len(chart.notes) - len(kept)
+    return chart.model_copy(update={"notes": kept}), dropped
 
 
 def chart_from_events(

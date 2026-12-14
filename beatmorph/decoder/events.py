@@ -23,6 +23,12 @@ import numpy as np
 from beatmorph.core.contracts.field import ChartFieldSpec
 from beatmorph.core.contracts.phigros import (
     RPE_ALPHA_MAX,
+    RPE_SPEED_UNIT_RPE_Y_PER_SEC,
+    RPE_STAGE_HALF_HEIGHT,
+    RPE_STAGE_HALF_WIDTH,
+    RPE_STAGE_HEIGHT,
+    RPE_STAGE_WIDTH,
+    JudgeLine,
     NoteType,
     PhigrosChart,
     PhigrosNote,
@@ -366,12 +372,177 @@ LINE_FILTER_KEYS: Final[tuple[str, ...]] = (
     "line_filter_kept_events",
     "line_filter_dropped_empty_line",
     "line_filter_dropped_invisible",
+    "line_filter_dropped_kinematic",
 )
+
+#: Tier-B 解码/导出运动学门禁常量（全部物理量引用契约常量）。
+_KINEMATIC_STAGE_BOUNDS_FACTOR: Final[float] = 1.0
+_KINEMATIC_MIN_SPEED: Final[float] = 0.1
+_KINEMATIC_MAX_TELEPORT_SPEED: Final[float] = 80.0
+_KINEMATIC_MIN_FLOOR_DISP: Final[float] = 1.0
+_PRE_HIT_OFFSCREEN_CLEARANCE_RPE_Y: Final[float] = 2.0 * float(RPE_STAGE_WIDTH)
+_PRE_HIT_MIN_READABLE_CLEARANCE_RPE_Y: Final[float] = 0.5 * float(RPE_STAGE_HEIGHT)
+_PRE_HIT_MIN_READABLE_WINDOW_S: Final[float] = 0.25
+_PRE_HIT_WALK_DT_S: Final[float] = 0.02
 
 
 def _has_alpha_track(chart: PhigrosChart, line_id: int) -> bool:
     """该判定线**自身**是否包含非空 `alphaEvents`（A 级 prpr 语义：仅看本线，不继承 father）。"""
     return chart.lines[line_id].has_self_alpha_track()
+
+
+def _line_has_speed_track(line: JudgeLine) -> bool:
+    """该判定线自身是否包含非空 `speedEvents`。"""
+    return any(bool(layer.speed) for layer in line.event_layers)
+
+
+def _walk_pre_hit_floor(
+    chart: PhigrosChart,
+    line: JudgeLine,
+    *,
+    t_s: float,
+    note_speed: float,
+    eff_cur: float,
+) -> tuple[bool, float | None]:
+    """从命中时刻沿时间轴向前回溯累积 `floorPosition`，检查静止/反转过渡段后的可读视野。"""
+    sgn = 1.0 if eff_cur >= 0.0 else -1.0
+    v_cur = abs(eff_cur)
+    t_cur = float(t_s)
+    dy = 0.0
+    while t_cur > 0.0 and dy < _PRE_HIT_OFFSCREEN_CLEARANCE_RPE_Y:
+        t_prev = max(0.0, t_cur - _PRE_HIT_WALK_DT_S)
+        b_prev = float(seconds_to_tau(t_prev, chart.bpm_points))
+        v_prev = sgn * float(line.sum_track("speed", b_prev)) * float(note_speed)
+        if v_prev < _KINEMATIC_MIN_SPEED:
+            avail_t = float(t_s) - t_cur
+            if (
+                avail_t < _PRE_HIT_MIN_READABLE_WINDOW_S
+                or dy < _PRE_HIT_MIN_READABLE_CLEARANCE_RPE_Y
+            ):
+                return False, None
+            return True, round(avail_t, 4)
+        dy += 0.5 * (v_cur + v_prev) * (t_cur - t_prev) * float(RPE_SPEED_UNIT_RPE_Y_PER_SEC)
+        t_cur = t_prev
+        v_cur = v_prev
+    if t_s >= _PRE_HIT_MIN_READABLE_WINDOW_S and dy < _KINEMATIC_MIN_FLOOR_DISP:
+        return False, None
+    return True, None
+
+
+def pre_hit_approach_horizon(
+    chart: PhigrosChart,
+    *,
+    line_id: int,
+    t_s: float,
+    note_speed: float = 1.0,
+    speed_required_lines: frozenset[int] | None = None,
+) -> tuple[bool, float | None]:
+    """沿命中时刻回溯累积 `floorPosition` 位移，判定可玩性并返回防提前悬停的 `visibleTime` 上界。
+
+    在 `prpr` 运行时中，若判定线在 `speed=0`（或反向）表演段结束恢复下落时未插 `999` 高度壁垒，
+    带 `visibleTime=999999` 的下游音符会提前几十秒静止悬停在表演线局部 Y 轴上。
+    返回 `(是否可玩, 需钳位的 visible_time_s 或 None)`。
+    """
+    if not 0 <= line_id < len(chart.lines):
+        return True, None
+    line = chart.lines[line_id]
+    if not _line_has_speed_track(line):
+        return True, None
+    beats = float(seconds_to_tau(t_s, chart.bpm_points))
+    raw_line_speed = float(line.sum_track("speed", beats))
+    if abs(raw_line_speed) > _KINEMATIC_MAX_TELEPORT_SPEED:
+        return False, None
+    need_speed = speed_required_lines is None or line_id in speed_required_lines
+    if not need_speed:
+        return True, None
+    eff_cur = raw_line_speed * float(note_speed)
+    if abs(eff_cur) < _KINEMATIC_MIN_SPEED:
+        return False, None
+    return _walk_pre_hit_floor(
+        chart,
+        line,
+        t_s=t_s,
+        note_speed=note_speed,
+        eff_cur=eff_cur,
+    )
+
+
+def approach_speed_required_lines(
+    chart: PhigrosChart,
+    *,
+    strict_positive_alpha: bool = False,
+) -> frozenset[int]:
+    """返回在解码/导出期要求具备正常下落速度（`|speed| >= 0.1`）的判定线集合。
+
+    纯零速扫线玩法（某线带有 `speedEvents` 且其可计分音符命中时刻全部 `|speed| < 0.1`）
+    会被豁免；既包含正常下落可玩音符又有零速表演段的混合线则必须检查 approach 速度。
+    """
+    has_speed_track = {lid for lid, line in enumerate(chart.lines) if _line_has_speed_track(line)}
+    if not has_speed_track:
+        return frozenset()
+    mask = scorable_note_mask(chart, strict_positive_alpha=strict_positive_alpha)
+    lines_with_scorable: set[int] = set()
+    lines_with_nonzero_speed: set[int] = set()
+    for note, ok in zip(chart.notes, mask, strict=True):
+        if not ok:
+            continue
+        lid = int(note.line_id)
+        lines_with_scorable.add(lid)
+        if lid in has_speed_track:
+            hb = float(seconds_to_tau(note.t, chart.bpm_points))
+            if abs(float(chart.lines[lid].sum_track("speed", hb))) >= _KINEMATIC_MIN_SPEED:
+                lines_with_nonzero_speed.add(lid)
+    exempt_zero_speed_sweep = lines_with_scorable - lines_with_nonzero_speed
+    return frozenset(has_speed_track - exempt_zero_speed_sweep)
+
+
+def _hit_alpha_is_scorable(
+    line: JudgeLine,
+    beats: float,
+    *,
+    opacity_threshold: float,
+    strict_positive_alpha: bool,
+) -> bool:
+    """命中时刻本线透明度是否满足可计分阈值。"""
+    raw_alpha = float(line.self_alpha_raw_at(beats))
+    if opacity_threshold > 0.0:
+        return (raw_alpha / RPE_ALPHA_MAX) > float(opacity_threshold)
+    if strict_positive_alpha and line.has_self_alpha_track():
+        return raw_alpha > 0.0
+    return raw_alpha >= 0.0
+
+
+def point_is_kinematically_playable(
+    chart: PhigrosChart,
+    *,
+    line_id: int,
+    t_s: float,
+    position_x: float,
+    speed_required_lines: frozenset[int] | None = None,
+    stage_bounds_factor: float = _KINEMATIC_STAGE_BOUNDS_FACTOR,
+) -> bool:
+    """判断生成音符在 `(line_id, t_s, position_x)` 处是否具备可玩运动学状态（Tier B 解码闸门）。"""
+    if not 0 <= line_id < len(chart.lines):
+        return True
+    line = chart.lines[line_id]
+    beats = float(seconds_to_tau(t_s, chart.bpm_points))
+    pose = line.pose_at(beats, chart)
+    rad = math.radians(pose.rotate_deg)
+    wx = pose.x + float(position_x) * math.cos(rad)
+    wy = pose.y + float(position_x) * math.sin(rad)
+    if abs(wx) > float(stage_bounds_factor) * float(RPE_STAGE_HALF_WIDTH) or abs(wy) > float(
+        stage_bounds_factor
+    ) * float(RPE_STAGE_HALF_HEIGHT):
+        return False
+
+    ok, _vis = pre_hit_approach_horizon(
+        chart,
+        line_id=line_id,
+        t_s=t_s,
+        note_speed=1.0,
+        speed_required_lines=speed_required_lines,
+    )
+    return ok
 
 
 def note_is_scorable(
@@ -381,6 +552,7 @@ def note_is_scorable(
     opacity_threshold: float = 0.0,
     unknown_alpha_is_visible: bool = True,
     strict_positive_alpha: bool = False,
+    check_hold_span: bool = False,
 ) -> bool:
     """**唯一**的「这个 note 算不算可计分」判据（prpr 运行时 A 级语义 / RFC-0048 严格在场模式）。
 
@@ -392,6 +564,7 @@ def note_is_scorable(
        - 默认 (`strict_positive_alpha=False`, `opacity_threshold <= 0`): `raw_alpha >= 0.0`；
        - `strict_positive_alpha=True` (RFC-0048 R4，在且仅在带 `alphaEvents` 的线上检查): `raw_alpha > 0.0`；
        - `opacity_threshold > 0`: `(raw_alpha / RPE_ALPHA_MAX) > opacity_threshold`。
+    5. `check_hold_span=True` 且为正时长 `HOLD` 时，中点与终点时刻本线 `raw_alpha >= 0.0`。
     """
     _ = unknown_alpha_is_visible  # prpr 下无 alphaEvents 求和为 0.0 >= 0.0，两侧统一无需分支
     line_id = int(note.line_id)
@@ -406,12 +579,26 @@ def note_is_scorable(
     if line.attach_ui is not None:
         return False
     beats = float(seconds_to_tau(note.t, chart.bpm_points))
-    raw_alpha = float(line.self_alpha_raw_at(beats))
-    if opacity_threshold > 0.0:
-        return (raw_alpha / RPE_ALPHA_MAX) > float(opacity_threshold)
-    if strict_positive_alpha and line.has_self_alpha_track():
-        return raw_alpha > 0.0
-    return raw_alpha >= 0.0
+    if not _hit_alpha_is_scorable(
+        line,
+        beats,
+        opacity_threshold=opacity_threshold,
+        strict_positive_alpha=strict_positive_alpha,
+    ):
+        return False
+    if (
+        check_hold_span
+        and note.is_hold()
+        and float(note.hold_time) > 0.0
+        and line.has_self_alpha_track()
+    ):
+        end_beats = float(seconds_to_tau(float(note.t) + float(note.hold_time), chart.bpm_points))
+        mid_beats = 0.5 * (beats + end_beats)
+        return (
+            float(line.self_alpha_raw_at(mid_beats)) >= 0.0
+            and float(line.self_alpha_raw_at(end_beats)) >= 0.0
+        )
+    return True
 
 
 def scorable_note_mask(
@@ -596,17 +783,20 @@ def filter_field_events_by_line(
     allowed_lines: frozenset[int] | None = None,
     opacity_threshold: float = 0.0,
     strict_positive_alpha: bool = False,
+    kinematic_filter: bool = False,
+    spec: ChartFieldSpec | None = None,
+    speed_required_lines: frozenset[int] | None = None,
+    stage_bounds_factor: float = _KINEMATIC_STAGE_BOUNDS_FACTOR,
 ) -> tuple[list[FieldEvent], dict[str, float]]:
     """丢掉「**此刻不该承载 note**」的判定线上的场事件（在配对之前）。
 
-    两条判据（决策者 2026-09-30 实测报告：e2e 产物里 **35.8%** 的 note 落在 alpha=0 的线上、
-    **22.4%** 落在模板里零 note 的装饰线上）：
+    三条判据：
 
-    1. **不可见**：该线在该事件的**绝对时刻**的不透明度 <= opacity_threshold。不透明度经
-       JudgeLine.pose_at 求出（跨层求和 + 父线递归，契约里的唯一实现）；仅当该线**确实带
-       alpha 轨**时才判定（见 `_has_alpha_track`）。
-    2. **不该有 note 的线**（装饰 / 纯表演线）：allowed_lines 给出「允许承载 note 的线集合」
-       时，不在其中的线一律丢弃。无条件生成时没有这个信息 ⇒ 传 None。
+    1. **不可见**（`alpha` 闸门）：该线在事件绝对时刻的不透明度低于门槛（仅当该线带
+       `alphaEvents` 时判定）；
+    2. **不该有 note 的线**（装饰 / 纯表演线）：不在 `allowed_lines` 中或挂载了 `attachUI`；
+    3. **运动学不可玩状态**（`kinematic_filter=True`）：混合真线处于 `speed=0` 静止胶水/表演态、
+       瞬移高速脉冲态、命中坐标飞出可见舞台或瞬时鞭打闪光态。
 
     为什么放在**配对之前**：Hold 的起点与终点落在同一纤维，先配对后过滤会制造孤儿端点；
     先过滤则两者一起消失，PairingStats 仍然自洽。
@@ -617,7 +807,15 @@ def filter_field_events_by_line(
     kept: list[FieldEvent] = []
     dropped_empty = 0
     dropped_invisible = 0
+    dropped_kinematic = 0
     opacity: dict[tuple[int, int], float] = {}
+    kinematic_cache: dict[tuple[int, int, int], bool] = {}
+    resolved_spec = spec if spec is not None else window_grid.spec(max(len(chart.lines), 1))
+    resolved_speed_lines = (
+        approach_speed_required_lines(chart, strict_positive_alpha=strict_positive_alpha)
+        if kinematic_filter and speed_required_lines is None
+        else speed_required_lines
+    )
     for event in events:
         line_id = int(event.line_id)
         if allowed_lines is not None and line_id not in allowed_lines:
@@ -626,8 +824,10 @@ def filter_field_events_by_line(
         if 0 <= line_id < len(chart.lines) and chart.lines[line_id].attach_ui is not None:
             dropped_empty += 1
             continue
+        t_bin = int(tau_bin_index(event.tau))
+        absolute_s: float | None = None
         if 0 <= line_id < len(chart.lines) and _has_alpha_track(chart, line_id):
-            key = (line_id, int(tau_bin_index(event.tau)))
+            key = (line_id, t_bin)
             raw_alpha = opacity.get(key)
             if raw_alpha is None:
                 absolute_s = float(origin_s) + float(
@@ -644,6 +844,26 @@ def filter_field_events_by_line(
             if invisible:
                 dropped_invisible += 1
                 continue
+        if kinematic_filter and 0 <= line_id < len(chart.lines):
+            k_key = (line_id, t_bin, int(event.x_bin))
+            playable = kinematic_cache.get(k_key)
+            if playable is None:
+                if absolute_s is None:
+                    absolute_s = float(origin_s) + float(
+                        tau_to_seconds(event.tau, window_grid.bpm_points),
+                    )
+                playable = point_is_kinematically_playable(
+                    chart,
+                    line_id=line_id,
+                    t_s=absolute_s,
+                    position_x=x_center(int(event.x_bin), resolved_spec),
+                    speed_required_lines=resolved_speed_lines,
+                    stage_bounds_factor=stage_bounds_factor,
+                )
+                kinematic_cache[k_key] = playable
+            if not playable:
+                dropped_kinematic += 1
+                continue
         kept.append(event)
     allowed = float(len(allowed_lines)) if allowed_lines is not None else -1.0
     stats = {
@@ -651,6 +871,7 @@ def filter_field_events_by_line(
         "line_filter_kept_events": float(len(kept)),
         "line_filter_dropped_empty_line": float(dropped_empty),
         "line_filter_dropped_invisible": float(dropped_invisible),
+        "line_filter_dropped_kinematic": float(dropped_kinematic),
     }
     return kept, stats
 
@@ -661,6 +882,7 @@ __all__ = [
     "DecodedEvent",
     "FieldEvent",
     "PairingStats",
+    "approach_speed_required_lines",
     "confidence_array",
     "event_sort_key",
     "events_to_notes",
@@ -669,6 +891,8 @@ __all__ = [
     "note_is_scorable",
     "note_type_for_channel",
     "pair_events",
+    "point_is_kinematically_playable",
+    "pre_hit_approach_horizon",
     "restore_full_lines",
     "scorable_lines",
     "scorable_note_mask",

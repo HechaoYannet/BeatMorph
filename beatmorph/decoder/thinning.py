@@ -70,6 +70,10 @@ BOUND_REL_TOL: Final[float] = 1e-9
 DEFAULT_MAX_HOLD_BEATS: Final[float] = 4.0
 #: 单峰侧翼抑制后，剩余空间质量低于该比例时按残余比例执行 Ogata 自抑制拒绝。
 DEFAULT_FLANK_MIN_SHARE: Final[float] = 0.15
+#: Phigros 物理可玩解码的静态背景尾抑阈值与半拍邻域窗（半径由 d_tau 派生）。
+DEFAULT_PHYSICAL_MIN_TOKEN_ONSET_MASS: Final[float] = 0.20
+DEFAULT_PHYSICAL_MIN_HALFBEAT_ONSET_MASS: Final[float] = 0.28
+_SILENCE_HALFBEAT_RADIUS_BEATS: Final[float] = 0.25
 
 
 class ThinningBoundError(RuntimeError):
@@ -118,6 +122,8 @@ class ThinningConfig:
     flank_min_share: float = DEFAULT_FLANK_MIN_SHARE
     coupled_holds: bool = False
     max_hold_beats: float = DEFAULT_MAX_HOLD_BEATS
+    min_token_onset_mass: float = 0.0
+    min_halfbeat_onset_mass: float = 0.0
 
     def __post_init__(self) -> None:
         if self.safety < 1.0:
@@ -137,15 +143,25 @@ class ThinningConfig:
             raise ValueError(f"flank_min_share 必须落在 [0, 1]，得到 {self.flank_min_share!r}")
         if self.max_hold_beats <= 0.0:
             raise ValueError(f"max_hold_beats 必须 > 0，得到 {self.max_hold_beats!r}")
+        if self.min_token_onset_mass < 0.0:
+            raise ValueError(
+                f"min_token_onset_mass 必须 >= 0，得到 {self.min_token_onset_mass!r}",
+            )
+        if self.min_halfbeat_onset_mass < 0.0:
+            raise ValueError(
+                f"min_halfbeat_onset_mass 必须 >= 0，得到 {self.min_halfbeat_onset_mass!r}",
+            )
 
     @classmethod
     def phigros_physical(cls, *, seed: int = 0) -> ThinningConfig:
-        """Phigros 物理可玩解码配置：亚泊松无偏计数 + 贴图硬核排斥 + 纤维耦合 Hold。"""
+        """Phigros 物理可玩解码配置：亚泊松无偏计数 + 静默尾抑 + 贴图硬核排斥 + 纤维耦合 Hold。"""
         return cls(
             seed=seed,
             count_mode="sub_poisson",
             refrac_width=RPE_NOTE_SPRITE_WIDTH,
             coupled_holds=True,
+            min_token_onset_mass=DEFAULT_PHYSICAL_MIN_TOKEN_ONSET_MASS,
+            min_halfbeat_onset_mass=DEFAULT_PHYSICAL_MIN_HALFBEAT_ONSET_MASS,
         )
 
 
@@ -320,7 +336,7 @@ def _apply_hardcore_inhibition(
     saved_here = slab[x_bin, side_ch, :].copy()
     for c_sub, ch_id in enumerate(active_channels):
         if ch_id != HOLD_END_CHANNEL:
-            slab[lo:hi, :, c_sub] = 0.0
+            slab[lo:hi, side_ch, c_sub] = 0.0
     tap_c = int(CHANNEL_INDEX[NoteType.TAP])
     drag_c = int(CHANNEL_INDEX[NoteType.DRAG])
     flick_c = int(CHANNEL_INDEX[NoteType.FLICK])
@@ -428,13 +444,41 @@ def _resolve_coupled_hold_ends(
     return resolved
 
 
+def _suppress_diffuse_silence_noise(
+    active_lam: FloatArray,
+    vols: FloatArray,
+    *,
+    active_channels: tuple[int, ...],
+    settings: ThinningConfig,
+    d_tau: float,
+) -> float:
+    """将孤立且极低强度的弥散背景起手尾噪声归零，返回被抑期望事件数总和。"""
+    if settings.min_token_onset_mass <= 0.0 and settings.min_halfbeat_onset_mass <= 0.0:
+        return 0.0
+    onset_sub = [idx for idx, ch in enumerate(active_channels) if ch != HOLD_END_CHANNEL]
+    if not onset_sub:
+        return 0.0
+    onset_tok = active_lam[..., onset_sub].sum(axis=(1, 2, 3)) * vols
+    radius = max(1, round(_SILENCE_HALFBEAT_RADIUS_BEATS / d_tau))
+    nb_mass = np.convolve(onset_tok, np.ones(2 * radius + 1, dtype=np.float64), mode="same")
+    quiet = (onset_tok < settings.min_token_onset_mass) & (
+        nb_mass < settings.min_halfbeat_onset_mass
+    )
+    if not bool(np.any(quiet)):
+        return 0.0
+    suppressed = float(onset_tok[quiet].sum())
+    for sub_idx in onset_sub:
+        active_lam[quiet, :, :, sub_idx] = 0.0
+    return suppressed
+
+
 def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
     values: FloatArray,
     grid: FieldGrid,
     spec: ChartFieldSpec,
     settings: ThinningConfig,
 ) -> tuple[list[FieldEvent], dict[str, float]]:
-    """物理增强路径：支持 sub-Poisson 无偏计数、硬核排斥抑制与纤维耦合 Hold 终点。"""
+    """物理增强路径：支持 sub-Poisson 无偏计数、静默尾抑、硬核排斥抑制与纤维耦合 Hold 终点。"""
     cells = block_cells(settings, grid)
     d_tau = grid.d_tau
     vols = cell_volumes(grid)
@@ -456,9 +500,19 @@ def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
     n_restarts = 0
     n_empty_lines = 0
     n_flank_rejected = 0
+    suppressed_noise_mass = 0.0
 
     for line_id in range(values.shape[0]):
-        active_lam = np.asarray(values[line_id][..., list(active_channels)], dtype=np.float64)
+        active_lam = np.array(
+            values[line_id][..., list(active_channels)], dtype=np.float64, copy=True
+        )
+        suppressed_noise_mass += _suppress_diffuse_silence_noise(
+            active_lam,
+            vols,
+            active_channels=active_channels,
+            settings=settings,
+            d_tau=d_tau,
+        )
         tok_expected = active_lam.sum(axis=(1, 2, 3)) * vols
         if float(tok_expected.sum()) <= 0.0:
             n_empty_lines += 1
@@ -468,7 +522,7 @@ def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
             by_bin: dict[int, list[float]] = {}
             for t_idx in np.flatnonzero(tok_expected > 0.0).tolist():
                 lam_tok = float(tok_expected[t_idx])
-                base_n = int(math.floor(lam_tok))
+                base_n = math.floor(lam_tok)
                 n_draw = base_n + (1 if rng.random() < (lam_tok - base_n) else 0)
                 n_candidates += n_draw
                 if n_draw > 0:
@@ -555,6 +609,7 @@ def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
         "d2_refrac_bins": float(refrac_bins),
         "d2_coupled_holds": 1.0 if settings.coupled_holds else 0.0,
         "d2_n_flank_rejected": float(n_flank_rejected),
+        "d2_suppressed_noise_mass": float(suppressed_noise_mass),
         "d2_n_candidates": float(n_candidates),
         "d2_n_events": float(len(events)),
         "d2_n_restarts": float(n_restarts),
@@ -583,6 +638,8 @@ def decode_thinning(
         settings.count_mode == "sub_poisson"
         or settings.refrac_width > 0.0
         or settings.coupled_holds
+        or settings.min_token_onset_mass > 0.0
+        or settings.min_halfbeat_onset_mass > 0.0
     ):
         return _decode_thinning_physical(values, grid, spec, settings)
 
@@ -656,6 +713,8 @@ __all__ = [
     "BOUND_REL_TOL",
     "DEFAULT_FLANK_MIN_SHARE",
     "DEFAULT_MAX_HOLD_BEATS",
+    "DEFAULT_PHYSICAL_MIN_HALFBEAT_ONSET_MASS",
+    "DEFAULT_PHYSICAL_MIN_TOKEN_ONSET_MASS",
     "BoundPolicy",
     "CountMode",
     "IntensityFn",

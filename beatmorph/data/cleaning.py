@@ -33,7 +33,7 @@ from beatmorph.core.contracts import (
     PhigrosNote,
     side_from_above,
 )
-from beatmorph.decoder.events import note_is_scorable
+from beatmorph.decoder.events import note_is_scorable, pre_hit_approach_horizon
 from beatmorph.field.grid import FieldGrid, seconds_to_tau, tau_bin_index
 
 __all__ = [
@@ -214,6 +214,52 @@ def _project_world_to_line(pose: LinePose, wx: float, wy: float) -> tuple[float,
     return proj_x, perp
 
 
+def _matches_host_candidate(
+    chart: PhigrosChart,
+    note: PhigrosNote,
+    host_id: int,
+    *,
+    hit_beats: float,
+    v_k: float,
+    wx: float,
+    wy: float,
+    is_hold: bool,
+    end_beats: float,
+    v_k_end: float,
+    wx_end: float,
+    wy_end: float,
+) -> tuple[float, float, LinePose] | None:
+    """检查单条候选宿主线在起止时刻的透明性、速度地板与局部几何重合度，命中返回 `(perp, proj_x, pose_m)`。"""
+    host_line = chart.lines[host_id]
+    v_m = abs(float(host_line.sum_track("speed", hit_beats)))
+    if (
+        host_id == note.line_id
+        or _line_is_transparent_at(chart, host_id, hit_beats)
+        or (v_k >= _MIN_APPROACH_SPEED_FLOOR and v_m < _MIN_APPROACH_SPEED_FLOOR)
+    ):
+        return None
+    half_width = float(RPE_STAGE_HALF_WIDTH)
+    pose_m = host_line.pose_at(hit_beats, chart)
+    proj_x, perp = _project_world_to_line(pose_m, wx, wy)
+    if perp > _REBIND_MAX_PERP_DIST or abs(proj_x) > half_width:
+        return None
+    if is_hold:
+        v_m_end = abs(float(host_line.sum_track("speed", end_beats)))
+        if _line_is_transparent_at(chart, host_id, end_beats) or (
+            v_k_end >= _MIN_APPROACH_SPEED_FLOOR and v_m_end < _MIN_APPROACH_SPEED_FLOOR
+        ):
+            return None
+        pose_m_end = host_line.pose_at(end_beats, chart)
+        proj_x_end, perp_end = _project_world_to_line(pose_m_end, wx_end, wy_end)
+        if (
+            perp_end > _REBIND_MAX_PERP_DIST
+            or abs(proj_x_end) > _WORLD_BOUNDS_FACTOR * half_width
+            or abs(proj_x_end - proj_x) > _REBIND_MAX_PERP_DIST
+        ):
+            return None
+    return perp, proj_x, pose_m
+
+
 def _try_rebind_shadow_note(
     chart: PhigrosChart,
     note: PhigrosNote,
@@ -225,38 +271,37 @@ def _try_rebind_shadow_note(
     line_k = chart.lines[note.line_id]
     pose_k = line_k.pose_at(hit_beats, chart)
     wx, wy = _note_world_xy(pose_k, float(note.position_x))
+    v_k = abs(float(line_k.sum_track("speed", hit_beats)))
     is_hold = note.is_hold() and float(note.hold_time) > 0.0
     end_beats = 0.0
     wx_end = wy_end = 0.0
+    v_k_end = 0.0
     if is_hold:
         end_beats = float(seconds_to_tau(float(note.t) + float(note.hold_time), chart.bpm_points))
         pose_k_end = line_k.pose_at(end_beats, chart)
         wx_end, wy_end = _note_world_xy(pose_k_end, float(note.position_x))
+        v_k_end = abs(float(line_k.sum_track("speed", end_beats)))
 
     best_score: tuple[float, float, int] | None = None
     best_match: tuple[int, float, LinePose] | None = None
-    half_width = float(RPE_STAGE_HALF_WIDTH)
     for host_id in host_line_ids:
-        if host_id == note.line_id:
+        cand = _matches_host_candidate(
+            chart,
+            note,
+            host_id,
+            hit_beats=hit_beats,
+            v_k=v_k,
+            wx=wx,
+            wy=wy,
+            is_hold=is_hold,
+            end_beats=end_beats,
+            v_k_end=v_k_end,
+            wx_end=wx_end,
+            wy_end=wy_end,
+        )
+        if cand is None:
             continue
-        if _line_is_transparent_at(chart, host_id, hit_beats):
-            continue
-        host_line = chart.lines[host_id]
-        pose_m = host_line.pose_at(hit_beats, chart)
-        proj_x, perp = _project_world_to_line(pose_m, wx, wy)
-        if perp > _REBIND_MAX_PERP_DIST or abs(proj_x) > half_width:
-            continue
-        if is_hold:
-            if _line_is_transparent_at(chart, host_id, end_beats):
-                continue
-            pose_m_end = host_line.pose_at(end_beats, chart)
-            proj_x_end, perp_end = _project_world_to_line(pose_m_end, wx_end, wy_end)
-            if (
-                perp_end > _REBIND_MAX_PERP_DIST
-                or abs(proj_x_end) > _WORLD_BOUNDS_FACTOR * half_width
-                or abs(proj_x_end - proj_x) > _REBIND_MAX_PERP_DIST
-            ):
-                continue
+        perp, proj_x, pose_m = cand
         score = (perp, abs(proj_x), host_id)
         if best_score is None or score < best_score:
             best_score = score
@@ -267,14 +312,29 @@ def _try_rebind_shadow_note(
     best_host, best_proj_x, best_pose_m = best_match
     cos_diff = math.cos(math.radians(pose_k.rotate_deg - best_pose_m.rotate_deg))
     new_above = int(note.above_raw) if cos_diff >= 0.0 else (2 if int(note.above_raw) == 1 else 1)
-    v_k = abs(float(line_k.sum_track("speed", hit_beats)))
     v_m = abs(float(chart.lines[best_host].sum_track("speed", hit_beats)))
     new_speed = (
         min(_REBIND_SPEED_MAX, max(_REBIND_SPEED_MIN, float(note.speed) * (v_k / v_m)))
         if v_m >= _MIN_APPROACH_SPEED_FLOOR
         else float(note.speed)
     )
+    half_width = float(RPE_STAGE_HALF_WIDTH)
     new_pos_x = min(half_width, max(-half_width, float(best_proj_x)))
+    req_lines = frozenset({best_host}) if v_k >= _MIN_APPROACH_SPEED_FLOOR else frozenset()
+    ok_horizon, clamped_vis = pre_hit_approach_horizon(
+        chart,
+        line_id=best_host,
+        t_s=float(note.t),
+        note_speed=new_speed,
+        speed_required_lines=req_lines,
+    )
+    if not ok_horizon:
+        return None
+    new_visible_time = (
+        float(clamped_vis)
+        if clamped_vis is not None and clamped_vis < float(note.visible_time)
+        else float(note.visible_time)
+    )
     return note.model_copy(
         update={
             "line_id": best_host,
@@ -282,6 +342,7 @@ def _try_rebind_shadow_note(
             "above_raw": new_above,
             "side": side_from_above(new_above),
             "speed": new_speed,
+            "visible_time": new_visible_time,
         },
     )
 

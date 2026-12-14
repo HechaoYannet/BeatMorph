@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 from beatmorph.core.contracts.phigros import (
+    RPE_ALPHA_MAX,
+    RPE_STAGE_HALF_HEIGHT,
     SUBDIVISIONS_PER_BEAT,
     Beat,
     ChartMeta,
@@ -216,3 +218,82 @@ def test_scorable_lines_empty_chart_has_no_allowed_lines() -> None:
         scorable_lines(_chart([JudgeLine(line_id=0, event_layers=[EventLayer(layer_index=0)])]))
         == frozenset()
     )
+
+
+def test_kinematic_filter_drops_zero_speed_teleport_offstage_and_freeze_pop_in() -> None:
+    """filter_field_events_by_line(kinematic_filter=True) 拦下舞台外、零速、瞬移与解冻贴脸闪现态。"""
+    # 线 0：0..1 拍舞台外；1..4 拍 speed=0；4..4.5 拍处于解冻不足 0.25s 贴脸闪现；>=6 拍正常可玩
+    hybrid = JudgeLine(
+        line_id=0,
+        event_layers=[
+            EventLayer(
+                layer_index=0,
+                alpha=[
+                    EventKeyframe(
+                        start_time=Beat(i=0),
+                        end_time=Beat(i=12),
+                        start=RPE_ALPHA_MAX,
+                        end=RPE_ALPHA_MAX,
+                    ),
+                ],
+                speed=[
+                    EventKeyframe(start_time=Beat(i=0), end_time=Beat(i=4), start=0.0, end=0.0),
+                    EventKeyframe(start_time=Beat(i=4), end_time=Beat(i=12), start=11.0, end=11.0),
+                ],
+                move_y=[
+                    EventKeyframe(
+                        start_time=Beat(i=0),
+                        end_time=Beat(i=1),
+                        start=-(RPE_STAGE_HALF_HEIGHT + 25.0),
+                        end=-(RPE_STAGE_HALF_HEIGHT + 25.0),
+                    ),
+                    EventKeyframe(start_time=Beat(i=1), end_time=Beat(i=12), start=0.0, end=0.0),
+                ],
+            )
+        ],
+    )
+    # 线 1：第 2..3 拍 speed=999 瞬移冲量，第 5..8 拍正常 speed=11
+    teleport_line = JudgeLine(
+        line_id=1,
+        event_layers=[
+            EventLayer(
+                layer_index=0,
+                alpha=[
+                    EventKeyframe(
+                        start_time=Beat(i=0),
+                        end_time=Beat(i=12),
+                        start=RPE_ALPHA_MAX,
+                        end=RPE_ALPHA_MAX,
+                    ),
+                ],
+                speed=[
+                    EventKeyframe(start_time=Beat(i=0), end_time=Beat(i=4), start=999.0, end=999.0),
+                    EventKeyframe(start_time=Beat(i=4), end_time=Beat(i=12), start=11.0, end=11.0),
+                ],
+            )
+        ],
+    )
+    grid = make_grid(bpm_points=make_bpm_points((0.0, BPM)), t_bins=12 * SUBDIVISIONS_PER_BEAT)
+    chart = _chart([hybrid, teleport_line]).model_copy(
+        update={
+            "notes": [
+                _note(0, 8.0 * (60.0 / BPM)),
+                _note(1, 8.0 * (60.0 / BPM)),
+            ]
+        }
+    )
+    ev_offstage = _event(0, int(0.5 * SUBDIVISIONS_PER_BEAT))
+    ev_zero_spd = _event(0, int(2.0 * SUBDIVISIONS_PER_BEAT))
+    ev_pop_in = _event(0, int(4.2 * SUBDIVISIONS_PER_BEAT))  # 0.1s after speed=0 (< 0.25s)
+    ev_teleport = _event(1, int(2.5 * SUBDIVISIONS_PER_BEAT))
+    ev_valid = _event(0, int(8.0 * SUBDIVISIONS_PER_BEAT))
+    kept, stats = _run(
+        chart,
+        [ev_offstage, ev_zero_spd, ev_pop_in, ev_teleport, ev_valid],
+        grid=grid,
+        strict_positive_alpha=True,
+        kinematic_filter=True,
+    )
+    assert kept == [ev_valid]
+    assert stats["line_filter_dropped_kinematic"] == 4.0
+    assert stats["line_filter_kept_events"] == 1.0

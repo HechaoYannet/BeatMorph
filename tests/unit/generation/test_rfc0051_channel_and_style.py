@@ -278,3 +278,73 @@ def test_field_head_activation_checkpoint_matches_eager_and_vram_cap_config(
     for bad in (0.0, -0.1, 1.05, float("nan")):
         bad_cfg = replace(base_cfg, optim=replace(base_cfg.optim, max_vram_fraction=bad))
         assert any("max_vram_fraction" in msg for msg in validate_config(bad_cfg))
+
+
+def test_style_marginal_calibration_and_prefix_conditioned_sample() -> None:
+    """经验贝叶斯风格边缘校准应拉向目标分布并保 M3 积分一致；前缀条件化应保留已揭示位置。"""
+    target_style = torch.tensor([[0.82, 0.08, 0.05, 0.05]], dtype=torch.float32)
+    model, batch = _make_rfc0051_model_and_batch(style_ratios=target_style, seed=41)
+    model.eval()
+
+    cfg_uncal = SamplingConfig.phigros_stage(
+        steps=4, seed=5, style_cfg_scale=1.0, style_marginal_calibration=False
+    )
+    cfg_cal = SamplingConfig.phigros_stage(
+        steps=4, seed=5, style_cfg_scale=1.0, style_marginal_calibration=True
+    )
+    out_uncal = sample(model, batch, config=cfg_uncal)
+    out_cal = sample(model, batch, config=cfg_cal)
+
+    assert out_cal.cum is not None
+    assert float(out_cal.lam.min().item()) >= 0.0
+    a = integrate_grid(out_cal.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b = integrate_cumulative(out_cal.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a, b).max().item()) < 1e-6
+
+    tap_ch = int(CHANNEL_INDEX[NoteType.TAP])
+    flick_ch = int(CHANNEL_INDEX[NoteType.FLICK])
+    assert float(out_cal.lam[..., tap_ch].sum().item()) > float(
+        out_uncal.lam[..., tap_ch].sum().item()
+    )
+    assert float(out_cal.lam[..., flick_ch].sum().item()) <= float(
+        out_uncal.lam[..., flick_ch].sum().item()
+    )
+
+    # 前缀条件化续写：预揭示前 4 格保留给定密度并满足 M3 双路积分一致性
+    shape = batch.batch_field_shape()
+    init_state = torch.zeros(shape, dtype=torch.float32)
+    init_occ = torch.ones(shape, dtype=torch.bool)
+    init_occ[:, :, :4, :, :, :] = False
+    init_state[0, 0, 2, 3, 0, tap_ch] = 1.0
+    out_pref = sample(
+        model,
+        batch,
+        config=cfg_cal,
+        initial_state=init_state,
+        initial_occlusion=init_occ,
+    )
+    assert float(out_pref.lam[0, 0, 2, 3, 0, tap_ch].item()) > 0.0
+    assert float(out_pref.lam[0, 0, 0, 0, 0, tap_ch].item()) == 0.0
+    assert out_pref.cum is not None
+    a_p = integrate_grid(out_pref.lam[0], batch.grid, line_mask=batch.line_mask_bool()[0])
+    b_p = integrate_cumulative(out_pref.cum[0], line_mask=batch.line_mask_bool()[0])
+    assert float(relative_error(a_p, b_p).max().item()) < 1e-6
+
+
+def test_marginal_nms_fill_slice_prunes_diffuse_background_lines() -> None:
+    """真尺寸舞台回填（X=128, K=3）剔除 <0.16 弥散背景线并把舞台总密度守恒到主线上。"""
+    from beatmorph.generation.sampling import _marginal_nms_fill_slice
+
+    slices = torch.zeros((1, 3, 128, 2, 5), dtype=torch.float32)
+    slices[0, 0, 64, 0, 0] = 0.90  # 主线
+    slices[0, 1, 64, 0, 0] = 0.05  # 装饰线极低背景噪声
+    slices[0, 2, 64, 0, 0] = 0.05  # 装饰线极低背景噪声
+    gen = torch.Generator().manual_seed(0)
+    k12_hits = 0
+    k0_hits = 0
+    for _ in range(200):
+        filled = _marginal_nms_fill_slice(slices, generator=gen)
+        k0_hits += int(filled[0, 0].sum().item())
+        k12_hits += int(filled[0, 1:].sum().item())
+    assert k12_hits == 0
+    assert k0_hits == 200

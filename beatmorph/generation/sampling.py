@@ -48,8 +48,15 @@ DEFAULT_STEPS: int = 8
 MIN_STEPS: int = 2
 #: 分层揭示的活跃时间片阈值
 DEFAULT_STRATIFIED_ACTIVE_THRESHOLD: float = 0.05
+#: 分层锚点选择时舞台期望截断上限（允许 3/4 押高密度拍参与锚点排序）
+_STRATIFIED_MAX_STAGE_MU: float = 4.0
+#: 经验贝叶斯风格边缘校准的默认伪计数先验与边界限制
+_DEFAULT_STYLE_PRIOR_EVENTS: float = 8.0
+_STYLE_CALIBRATION_MIN_ETA: float = 1.25
+_STYLE_CALIBRATION_LOG_CLAMP: float = 2.5
 #: 硬核排斥激活的最小横向桶数（保留小网格单元测验行为）
 _MIN_REFRAC_X_BINS: int = 9
+_MIN_STAGE_LINE_FILL_MU: float = 0.16
 _TAP_CHANNEL: int = int(CHANNEL_INDEX[NoteType.TAP])
 _DRAG_CHANNEL: int = int(CHANNEL_INDEX[NoteType.DRAG])
 _HOLD_CHANNEL: int = int(CHANNEL_INDEX[NoteType.HOLD])
@@ -81,6 +88,8 @@ class SamplingConfig:
         seed: `state_fill="marginal_counts"` 使用的确定性局部随机数种子。
         onset_logit_bias: 可选 4 起手通道 `(tap, drag, hold, flick)` 对数几率偏置。
         style_cfg_scale: 可选无分类器风格引导权重（`1.0` = 关闭，仅在对数几率空间引导）。
+        style_marginal_calibration: 是否启用经验贝叶斯整窗边缘风格分布校准。
+        style_calibration_prior_events: 经验贝叶斯边缘估计的伪计数先验事件数。
     """
 
     steps: int = DEFAULT_STEPS
@@ -93,6 +102,8 @@ class SamplingConfig:
     seed: int = 0
     onset_logit_bias: tuple[float, float, float, float] | None = None
     style_cfg_scale: float = 1.0
+    style_marginal_calibration: bool = False
+    style_calibration_prior_events: float = _DEFAULT_STYLE_PRIOR_EVENTS
 
     @classmethod
     def phigros_stage(
@@ -102,6 +113,7 @@ class SamplingConfig:
         seed: int = 0,
         onset_logit_bias: tuple[float, float, float, float] | None = None,
         style_cfg_scale: float = 1.0,
+        style_marginal_calibration: bool = True,
     ) -> SamplingConfig:
         """RFC-0050 R3 升级预设：舞台时间片同步分层揭示 + 边缘比例空间峰值 NMS 状态回填。"""
         return cls(
@@ -113,6 +125,7 @@ class SamplingConfig:
             seed=seed,
             onset_logit_bias=onset_logit_bias,
             style_cfg_scale=style_cfg_scale,
+            style_marginal_calibration=style_marginal_calibration,
         )
 
     def __post_init__(self) -> None:
@@ -127,6 +140,14 @@ class SamplingConfig:
             raise ValueError("salience_window 必须 >= 0")
         if not math.isfinite(float(self.style_cfg_scale)) or float(self.style_cfg_scale) < 0.0:
             raise ValueError(f"style_cfg_scale 必须非负且有限，得到 {self.style_cfg_scale!r}")
+        if (
+            not math.isfinite(float(self.style_calibration_prior_events))
+            or float(self.style_calibration_prior_events) <= 0.0
+        ):
+            raise ValueError(
+                "style_calibration_prior_events 必须为有限正数，"
+                f"得到 {self.style_calibration_prior_events!r}",
+            )
         if self.onset_logit_bias is not None:
             if len(self.onset_logit_bias) != len(_ONSET_CHANNELS):
                 raise ValueError(
@@ -236,7 +257,7 @@ def _refrac_x_bins(x_bins: int) -> int:
     """从契约贴图宽派生同侧硬核 1D-NMS 排斥桶半径；小测试网格保持 0 以兼容既有用例。"""
     if x_bins < _MIN_REFRAC_X_BINS:
         return 0
-    return max(1, int(math.ceil(RPE_NOTE_WIDTH_RATIO_BASE * float(x_bins))) - 1)
+    return max(1, math.ceil(RPE_NOTE_WIDTH_RATIO_BASE * float(x_bins)) - 1)
 
 
 def _greedy_nms_fill_slice(
@@ -354,24 +375,15 @@ def _stage_counts_fill(ec: Tensor, *, line_mask: Tensor | None = None) -> Tensor
     )
 
 
-def _apply_onset_logit_bias(
+def _rescale_onset_channels(
     output: FieldOutput,
-    bias: tuple[float, float, float, float],
+    weights: Tensor,
+    onset_mask: Tensor,
 ) -> FieldOutput:
-    """在保持起手总期望计数与 `HOLD_END` 强度严格守恒的前提下，调整 4 类起手通道概率。"""
-    if not any(float(val) != 0.0 for val in bias):
-        return output
-    channels = int(output.lam.shape[-1])
+    """在严格保持每 `(b, k, t)` 起手总期望计数与 `HOLD_END` 强度不变的前提下缩放起手通道。"""
     src = output.cell_prob if output.cell_prob is not None else output.lam
-    weights = torch.ones(channels, dtype=src.dtype, device=src.device)
-    onset_mask = torch.zeros(channels, dtype=torch.bool, device=src.device)
-    for ch_idx, b_val in zip(_ONSET_CHANNELS, bias, strict=True):
-        if ch_idx < channels:
-            weights[ch_idx] = math.exp(float(b_val))
-            onset_mask[ch_idx] = True
-    if not bool(onset_mask.any()):
-        return output
-    w_view = weights.reshape(1, 1, 1, 1, 1, channels)
+    channels = int(src.shape[-1])
+    w_view = weights.to(device=src.device, dtype=src.dtype)
     mask_view = onset_mask.reshape(1, 1, 1, 1, 1, channels)
     orig_onset = src[..., onset_mask].sum(dim=(3, 4, 5), keepdim=True)
     weighted_onset = (src * w_view)[..., onset_mask].sum(dim=(3, 4, 5), keepdim=True)
@@ -384,6 +396,71 @@ def _apply_onset_logit_bias(
     new_lam = output.lam * mult.to(dtype=output.lam.dtype)
     new_prob = None if output.cell_prob is None else output.cell_prob * mult
     return replace(output, lam=new_lam, cell_prob=new_prob)
+
+
+def _apply_onset_logit_bias(
+    output: FieldOutput,
+    bias: tuple[float, float, float, float],
+) -> FieldOutput:
+    """在保持起手总期望计数与 `HOLD_END` 强度严格守恒的前提下，调整 4 类起手通道概率。"""
+    if not any(float(val) != 0.0 for val in bias):
+        return output
+    channels = int(output.lam.shape[-1])
+    src = output.cell_prob if output.cell_prob is not None else output.lam
+    weights = torch.ones((1, 1, 1, 1, 1, channels), dtype=src.dtype, device=src.device)
+    onset_mask = torch.zeros(channels, dtype=torch.bool, device=src.device)
+    for ch_idx, b_val in zip(_ONSET_CHANNELS, bias, strict=True):
+        if ch_idx < channels:
+            weights[..., ch_idx] = math.exp(float(b_val))
+            onset_mask[ch_idx] = True
+    if not bool(onset_mask.any()):
+        return output
+    return _rescale_onset_channels(output, weights, onset_mask)
+
+
+def _calibrate_style_marginal(
+    output: FieldOutput,
+    batch: FieldBatch,
+    state: Tensor,
+    occlusion: Tensor,
+    settings: SamplingConfig,
+) -> FieldOutput:
+    """基于可见已提交计数 + 当前掩码期望的经验贝叶斯整窗风格边缘校准。"""
+    if not settings.style_marginal_calibration or batch.style_ratios is None:
+        return output
+    channels = int(output.lam.shape[-1])
+    onset_idx = [ch for ch in _ONSET_CHANNELS if ch < channels]
+    if len(onset_idx) != len(_ONSET_CHANNELS):
+        return output
+
+    batch_size, n_lines, _t_bins, _x_bins, _sides, _ = state.shape
+    line_mask = batch.line_mask_bool().reshape(batch_size, n_lines, 1, 1, 1, 1)
+    vis_mask = (~occlusion) & line_mask
+    occ_mask = occlusion & line_mask
+    vis_c = (state * vis_mask.to(dtype=state.dtype))[..., onset_idx].sum(dim=(1, 2, 3, 4))
+    ec = expected_counts(output, batch)
+    occ_c = (ec * occ_mask.to(dtype=ec.dtype))[..., onset_idx].sum(dim=(1, 2, 3, 4))
+    win_c = (vis_c + occ_c).to(dtype=torch.float32)
+    win_tot = win_c.sum(dim=-1, keepdim=True)
+
+    r_t = batch.style_ratios.to(device=output.lam.device, dtype=torch.float32).clamp_min(1e-4)
+    r_t = r_t / r_t.sum(dim=-1, keepdim=True)
+    n0 = float(settings.style_calibration_prior_events)
+    p_tilde = (win_c + n0 * r_t) / (win_tot + n0).clamp_min(1e-6)
+    eta = min(_STYLE_CALIBRATION_MIN_ETA, max(0.0, float(settings.style_cfg_scale)))
+    delta_log = (eta * (torch.log(r_t) - torch.log(p_tilde.clamp_min(1e-6)))).clamp(
+        min=-_STYLE_CALIBRATION_LOG_CLAMP,
+        max=_STYLE_CALIBRATION_LOG_CLAMP,
+    )
+
+    weights = torch.ones(
+        (batch_size, 1, 1, 1, 1, channels), dtype=torch.float32, device=state.device
+    )
+    onset_mask = torch.zeros(channels, dtype=torch.bool, device=state.device)
+    for pos, ch_idx in enumerate(onset_idx):
+        weights[:, 0, 0, 0, 0, ch_idx] = torch.exp(delta_log[:, pos])
+        onset_mask[ch_idx] = True
+    return _rescale_onset_channels(output, weights, onset_mask)
 
 
 def _apply_style_cfg(
@@ -466,7 +543,18 @@ def _marginal_nms_fill_slice(
     generator: torch.Generator,
 ) -> Tensor:
     """按 5 通道亚泊松无偏抽计数 + X 边缘 `(k, s, c)` 比例抽取 + 空间峰 `x*` 回填（含硬核 NMS）。"""
-    n_rows, k_slice, x_bins, sides, channels = slices.shape
+    _n_rows, k_slice, x_bins, sides, channels = slices.shape
+    refrac_bins = _refrac_x_bins(x_bins)
+    if refrac_bins > 0 and k_slice > 1:
+        line_mu = slices.sum(dim=(2, 3, 4), keepdim=True)
+        orig_row_mu = line_mu.sum(dim=1, keepdim=True)
+        pruned = torch.where(line_mu >= _MIN_STAGE_LINE_FILL_MU, slices, torch.zeros_like(slices))
+        kept_row_mu = pruned.sum(dim=(1, 2, 3, 4), keepdim=True)
+        slices = torch.where(
+            kept_row_mu > 1e-12,
+            pruned * (orig_row_mu / kept_row_mu.clamp_min(1e-12)),
+            pruned,
+        )
     slice_mu = slices.sum(dim=(1, 2, 3, 4))
     base_n = torch.floor(slice_mu)
     frac = slice_mu - base_n
@@ -483,7 +571,6 @@ def _marginal_nms_fill_slice(
         .clamp(min=0, max=max_cells)
     )
     out = torch.zeros_like(slices)
-    refrac_bins = _refrac_x_bins(x_bins)
     active_rows = torch.nonzero(n_draws > 0, as_tuple=False).squeeze(-1).tolist()
     for r_i in active_rows:
         row_idx = int(r_i)
@@ -647,7 +734,7 @@ def _select_stage_slices(
             count_cert = (1.0 - (mu_stage - nearest_pos).abs().clamp(max=0.5) * 1.5).clamp_min(0.1)
             act_score = torch.where(
                 is_act,
-                mu_stage.clamp(max=2.0) * p_max_stage * count_cert,
+                mu_stage.clamp(max=_STRATIFIED_MAX_STAGE_MU) * p_max_stage * count_cert,
                 torch.full_like(mu_stage, float("-inf")),
             )
             parts.append(torch.argsort(act_score, descending=True, stable=True)[:take_act])
@@ -675,6 +762,7 @@ def _reveal_stage_slices(
     output: FieldOutput | None = None,
     committed_lam: Tensor | None = None,
     committed_prob: Tensor | None = None,
+    total_budget_slices: int | None = None,
 ) -> int:
     """RFC-0050 R3：整舞台时间片 `(b, :, t)` 同步揭示与提交，保舞台路由归一并重。"""
     shape = state.shape
@@ -687,7 +775,8 @@ def _reveal_stage_slices(
         .any(dim=1)
     )
     rem_total = int(slice_occ.sum().item())
-    want_slices = min(math.ceil(target * total_slices), total_slices)
+    budget = total_slices if total_budget_slices is None else int(total_budget_slices)
+    want_slices = min(math.ceil(target * budget), budget)
     take_slices = min(max(want_slices - revealed_slices, 0), rem_total)
     if take_slices <= 0:
         return revealed_slices
@@ -730,6 +819,7 @@ def _reveal_tokens(
     output: FieldOutput | None = None,
     committed_lam: Tensor | None = None,
     committed_prob: Tensor | None = None,
+    budget_tokens: int | None = None,
 ) -> int:
     token_occluded = occlusion.reshape(total_tokens, cells_per_token).any(dim=1)
     masked_conf = torch.where(
@@ -743,7 +833,8 @@ def _reveal_tokens(
         token_conf,
         torch.full_like(token_conf, float("-inf")),
     )
-    want_tokens = min(math.ceil(target * total_tokens), total_tokens)
+    budget = total_tokens if budget_tokens is None else int(budget_tokens)
+    want_tokens = min(math.ceil(target * budget), budget)
     take_tokens = min(max(want_tokens - revealed_tokens, 0), int(token_occluded.sum().item()))
     if take_tokens > 0:
         chosen = torch.argsort(token_conf, descending=True, stable=True)[:take_tokens]
@@ -778,13 +869,15 @@ def _reveal_cells(
     target: float,
     total_cells: int,
     revealed: int,
+    budget_cells: int | None = None,
 ) -> int:
     masked_conf = torch.where(
         occlusion,
         confidence,
         torch.full_like(confidence, float("-inf")),
     )
-    want = min(math.ceil(target * total_cells), total_cells)
+    budget = total_cells if budget_cells is None else int(budget_cells)
+    want = min(math.ceil(target * budget), budget)
     take = min(max(want - revealed, 0), int(occlusion.sum().item()))
     if take > 0:
         order = torch.argsort(masked_conf.reshape(-1), descending=True, stable=True)[:take]
@@ -801,14 +894,117 @@ def _forward_sampling_step(
     occlusion: Tensor,
     settings: SamplingConfig,
 ) -> FieldOutput:
-    """执行单步前向并按配置施加对数几率域风格 CFG 与起手密度守恒偏置。"""
+    """执行单步前向并按配置施加对数几率域风格 CFG、经验贝叶斯边缘校准与起手密度守恒偏置。"""
     output = model.forward_state(batch, state, occlusion)
     if batch.style_ratios is not None and float(settings.style_cfg_scale) != 1.0:
         uncond_out = model.forward_state(replace(batch, style_ratios=None), state, occlusion)
         output = _apply_style_cfg(output, uncond_out, settings.style_cfg_scale)
+    if settings.style_marginal_calibration and batch.style_ratios is not None:
+        output = _calibrate_style_marginal(output, batch, state, occlusion, settings)
     if settings.onset_logit_bias is not None:
         output = _apply_onset_logit_bias(output, settings.onset_logit_bias)
     return output
+
+
+def _init_sample_buffers(
+    model: MaskedFieldModel,
+    batch: FieldBatch,
+    settings: SamplingConfig,
+    *,
+    initial_state: Tensor | None,
+    initial_occlusion: Tensor | None,
+    initial_lam: Tensor | None,
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None, int, int, int]:
+    """初始化迭代采样的状态/遮盖张量与前缀承诺缓冲（解耦出 `sample` 主循环）。"""
+    shape = batch.batch_field_shape()
+    device = batch.line_mask.device
+    batch_size, n_lines, t_bins, x_bins, sides, channels = shape
+    total_tokens = batch_size * n_lines * t_bins
+    cells_per_token = x_bins * sides * channels
+
+    if initial_state is None:
+        state = torch.zeros(shape, dtype=torch.float32, device=device)
+    else:
+        if tuple(initial_state.shape) != shape:
+            raise ValueError(f"initial_state 形状 {tuple(initial_state.shape)} 与期望 {shape} 不符")
+        state = initial_state.to(device=device, dtype=torch.float32).clone()
+
+    if initial_occlusion is None:
+        occlusion = torch.ones(shape, dtype=torch.bool, device=device)
+    else:
+        if tuple(initial_occlusion.shape) != shape:
+            raise ValueError(
+                f"initial_occlusion 形状 {tuple(initial_occlusion.shape)} 与期望 {shape} 不符",
+            )
+        occlusion = initial_occlusion.to(device=device, dtype=torch.bool).clone()
+
+    if initial_lam is not None and tuple(initial_lam.shape) != shape:
+        raise ValueError(f"initial_lam 形状 {tuple(initial_lam.shape)} 与期望 {shape} 不符")
+
+    init_occ_slices = int(
+        occlusion.reshape(batch_size, n_lines, t_bins, -1)
+        .permute(0, 2, 1, 3)
+        .reshape(batch_size * t_bins, -1)
+        .any(dim=1)
+        .sum()
+        .item()
+    )
+    init_occ_tokens = int(occlusion.reshape(total_tokens, cells_per_token).any(dim=1).sum().item())
+    init_occ_cells = int(occlusion.sum().item())
+
+    commit_on_reveal = settings.reveal_granularity in ("token", "stage") and bool(
+        model.config.mask_lambda
+    )
+    if not commit_on_reveal:
+        return state, occlusion, None, None, init_occ_slices, init_occ_tokens, init_occ_cells
+
+    has_prefix = bool((~occlusion).any().item())
+    if not has_prefix:
+        committed_lam = torch.zeros(shape, dtype=torch.float32, device=device)
+        committed_prob = (
+            torch.zeros(shape, dtype=torch.float32, device=device)
+            if model.head.mode == "factorized"
+            else None
+        )
+        return (
+            state,
+            occlusion,
+            committed_lam,
+            committed_prob,
+            init_occ_slices,
+            init_occ_tokens,
+            init_occ_cells,
+        )
+
+    if initial_lam is not None:
+        prefill_lam = initial_lam.to(device=device, dtype=torch.float32)
+    else:
+        volumes = torch.as_tensor(
+            batch.grid.cell_volumes(),
+            dtype=torch.float32,
+            device=device,
+        ).reshape(1, 1, t_bins, 1, 1, 1)
+        prefill_lam = state / volumes.clamp_min(1e-12)
+    committed_lam = torch.where(
+        ~occlusion, prefill_lam, torch.zeros(shape, dtype=torch.float32, device=device)
+    )
+    committed_prob = None
+    if model.head.mode == "factorized":
+        tok_sum = committed_lam.sum(dim=(3, 4, 5), keepdim=True)
+        committed_prob = torch.where(
+            (~occlusion) & (tok_sum > 0.0),
+            committed_lam / tok_sum.clamp_min(1e-12),
+            torch.zeros(shape, dtype=torch.float32, device=device),
+        )
+    return (
+        state,
+        occlusion,
+        committed_lam,
+        committed_prob,
+        init_occ_slices,
+        init_occ_tokens,
+        init_occ_cells,
+    )
 
 
 def sample(
@@ -816,8 +1012,14 @@ def sample(
     batch: FieldBatch,
     *,
     config: SamplingConfig | None = None,
+    initial_state: Tensor | None = None,
+    initial_occlusion: Tensor | None = None,
+    initial_lam: Tensor | None = None,
 ) -> FieldOutput:
     """迭代并行解码，返回补全后的场（`steps >= 2` 契约，见模块 docstring）。
+
+    支持传入 `initial_state` / `initial_occlusion` / `initial_lam` 作前缀条件化续写：
+    预揭开位置 (`~initial_occlusion`) 直接作为已知可见上下文，8 步揭示进度仅在初始被遮盖区分配。
 
     Returns:
         FieldOutput：最后一轮的 lambda（此时全部格子都已「未遮盖」），
@@ -828,33 +1030,36 @@ def sample(
     assert_schedule_monotone(schedule)
     with torch.no_grad():
         shape = batch.batch_field_shape()
-        state = torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
-        occlusion = torch.ones(shape, dtype=torch.bool, device=batch.line_mask.device)
+        device = batch.line_mask.device
         total_cells = int(torch.tensor(shape).prod().item())
         batch_size, n_lines, t_bins, x_bins, sides, channels = shape
         total_tokens = batch_size * n_lines * t_bins
         cells_per_token = x_bins * sides * channels
-        revealed = 0
+        (
+            state,
+            occlusion,
+            committed_lam,
+            committed_prob,
+            init_occ_slices,
+            init_occ_tokens,
+            init_occ_cells,
+        ) = _init_sample_buffers(
+            model,
+            batch,
+            settings,
+            initial_state=initial_state,
+            initial_occlusion=initial_occlusion,
+            initial_lam=initial_lam,
+        )
+        commit_on_reveal = committed_lam is not None
+        newly_revealed_cells = 0
         revealed_tokens = 0
         revealed_slices = 0
         revealed_per_step: list[float] = []
-        commit_on_reveal = settings.reveal_granularity in ("token", "stage") and bool(
-            model.config.mask_lambda
-        )
-        committed_lam = (
-            torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
-            if commit_on_reveal
-            else None
-        )
-        committed_prob = (
-            torch.zeros(shape, dtype=torch.float32, device=batch.line_mask.device)
-            if commit_on_reveal and model.head.mode == "factorized"
-            else None
-        )
         token_agg: Literal["sum", "amax"] = (
             "sum" if settings.confidence in ("event_count", "stratified") else "amax"
         )
-        fill_gen = _make_fill_generator(settings, device=batch.line_mask.device)
+        fill_gen = _make_fill_generator(settings, device=device)
         for target in schedule:
             output = _forward_sampling_step(model, batch, state, occlusion, settings)
             variance = (
@@ -901,8 +1106,8 @@ def sample(
                     output=output if commit_on_reveal else None,
                     committed_lam=committed_lam,
                     committed_prob=committed_prob,
+                    total_budget_slices=init_occ_slices,
                 )
-                revealed = int((~occlusion).sum().item())
             elif settings.reveal_granularity == "token":
                 revealed_tokens = _reveal_tokens(
                     state=state,
@@ -917,18 +1122,20 @@ def sample(
                     output=output if commit_on_reveal else None,
                     committed_lam=committed_lam,
                     committed_prob=committed_prob,
+                    budget_tokens=init_occ_tokens,
                 )
-                revealed = int((~occlusion).sum().item())
             else:
-                revealed = _reveal_cells(
+                newly_revealed_cells = _reveal_cells(
                     state=state,
                     occlusion=occlusion,
                     confidence=confidence,
                     fill_tensor=fill_tensor,
                     target=target,
                     total_cells=total_cells,
-                    revealed=revealed,
+                    revealed=newly_revealed_cells,
+                    budget_cells=init_occ_cells,
                 )
+            revealed = int((~occlusion).sum().item())
             revealed_per_step.append(revealed / max(total_cells, 1))
         if commit_on_reveal:
             assert committed_lam is not None

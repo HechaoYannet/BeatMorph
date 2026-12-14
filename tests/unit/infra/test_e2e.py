@@ -469,3 +469,162 @@ def test_note_helpers_are_wired_to_the_contract() -> None:
     assert ChartSource().sniff_evidence == "", "契约的默认来源说明是空串（不是 None）"
     assert isinstance(make_batch(k=1, grid=make_grid(t_bins=4, x_bins=8)), object)
     assert int(make_counts(k=1, grid=make_grid(t_bins=4, x_bins=8), events=2, seed=0).sum()) == 2
+
+
+def test_decode_stats_sum_newly_tracked_keys() -> None:
+    """回归：d2_n_flank_rejected 与 line_filter_* 必须跨窗累加，不得停在第 0 窗的 0.0。"""
+    from beatmorph.infra.e2e import _accumulate_decode_stats
+
+    acc: dict[str, float] = {}
+    _accumulate_decode_stats(
+        acc,
+        {
+            "d2_n_flank_rejected": 0.0,
+            "line_filter_kept_events": 0.0,
+            "line_filter_dropped_invisible": 0.0,
+        },
+    )
+    _accumulate_decode_stats(
+        acc,
+        {
+            "d2_n_flank_rejected": 3.0,
+            "line_filter_kept_events": 12.0,
+            "line_filter_dropped_invisible": 5.0,
+        },
+    )
+    assert acc["d2_n_flank_rejected"] == 3.0
+    assert acc["line_filter_kept_events"] == 12.0
+    assert acc["line_filter_dropped_invisible"] == 5.0
+
+
+def test_sliding_song_windows_and_prefix_disjoint_partition() -> None:
+    """重叠滑窗应保持整拍模对齐 tau_start_bins，且后缀解码对 τ 轴严格不重复覆盖。"""
+    from beatmorph.core.contracts.phigros import SUBDIVISIONS_PER_BEAT
+    from beatmorph.core.contracts.tensors import MERT_DEFAULT_FEAT_DIM, MERT_FRAME_RATE_HZ
+    from beatmorph.data.dataset import SongWindows
+    from beatmorph.generation.sampling import SamplingConfig
+    from beatmorph.infra.e2e import PeakConfig, _run_windows
+
+    t_window = SUBDIVISIONS_PER_BEAT * 4
+    stride_bins = SUBDIVISIONS_PER_BEAT * 3
+    t_total = SUBDIVISIONS_PER_BEAT * 10
+    chart = make_chart(
+        notes=[make_note(t=0.0, line_id=0)],
+        bpm_points=field_bpm((0.0, 120.0)),
+        k=1,
+        chart_time_s=float(t_total // SUBDIVISIONS_PER_BEAT) * 0.5,
+    )
+    grid = FieldGrid(x_bins=8).for_chart(chart)
+    n_frames = round(float(grid.total_seconds) * float(MERT_FRAME_RATE_HZ)) + 16
+    emb = np.zeros((n_frames, MERT_DEFAULT_FEAT_DIM), dtype=np.float32)
+    wins = SongWindows(
+        chart=chart,
+        embedding=emb,
+        grid=grid,
+        difficulty=15.0,
+        x_bins=8,
+        t_window=t_window,
+        stride_bins=stride_bins,
+        window_phase_offsets=(0, SUBDIVISIONS_PER_BEAT // 8, SUBDIVISIONS_PER_BEAT // 4),
+    )
+    assert wins.n_windows() == 3
+    for idx in range(wins.n_windows()):
+        b = wins.batch(idx)
+        assert int(b.tau_start_bins[0].item()) % SUBDIVISIONS_PER_BEAT == 0
+
+    model = MaskedFieldModel(
+        ModelConfig(
+            d_model=16,
+            n_heads=2,
+            n_layers=1,
+            window=4,
+            global_period=2,
+            k_max=4,
+            audio_dim=MERT_DEFAULT_FEAT_DIM,
+            dropout=0.0,
+        ),
+        make_grid(t_bins=t_window, x_bins=8),
+    ).eval()
+    inputs = E2EInputs(
+        directory=Path("d"),
+        audio=Path("a.mp3"),
+        feature=Path("f.npz"),
+        feature_meta=None,
+        chart=None,
+        bpm=120.0,
+        lines=1,
+        difficulty=15.0,
+        steps=2,
+        method="thinning",
+        alpha=1.0,
+        seed=0,
+    )
+    run = _run_windows(
+        model,
+        wins,
+        inputs=inputs,
+        sampling=SamplingConfig.phigros_stage(steps=2, seed=0),
+        peak=PeakConfig(alpha=1.0),
+        method="thinning",
+        max_events=10_000,
+        device=torch.device("cpu"),
+        precision="fp32",
+    )
+    assert run.windows_done == 3
+    assert run.aborted is None
+
+
+def test_default_overlap_is_zero_and_phase_gate_filters_aligned_tracks(tmp_path: Path) -> None:
+    """DEFAULT_OVERLAP_BEATS 默认为 0；门控仅在非零拍格增益达标时激活相位追踪。"""
+    import soundfile as sf
+
+    from beatmorph.core.contracts.phigros import SUBDIVISIONS_PER_BEAT
+    from beatmorph.core.contracts.tensors import MERT_SAMPLE_RATE_HZ
+    from beatmorph.infra.e2e import DEFAULT_OVERLAP_BEATS, estimate_audio_phase_offsets
+
+    assert DEFAULT_OVERLAP_BEATS == 0
+
+    sr = int(MERT_SAMPLE_RATE_HZ)
+    dur_s = 12.0
+    n_samples = int(dur_s * sr)
+    bpm = 120.0
+    beat_s = 60.0 / bpm
+    t_window = SUBDIVISIONS_PER_BEAT * 4
+    t_bins = int((dur_s / beat_s) * SUBDIVISIONS_PER_BEAT)
+    bpm_pts = field_bpm((0.0, bpm))
+
+    def _write_click_track(path: Path, shift_beats: float) -> None:
+        wav = np.zeros(n_samples, dtype=np.float32)
+        click_t = np.arange(0.0, dur_s - 0.1, beat_s * 0.5) + shift_beats * beat_s
+        burst = np.hanning(int(0.025 * sr)).astype(np.float32) * 0.9
+        carrier = np.sin(2.0 * np.pi * 880.0 * np.arange(burst.size) / float(sr)).astype(np.float32)
+        pulse = burst * carrier
+        for ct in click_t:
+            idx = round(float(ct) * sr)
+            if idx >= 0 and idx + pulse.size < n_samples:
+                wav[idx : idx + pulse.size] += pulse
+        sf.write(str(path), wav, sr)
+
+    aligned_wav = tmp_path / "aligned.wav"
+    shifted_wav = tmp_path / "shifted.wav"
+    _write_click_track(aligned_wav, 0.0)
+    _write_click_track(shifted_wav, 0.25)
+
+    aligned_offsets = estimate_audio_phase_offsets(
+        aligned_wav,
+        bpm_points=bpm_pts,
+        offset_s=0.0,
+        t_bins=t_bins,
+        t_window=t_window,
+        stride_bins=t_window,
+    )
+    shifted_offsets = estimate_audio_phase_offsets(
+        shifted_wav,
+        bpm_points=bpm_pts,
+        offset_s=0.0,
+        t_bins=t_bins,
+        t_window=t_window,
+        stride_bins=t_window,
+    )
+    assert all(p == 0 for p in aligned_offsets)
+    assert any(p == SUBDIVISIONS_PER_BEAT // 4 for p in shifted_offsets)

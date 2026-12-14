@@ -36,23 +36,30 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from beatmorph.core.contracts.phigros import (
+    SUBDIVISIONS_PER_BEAT,
+    TAU_GRID_DT,
     BpmPoint,
     ChartMeta,
     ChartSource,
     JudgeLine,
     PhigrosChart,
+    side_index,
 )
+from beatmorph.core.contracts.tensors import MERT_FRAME_RATE_HZ
 from beatmorph.core.logging import get_logger
 from beatmorph.decoder import (
+    FieldEvent,
     LegalityConfig,
     PairingStats,
     PeakConfig,
@@ -69,7 +76,7 @@ from beatmorph.decoder import (
     subchart_line_order,
     to_numpy,
 )
-from beatmorph.field.grid import FieldGrid
+from beatmorph.field.grid import FieldGrid, tau_bin_index, tau_to_seconds
 from beatmorph.generation.model import MaskedFieldModel
 
 if TYPE_CHECKING:
@@ -82,6 +89,7 @@ if TYPE_CHECKING:
     from beatmorph.infra.config.schema import TrainConfig
 
 logger = get_logger("infra.e2e")
+Dynamic = Any
 
 #: e2e 资产的默认目录（**相对仓库根**；`meta.json` 入库，其余按目录忽略）。
 DEFAULT_E2E_DIR: Path = Path("tests/e2e-val")
@@ -96,6 +104,16 @@ DEFAULT_DIFFICULTY: float = 15.0
 
 #: 迭代并行解码的步数（`SamplingConfig` 的下界是 2，见 `generation/sampling`）。
 DEFAULT_SAMPLING_STEPS: int = 8
+
+#: 前缀续写默认重叠拍数（`0` = 非重叠独立逐窗；仅训练支持块状前缀掩码后再默认开启）。
+DEFAULT_OVERLAP_BEATS: int = 0
+#: 音频瞬态 Viterbi 相位对齐最短时长与先验/平滑/曲目级门控参数
+_PHASE_MIN_DURATION_S: float = 4.0
+_PHASE_PRIOR_PHI0: float = 0.22
+_PHASE_STEP_PENALTY: float = 1.5
+_PHASE_DIAG_STEP_FACTOR: float = 2.5
+_PHASE_SMOOTH_HALF_WIN: int = 2
+_PHASE_MIN_LOCAL_GAIN: float = 0.35
 
 #: D1 峰值解码的阈值系数默认值（= `PeakConfig.alpha` 的默认值，即「不额外声明自由度」）。
 DEFAULT_PEAK_ALPHA: float = 1.0
@@ -147,6 +165,10 @@ class E2EInputs:
     alpha: float
     #: 解码随机种子的基准（每个窗口用 `seed + 窗口下标` ⇒ 整首歌可复现）。
     seed: int
+    #: 前缀续写重叠拍数（`0` = 退回非重叠独立逐窗）。
+    overlap_beats: int = DEFAULT_OVERLAP_BEATS
+    #: 是否用音频频谱通量 Viterbi 追踪 1/8 拍亚格相位。
+    auto_align_phase: bool = True
 
 
 def load_e2e_inputs(directory: Path | str) -> E2EInputs:
@@ -207,7 +229,192 @@ def load_e2e_inputs(directory: Path | str) -> E2EInputs:
         method=str(payload.get("method") or DEFAULT_DECODE_METHOD),
         alpha=float(payload.get("alpha") or DEFAULT_PEAK_ALPHA),
         seed=int(payload.get("seed") or 0),
+        overlap_beats=(
+            DEFAULT_OVERLAP_BEATS
+            if payload.get("overlap_beats") is None
+            else int(payload["overlap_beats"])
+        ),
+        auto_align_phase=(
+            True if payload.get("auto_align_phase") is None else bool(payload["auto_align_phase"])
+        ),
     )
+
+
+def _load_audio_waveform(path: Path) -> tuple[Any, int] | None:
+    """尽力加载音频波形用于局部瞬态追踪；假音频夹具解码失败时返回 None。"""
+    try:
+        import soundfile
+
+        data, sr = soundfile.read(str(path), dtype="float32", always_2d=True)
+        mono = data[:, 0] if data.shape[1] > 0 else data.reshape(-1)
+        return np.ascontiguousarray(mono, dtype=np.float32), int(sr)
+    except Exception:
+        pass
+    try:
+        import torchaudio
+
+        wav, sr = torchaudio.load(str(path))
+        return wav[0].detach().cpu().numpy().astype(np.float32), int(sr)
+    except Exception as exc:
+        logger.debug("e2e 音频瞬态相位对齐跳过（波形不可解码 %s）：%s", path.name, exc)
+        return None
+
+
+def _viterbi_phase_path(
+    emissions: np.ndarray,
+    *,
+    step_penalty: float,
+) -> list[int]:
+    """在 4 状态圆环 `(0, 6, 12, 18)` 上求最大后验亚格相位序列。"""
+    n_win, n_states = emissions.shape
+    dp = np.zeros((n_win, n_states), dtype=np.float64)
+    back = np.zeros((n_win, n_states), dtype=np.int64)
+    dp[0] = emissions[0]
+    for w_idx in range(1, n_win):
+        for j in range(n_states):
+            best_val = -1e18
+            best_prev = 0
+            for i in range(n_states):
+                dist = min((j - i) % n_states, (i - j) % n_states)
+                pen = (
+                    0.0
+                    if dist == 0
+                    else (step_penalty if dist == 1 else _PHASE_DIAG_STEP_FACTOR * step_penalty)
+                )
+                val = float(dp[w_idx - 1, i]) - pen + float(emissions[w_idx, j])
+                if val > best_val:
+                    best_val = val
+                    best_prev = i
+            dp[w_idx, j] = best_val
+            back[w_idx, j] = best_prev
+
+    path = [int(np.argmax(dp[-1]))]
+    for w_idx in range(n_win - 1, 0, -1):
+        path.append(int(back[w_idx, path[-1]]))
+    path.reverse()
+    return path
+
+
+def estimate_audio_phase_offsets(
+    audio_path: Path,
+    *,
+    bpm_points: Sequence[BpmPoint],
+    offset_s: float,
+    t_bins: int,
+    t_window: int,
+    stride_bins: int,
+    prior_phi0: float = _PHASE_PRIOR_PHI0,
+    step_penalty: float = _PHASE_STEP_PENALTY,
+) -> tuple[int, ...]:
+    """基于音频对数频谱通量的 4 状态圆环 Viterbi 1/8 拍亚格相位追踪。"""
+    if t_bins < t_window or stride_bins <= 0 or t_window < SUBDIVISIONS_PER_BEAT:
+        n_win = (
+            0 if (t_bins < t_window or stride_bins <= 0) else 1 + (t_bins - t_window) // stride_bins
+        )
+        return (0,) * max(0, n_win)
+    n_win = 1 + (t_bins - t_window) // stride_bins
+    loaded = _load_audio_waveform(Path(audio_path))
+    if loaded is None:
+        return (0,) * n_win
+    mono, sr = loaded
+    if sr <= 0 or float(len(mono)) / float(sr) < _PHASE_MIN_DURATION_S:
+        return (0,) * n_win
+
+    from beatmorph.data.audio_align_qc import onset_envelope_from_waveform
+
+    flux = onset_envelope_from_waveform(mono, sr)
+    if flux.size == 0:
+        return (0,) * n_win
+
+    sub_step = max(1, SUBDIVISIONS_PER_BEAT // 8)
+    half_beat = max(1, SUBDIVISIONS_PER_BEAT // 2)
+    phis = (0, sub_step, 2 * sub_step, 3 * sub_step)
+    rate = float(MERT_FRAME_RATE_HZ)
+    raw_emissions = np.zeros((n_win, len(phis)), dtype=np.float64)
+    invalid_mask = np.zeros((n_win, len(phis)), dtype=np.bool_)
+    for w_idx in range(n_win):
+        b0 = w_idx * stride_bins
+        for p_idx, phi in enumerate(phis):
+            if b0 + phi + t_window > t_bins:
+                invalid_mask[w_idx, p_idx] = True
+                raw_emissions[w_idx, p_idx] = raw_emissions[w_idx, 0]
+                continue
+            cand_bins = np.arange(b0 + phi, min(t_bins, b0 + t_window), half_beat, dtype=np.int64)
+            if cand_bins.size == 0:
+                continue
+            taus = cand_bins.astype(np.float64) * TAU_GRID_DT
+            ts = np.asarray(tau_to_seconds(taus, bpm_points), dtype=np.float64) + float(offset_s)
+            frames = np.clip(np.rint(ts * rate).astype(np.int64), 0, flux.size - 1)
+            raw_emissions[w_idx, p_idx] = float(np.mean(flux[frames]))
+
+    pad_w = _PHASE_SMOOTH_HALF_WIN
+    padded = np.pad(raw_emissions, ((pad_w, pad_w), (0, 0)), mode="edge")
+    win_k = 2 * pad_w + 1
+    sm_raw = np.zeros_like(raw_emissions)
+    for off_i in range(win_k):
+        sm_raw += padded[off_i : off_i + n_win]
+    sm_raw /= float(win_k)
+    local_gain = float(np.mean(np.max(sm_raw, axis=1) - sm_raw[:, 0]))
+    if local_gain < _PHASE_MIN_LOCAL_GAIN:
+        return (0,) * n_win
+
+    emissions = sm_raw.copy()
+    emissions[:, 0] += float(prior_phi0)
+    emissions[invalid_mask] = -1e9
+    path = _viterbi_phase_path(emissions, step_penalty=float(step_penalty))
+    return tuple(int(phis[idx]) for idx in path)
+
+
+def build_e2e_windows(
+    template: PhigrosChart,
+    *,
+    embedding: Dynamic,
+    grid: FieldGrid,
+    inputs: E2EInputs,
+    x_bins: int,
+    t_window: int,
+    world_space: bool,
+    offset_s: float,
+    style_ratios: tuple[float, float, float, float] | None = None,
+) -> tuple[SongWindows, int, int, int]:
+    """按重叠滑窗与可选音频瞬态相位追踪构造推理 `SongWindows`。"""
+    from beatmorph.data.dataset import SongWindows
+
+    t_win = int(t_window)
+    overlap_target = max(0, int(inputs.overlap_beats)) * SUBDIVISIONS_PER_BEAT
+    overlap_bins = (
+        overlap_target
+        if (overlap_target > 0 and t_win >= 2 * SUBDIVISIONS_PER_BEAT and overlap_target < t_win)
+        else 0
+    )
+    stride_bins = t_win - overlap_bins
+    n_win = 0 if int(grid.t_bins) < t_win else 1 + (int(grid.t_bins) - t_win) // stride_bins
+    if bool(inputs.auto_align_phase) and t_win >= SUBDIVISIONS_PER_BEAT and n_win > 0:
+        phase_offsets = estimate_audio_phase_offsets(
+            inputs.audio,
+            bpm_points=grid.bpm_points,
+            offset_s=float(offset_s),
+            t_bins=int(grid.t_bins),
+            t_window=t_win,
+            stride_bins=stride_bins,
+        )
+    else:
+        phase_offsets = (0,) * n_win
+    transitions = sum(1 for prev, nxt in itertools.pairwise(phase_offsets) if prev != nxt)
+    windows = SongWindows(
+        chart=template,
+        embedding=embedding,
+        grid=grid,
+        difficulty=float(inputs.difficulty),
+        x_bins=int(x_bins),
+        t_window=t_win,
+        world_space=bool(world_space),
+        offset_s=float(offset_s),
+        style_ratios=style_ratios,
+        stride_bins=stride_bins,
+        window_phase_offsets=phase_offsets if any(p != 0 for p in phase_offsets) else None,
+    )
+    return windows, stride_bins, overlap_bins, transitions
 
 
 def sha1_file(path: Path) -> str:
@@ -335,6 +542,12 @@ _STAT_SUM_KEYS: tuple[str, ...] = (
     "d2_n_candidates",
     "d2_n_restarts",
     "d2_n_empty_lines",
+    "d2_n_flank_rejected",
+    "d2_suppressed_noise_mass",
+    "line_filter_kept_events",
+    "line_filter_dropped_empty_line",
+    "line_filter_dropped_invisible",
+    "line_filter_dropped_kinematic",
 )
 
 #: 逐窗取**范围**的解码统计键（随窗口的场强度变化，取 min/max 才有信息量）。
@@ -393,6 +606,10 @@ class E2EResult:
     decode_stats: Mapping[str, float]
     #: 中止原因（None = 正常跑完）；中止时**不写** `chart.json`，但元数据照写。
     aborted: str | None = None
+    t_window: int | None = None
+    stride_bins: int | None = None
+    overlap_bins: int = 0
+    phase_transitions: int = 0
 
     @property
     def is_legal(self) -> bool:
@@ -431,6 +648,8 @@ class LineFilter:
     chart: PhigrosChart
     allowed_lines: frozenset[int] | None = None
     strict_positive_alpha: bool = False
+    kinematic_filter: bool = False
+    speed_required_lines: frozenset[int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,6 +661,102 @@ class _WindowRun:
     decode_stats: dict[str, float]
     windows_done: int
     aborted: str | None
+
+
+def _build_prefix_tensors(
+    prev_global_events: Sequence[tuple[int, FieldEvent]],
+    *,
+    shape: tuple[int, ...],
+    actual_start: int,
+    overlap_bins: int,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """把已解码前缀区 `[actual_start, actual_start + overlap_bins)` 填入可见初始态。"""
+    if overlap_bins <= 0:
+        return None, None
+    _b, k, _t_win, x_bins, _sides, _channels = shape
+    initial_state = torch.zeros(shape, dtype=torch.float32, device=device)
+    initial_occlusion = torch.ones(shape, dtype=torch.bool, device=device)
+    initial_occlusion[:, :, :overlap_bins, :, :, :] = False
+    for g_bin, prev_ev in prev_global_events:
+        if actual_start <= g_bin < actual_start + overlap_bins:
+            local_t = g_bin - actual_start
+            if 0 <= prev_ev.line_id < k and 0 <= prev_ev.x_bin < x_bins:
+                initial_state[
+                    0,
+                    prev_ev.line_id,
+                    local_t,
+                    prev_ev.x_bin,
+                    side_index(prev_ev.side),
+                    prev_ev.channel,
+                ] += 1.0
+    return initial_state, initial_occlusion
+
+
+def _decode_window_suffix(
+    lam_np: Dynamic,
+    *,
+    windows: SongWindows,
+    index: int,
+    actual_start: int,
+    overlap_bins: int,
+    inputs: E2EInputs,
+    peak: PeakConfig,
+    method: str,
+    line_filter: LineFilter | None,
+    decode_stats: dict[str, float],
+) -> tuple[list[FieldEvent], FieldGrid, Any, float, dict[str, float], float]:
+    """裁剪并解码当前窗的非重叠后缀场 `[actual_start + overlap_bins, actual_start + t_win)`。"""
+    from beatmorph.decoder import decode_thinning
+    from beatmorph.decoder.thinning import ThinningConfig
+
+    k = windows.n_lines()
+    t_win = int(windows.t_window)
+    suffix_start_bin = actual_start + overlap_bins
+    suffix_len = t_win - overlap_bins
+    lam_suffix = lam_np if overlap_bins == 0 else lam_np[:, overlap_bins:, ...]
+    suffix_grid = (
+        windows.window_grid(index)
+        if overlap_bins == 0
+        else windows.slice_grid(suffix_start_bin, suffix_len)
+    )
+    suffix_spec = suffix_grid.spec(k)
+    suffix_origin_s = (
+        windows.window_start_seconds(index)
+        if overlap_bins == 0
+        else float(tau_to_seconds(float(suffix_start_bin) * TAU_GRID_DT, windows.grid.bpm_points))
+    )
+    _accumulate_expected_events(decode_stats, lam_suffix, suffix_grid)
+    thinning_cfg = ThinningConfig.phigros_physical(seed=int(inputs.seed) + index)
+    field_events, stats = (
+        decode_peaks(lam_suffix, suffix_grid, suffix_spec, config=peak)
+        if method == "peaks"
+        else decode_thinning(lam_suffix, suffix_grid, suffix_spec, config=thinning_cfg)
+    )
+    _accumulate_decode_stats(decode_stats, stats)
+    if line_filter is not None:
+        from beatmorph.decoder.events import filter_field_events_by_line
+
+        field_events, filter_stats = filter_field_events_by_line(
+            field_events,
+            chart=line_filter.chart,
+            window_grid=suffix_grid,
+            origin_s=suffix_origin_s,
+            allowed_lines=line_filter.allowed_lines,
+            strict_positive_alpha=bool(line_filter.strict_positive_alpha),
+            kinematic_filter=bool(line_filter.kinematic_filter),
+            spec=suffix_spec,
+            speed_required_lines=line_filter.speed_required_lines,
+        )
+        _accumulate_decode_stats(decode_stats, filter_stats)
+    return (
+        field_events,
+        suffix_grid,
+        suffix_spec,
+        suffix_origin_s,
+        stats,
+        thinning_cfg.max_hold_beats,
+    )
 
 
 def _run_windows(
@@ -463,8 +778,6 @@ def _run_windows(
     `max_events` 就**立即中止**并如实记账——第一版实现把整首歌的场事件全留着，实测
     21 GB 常驻、单核跑满、GPU 空转（145 窗 × 12 万个事件）。
     """
-    from beatmorph.decoder import decode_thinning
-    from beatmorph.decoder.thinning import ThinningConfig
     from beatmorph.generation.sampling import sample
     from beatmorph.infra.train_loop import autocast_context
 
@@ -474,7 +787,9 @@ def _run_windows(
     aborted: str | None = None
     windows_done = 0
     total_windows = windows.n_windows()
-    k = windows.n_lines()
+    t_win = int(windows.t_window)
+    emitted_until_bin = 0
+    prev_global_events: list[tuple[int, FieldEvent]] = []
     was_training = bool(getattr(model, "training", False))
     model.eval()
     try:
@@ -485,32 +800,40 @@ def _run_windows(
                 if sampling.state_fill == "marginal_counts"
                 else sampling
             )
-            with autocast_context(precision, device):
-                output = sample(model, batch, config=win_sampling)
-            window_grid = windows.window_grid(index)
-            spec = window_grid.spec(k)
-            lam_np = to_numpy(output.lam[0])
-            _accumulate_expected_events(decode_stats, lam_np, window_grid)
-            thinning_cfg = ThinningConfig.phigros_physical(seed=int(inputs.seed) + index)
-            field_events, stats = (
-                decode_peaks(lam_np, window_grid, spec, config=peak)
-                if method == "peaks"
-                else decode_thinning(lam_np, window_grid, spec, config=thinning_cfg)
+            actual_start = windows.actual_start_bin(index)
+            actual_end = actual_start + t_win
+            overlap_bins = (
+                0 if index == 0 else max(0, min(t_win - 1, emitted_until_bin - actual_start))
             )
-            _accumulate_decode_stats(decode_stats, stats)
-            origin = windows.window_start_seconds(index)
-            if line_filter is not None:
-                from beatmorph.decoder.events import filter_field_events_by_line
-
-                field_events, filter_stats = filter_field_events_by_line(
-                    field_events,
-                    chart=line_filter.chart,
-                    window_grid=window_grid,
-                    origin_s=origin,
-                    allowed_lines=line_filter.allowed_lines,
-                    strict_positive_alpha=bool(line_filter.strict_positive_alpha),
+            initial_state, initial_occlusion = _build_prefix_tensors(
+                prev_global_events,
+                shape=batch.batch_field_shape(),
+                actual_start=actual_start,
+                overlap_bins=overlap_bins,
+                device=device,
+            )
+            with autocast_context(precision, device):
+                output = sample(
+                    model,
+                    batch,
+                    config=win_sampling,
+                    initial_state=initial_state,
+                    initial_occlusion=initial_occlusion,
                 )
-                _accumulate_decode_stats(decode_stats, filter_stats)
+            field_events, suffix_grid, suffix_spec, suffix_origin_s, stats, max_hold_beats = (
+                _decode_window_suffix(
+                    to_numpy(output.lam[0]),
+                    windows=windows,
+                    index=index,
+                    actual_start=actual_start,
+                    overlap_bins=overlap_bins,
+                    inputs=inputs,
+                    peak=peak,
+                    method=method,
+                    line_filter=line_filter,
+                    decode_stats=decode_stats,
+                )
+            )
             if len(field_events) > max_events - len(events):
                 aborted = _budget_message(
                     index=index,
@@ -527,13 +850,19 @@ def _run_windows(
                 break
             decoded, pairing = pair_events(
                 field_events,
-                window_grid,
-                spec=spec,
+                suffix_grid,
+                spec=suffix_spec,
                 hold_pair_x_tol_bins=2,
-                max_hold_beats=thinning_cfg.max_hold_beats,
+                max_hold_beats=max_hold_beats,
             )
-            events.extend(replace(event, t_s=event.t_s + origin) for event in decoded)
+            events.extend(replace(event, t_s=event.t_s + suffix_origin_s) for event in decoded)
             pairings.append(pairing)
+            suffix_start_bin = actual_start + overlap_bins
+            keep_from = actual_end - 2 * SUBDIVISIONS_PER_BEAT
+            for ev in field_events:
+                prev_global_events.append((suffix_start_bin + tau_bin_index(ev.tau), ev))
+            prev_global_events = [(gb, ev) for gb, ev in prev_global_events if gb >= keep_from]
+            emitted_until_bin = max(emitted_until_bin, actual_end)
             windows_done = index + 1
             if windows_done % PROGRESS_EVERY == 0 or windows_done == total_windows:
                 logger.info(
@@ -674,7 +1003,6 @@ def generate_chart(
     **不做合法性判定之外的任何筛选**：模型给出什么就解什么，违规项交给
     `postprocess_*` 修（修不掉就是 `is_legal=False`，调用方据此拒绝导出）。
     """
-    from beatmorph.data.dataset import SongWindows
     from beatmorph.field.grid import FieldGrid
     from beatmorph.generation.sampling import SamplingConfig
     from beatmorph.infra.feature_cache import load_feature_cache_checked
@@ -694,12 +1022,21 @@ def generate_chart(
     # 旧口径只看有没有 note，于是模板里只有假音符 / 命中时不可见的那几条表演线也被当成了
     # 「可以承载 note 的线」，实测让 23 个 note（5.6%）落到表演线上；而真实语料里
     # 「落在装饰线上的可计分 note」是 **0**（调研报告 §1/§2，本仓复核见 scorable_lines 的 docstring）。
+    from beatmorph.decoder.events import approach_speed_required_lines
+
     strict_alpha = bool(getattr(cfg.data, "clean_chart", False))
     playable_lines = scorable_lines(template, strict_positive_alpha=strict_alpha)
+    speed_req_lines = (
+        approach_speed_required_lines(template, strict_positive_alpha=strict_alpha)
+        if strict_alpha
+        else None
+    )
     line_filter = LineFilter(
         chart=template,
         allowed_lines=playable_lines if playable_lines else None,
         strict_positive_alpha=strict_alpha,
+        kinematic_filter=strict_alpha,
+        speed_required_lines=speed_req_lines,
     )
     tau_end = axis_end_seconds(cfg, template, float(feature_meta.duration_s))
     if tau_end <= 0.0:
@@ -708,11 +1045,11 @@ def generate_chart(
     total_offset_s = float(template.meta.offset_ms) / 1000.0 + float(
         template_info.get("info_offset_s", 0.0),
     )
-    windows = SongWindows(
-        chart=template,
+    windows, stride_bins, overlap_bins, phase_transitions = build_e2e_windows(
+        template,
         embedding=embedding,
         grid=grid,
-        difficulty=float(inputs.difficulty),
+        inputs=inputs,
         x_bins=int(cfg.data.x_bins),
         t_window=int(cfg.data.t_window),
         world_space=bool(getattr(cfg.data, "world_space_tracks", False)),
@@ -767,7 +1104,12 @@ def generate_chart(
     # 资格复检（RFC-0040 §6）：解码层的线闸用的是**吸附前**的连续时刻，而 note 落盘前会被吸附到
     # 格起点（最多往前挪一格 = 7.6 ms @120 BPM）⇒ 压在透明度淡入边界上的事件会漏成「不可见 note」。
     # 实测 633 枚里有 5 枚这样漏过去；这里用**同一个判据实现**在最终时刻再判一次。
-    chart, dropped_unscorable = keep_scorable_notes(chart, template=template_full)
+    chart, dropped_unscorable = keep_scorable_notes(
+        chart,
+        template=template_full,
+        strict_positive_alpha=strict_alpha,
+        kinematic_filter=strict_alpha,
+    )
     decode_stats["eligibility_recheck_dropped"] = float(dropped_unscorable)
     if dropped_unscorable:
         logger.info("资格复检：丢弃 %d 枚最终时刻不可计分的 note", dropped_unscorable)
@@ -789,6 +1131,10 @@ def generate_chart(
         elapsed_s=time.perf_counter() - started,
         decode_stats=decode_stats,
         aborted=aborted,
+        t_window=int(cfg.data.t_window),
+        stride_bins=stride_bins,
+        overlap_bins=overlap_bins,
+        phase_transitions=phase_transitions,
     )
 
 
@@ -853,10 +1199,17 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
         "windowed_decode": {
             "n_windows": result.n_windows,
             "windows_done": result.windows_done,
-            "t_window": int(result.grid.t_bins) // max(result.n_windows, 1),
+            "t_window": (
+                int(result.t_window)
+                if result.t_window is not None
+                else int(result.grid.t_bins) // max(result.n_windows, 1)
+            ),
+            "stride_bins": result.stride_bins,
+            "overlap_bins": int(result.overlap_bins),
+            "phase_transitions": int(result.phase_transitions),
             "dropped_tail_bins": result.dropped_tail_bins,
             "tau_end_s": float(result.grid.total_seconds),
-            "note": "逐窗解码：跨窗 Hold 会被窗边界截断（与训练窗口口径一致）",
+            "note": "前缀重叠逐窗解码：跨窗 Hold 会被窗边界截断（与训练窗口口径一致）",
         },
         "grid": {
             "x_bins": int(result.grid.x_bins),
@@ -908,12 +1261,16 @@ def run_e2e(
 
 __all__ = [
     "DEFAULT_E2E_DIR",
+    "DEFAULT_OVERLAP_BEATS",
     "DEFAULT_SAMPLING_STEPS",
     "OUTPUT_DIRNAME",
     "E2EInputError",
     "E2EInputs",
     "E2EResult",
+    "LineFilter",
     "axis_end_seconds",
+    "build_e2e_windows",
+    "estimate_audio_phase_offsets",
     "find_corpus_row",
     "generate_chart",
     "load_e2e_inputs",

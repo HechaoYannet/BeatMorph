@@ -167,3 +167,7 @@ _build/
 # ── 本地开发脚本（个人临时文件）──
 scripts/local_*
 *.local.*
+
+# ── 运行时与测试临时目录 ──
+.tensorboard-info/
+pytest-of-*/

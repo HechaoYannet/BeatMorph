@@ -2526,6 +2526,16 @@ def collate_field_batch(  # noqa: PLR0912, PLR0915
         prefix_line_mask=True,
     )
     batch.assert_shapes()
+    if batch.sparse_targets is not None:
+        tok_occ_v = batch.verified_token_occlusion()
+        if tok_occ_v is not None:
+            batch = dataclasses.replace(
+                batch,
+                sparse_targets=batch.sparse_targets.with_precomputed_split_coo(
+                    token_occlusion=tok_occ_v,
+                    valid_domain_mask=batch.valid_domain_mask_bool(),
+                ),
+            )
     return batch
 
 

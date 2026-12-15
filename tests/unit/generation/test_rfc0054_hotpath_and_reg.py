@@ -18,12 +18,19 @@ from beatmorph.generation.batch import FieldBatch, SparseFieldTargets
 from beatmorph.generation.kernels import (
     apply_rope_cached,
     banded_sliding_window_sdpa,
+    fast_rmsnorm,
+    fused_qk_rmsnorm_rope,
     precompute_rope_cos_sin,
     varlen_prefix_padded_sdpa,
 )
 from beatmorph.generation.losses import event_normalizer, measure_normalizer
 from beatmorph.generation.masks import build_event_token_occlusion_from_sparse
-from beatmorph.generation.model import MaskedFieldModel, ModelConfig, _apply_rope_tensor
+from beatmorph.generation.model import (
+    DecoderLayer,
+    MaskedFieldModel,
+    ModelConfig,
+    _apply_rope_tensor,
+)
 from beatmorph.infra.config.schema import ModelSchema
 from tests.unit.generation._builders import (
     TEST_AUDIO_DIM,
@@ -518,3 +525,104 @@ def test_real_ep12_best_pt_strict_load_compatibility() -> None:
     raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = raw["model_state"]
     model.load_state_dict(state, strict=True)
+
+
+def test_fused_qk_rmsnorm_rope_matches_reference() -> None:
+    torch.manual_seed(11)
+    b, h, l_len, d = 3, 2, 16, 32
+    base = torch.randn((b, l_len, h, d), dtype=torch.float32)
+    x_fused = base.detach().clone().transpose(1, 2).requires_grad_(True)
+    x_ref = base.detach().clone().transpose(1, 2).requires_grad_(True)
+    w_fused = torch.randn((d,), dtype=torch.float32, requires_grad=True)
+    w_ref = w_fused.detach().clone().requires_grad_(True)
+
+    # 1. 无 RoPE：应与 fast_rmsnorm 前向/反向逐位一致
+    out_fused = fused_qk_rmsnorm_rope(x_fused, w_fused, eps=1e-6)
+    out_ref = fast_rmsnorm(x_ref, w_ref, eps=1e-6)
+    assert torch.allclose(out_fused, out_ref, atol=1e-5, rtol=1e-5)
+    g = torch.randn_like(out_ref)
+    out_fused.backward(g)
+    out_ref.backward(g)
+    assert x_fused.grad is not None
+    assert x_ref.grad is not None
+    assert w_fused.grad is not None
+    assert w_ref.grad is not None
+    assert torch.allclose(x_fused.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_fused.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+
+    # 2. 带 cached RoPE：应与 fast_rmsnorm + apply_rope_cached 前向/反向逐位一致
+    pos = torch.arange(l_len, dtype=torch.float32)
+    cos_sin = precompute_rope_cos_sin(
+        pos, d, max_period=10000.0, dtype=torch.float32, device=base.device
+    )
+    assert cos_sin is not None
+    x_fused2 = base.detach().clone().transpose(1, 2).requires_grad_(True)
+    x_ref2 = base.detach().clone().transpose(1, 2).requires_grad_(True)
+    w_fused2 = w_fused.detach().clone().requires_grad_(True)
+    w_ref2 = w_fused.detach().clone().requires_grad_(True)
+    out_fused2 = fused_qk_rmsnorm_rope(x_fused2, w_fused2, 1e-6, cos_sin[0], cos_sin[1])
+    out_ref2 = apply_rope_cached(fast_rmsnorm(x_ref2, w_ref2, 1e-6), cos_sin[0], cos_sin[1])
+    assert torch.allclose(out_fused2, out_ref2, atol=1e-5, rtol=1e-5)
+    out_fused2.backward(g)
+    out_ref2.backward(g)
+    assert x_fused2.grad is not None
+    assert x_ref2.grad is not None
+    assert w_fused2.grad is not None
+    assert w_ref2.grad is not None
+    assert torch.allclose(x_fused2.grad, x_ref2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(w_fused2.grad, w_ref2.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_decoupled_attn_dropout() -> None:
+    grid = make_grid(t_bins=T_BINS, x_bins=X_BINS)
+    cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        window=4,
+        global_period=2,
+        k_max=8,
+        dropout=0.1,
+        attn_dropout=0.0,
+        audio_dim=TEST_AUDIO_DIM,
+    )
+    model = MaskedFieldModel(cfg, grid)
+    layers = [m for m in model.layers if isinstance(m, DecoderLayer)]
+    assert len(layers) == 2
+    for layer in layers:
+        assert layer.self_attn.dropout == 0.0
+        assert layer.cross_audio.dropout == 0.0
+        assert layer.cross_tracks.dropout == 0.0
+        if layer.cross_line_attn is not None:
+            assert layer.cross_line_attn.dropout == 0.0
+        drop_mod = layer.ffn[-1]
+        assert isinstance(drop_mod, torch.nn.Dropout)
+        assert drop_mod.p == pytest.approx(0.1)
+
+
+def test_precollated_sparse_targets_match_plain_forward() -> None:
+    sparse_samples, _ = _build_multi_bpm_samples([120.0, 140.0], [3, 4])
+    collated = collate_field_batch(sparse_samples, allow_multi_bpm=True)
+    assert collated.sparse_targets is not None
+    assert collated.sparse_targets.vis_bkt is not None
+    assert collated.sparse_targets.sup_bkt is not None
+    model_sparse, _ = _make_model(loss_reduction="measure", x_smooth_sigma_bins=0.75)
+    collated_same_bpm = collate_field_batch(
+        _build_multi_bpm_samples([120.0, 120.0], [3, 4])[0],
+        allow_multi_bpm=False,
+    )
+    assert collated_same_bpm.sparse_targets is not None
+    assert collated_same_bpm.sparse_targets.vis_bkt is not None
+    assert collated_same_bpm.sparse_targets.sup_bkt is not None
+    out_pre = model_sparse.forward_train_fast(collated_same_bpm)
+    collated_plain = replace(
+        collated_same_bpm,
+        sparse_targets=SparseFieldTargets(
+            counts_tok=collated_same_bpm.sparse_targets.counts_tok,
+            event_bkt=collated_same_bpm.sparse_targets.event_bkt,
+            event_cell=collated_same_bpm.sparse_targets.event_cell,
+            event_val=collated_same_bpm.sparse_targets.event_val,
+        ),
+    )
+    out_plain = model_sparse.forward_train_fast(collated_plain)
+    assert torch.allclose(out_pre.loss, out_plain.loss, atol=1e-6, rtol=1e-6)

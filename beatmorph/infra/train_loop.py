@@ -1333,9 +1333,23 @@ def _no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
 def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
     """构造 AdamW；开启 `decouple_norm_wd` 时将 norm / bias / embedding / gate 权衰置零。"""
     wd = float(cfg.optim.weight_decay)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    use_fused = bool(trainable) and all(p.is_cuda for p in trainable)
+    extra: dict[str, Any] = {"fused": True} if use_fused else {}
     if not cfg.optim.decouple_norm_wd or wd <= 0.0:
+        if extra:
+            try:
+                return torch.optim.AdamW(
+                    trainable,
+                    lr=cfg.optim.lr,
+                    weight_decay=wd,
+                    betas=betas_of(cfg),
+                    **extra,
+                )
+            except (RuntimeError, TypeError, ValueError):
+                pass
         return torch.optim.AdamW(
-            (p for p in model.parameters() if p.requires_grad),
+            trainable,
             lr=cfg.optim.lr,
             weight_decay=wd,
             betas=betas_of(cfg),
@@ -1354,54 +1368,143 @@ def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
         groups.append({"params": decay_params, "weight_decay": wd})
     if no_decay_params:
         groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    if extra:
+        try:
+            return torch.optim.AdamW(groups, lr=cfg.optim.lr, betas=betas_of(cfg), **extra)
+        except (RuntimeError, TypeError, ValueError):
+            pass
     return torch.optim.AdamW(groups, lr=cfg.optim.lr, betas=betas_of(cfg))
 
 
-def _component_grad_norms(model: nn.Module) -> tuple[float, float, float]:
-    """返回裁剪前 `(trunk_norm, head_norm, layer0_to_last_ratio)`（设备端聚合、单次同步）。"""
+@dataclass(frozen=True, slots=True)
+class _GradNormMasks:
+    params: tuple[nn.Parameter, ...]
+    trunk: torch.Tensor
+    head: torch.Tensor
+    layer0: torch.Tensor
+    last_layer: torch.Tensor
+
+
+def _build_grad_norm_masks(model: nn.Module) -> _GradNormMasks:
     layers_obj = getattr(model, "layers", None)
     n_layers = len(layers_obj) if isinstance(layers_obj, Sized) else 0
     last_prefix = f"layers.{n_layers - 1}." if n_layers > 0 else ""
-    trunk_grads: list[torch.Tensor] = []
-    head_grads: list[torch.Tensor] = []
-    l0_grads: list[torch.Tensor] = []
-    last_grads: list[torch.Tensor] = []
+    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    dev = named[0][1].device if named else torch.device("cpu")
+    head = torch.tensor([n.startswith("head.") for n, _ in named], dtype=torch.bool, device=dev)
+    return _GradNormMasks(
+        params=tuple(p for _, p in named),
+        trunk=~head,
+        head=head,
+        layer0=torch.tensor(
+            [n_layers > 0 and n.startswith("layers.0.") for n, _ in named],
+            dtype=torch.bool,
+            device=dev,
+        ),
+        last_layer=torch.tensor(
+            [n_layers > 0 and n.startswith(last_prefix) for n, _ in named],
+            dtype=torch.bool,
+            device=dev,
+        ),
+    )
+
+
+def _component_grad_norms(model: nn.Module) -> tuple[float, float, float]:
+    """返回裁剪前 `(trunk_norm, head_norm, layer0_to_last_ratio)`（设备端单遍聚合）。"""
+    masks = _build_grad_norm_masks(model)
+    _, trunk_norm, head_norm, l0_to_last = _clip_and_component_grad_norms(
+        model, masks, max_norm=None
+    )
+    return trunk_norm, head_norm, l0_to_last
+
+
+def _clip_and_component_grad_norms(
+    model: nn.Module,
+    masks: _GradNormMasks,
+    *,
+    max_norm: float | None,
+) -> tuple[float, float, float, float]:
+    """单遍计算 `(grad_norm, trunk, head, layer0_to_last)` 并按需就地裁剪全部梯度。"""
+    params = masks.params
+    grads = [p.grad.detach() for p in params if p.grad is not None]
+    if not grads:
+        return (0.0 if max_norm is not None else float("nan")), 0.0, 0.0, 0.0
+    if len(grads) == len(params):
+        norms_v = torch.stack(torch._foreach_norm(grads, 2.0)).float()
+        total_t = torch.linalg.vector_norm(norms_v, 2.0)
+        sq = norms_v.square()
+        vals = (
+            torch.stack(
+                [
+                    total_t,
+                    (sq * masks.trunk).sum(),
+                    (sq * masks.head).sum(),
+                    (sq * masks.layer0).sum(),
+                    (sq * masks.last_layer).sum(),
+                ]
+            )
+            .cpu()
+            .tolist()
+        )
+        total_norm = float(vals[0])
+        trunk_norm = (
+            math.sqrt(max(0.0, float(vals[1]))) if math.isfinite(vals[1]) else float(vals[1])
+        )
+        head_norm = (
+            math.sqrt(max(0.0, float(vals[2]))) if math.isfinite(vals[2]) else float(vals[2])
+        )
+        l0_norm = math.sqrt(max(0.0, float(vals[3]))) if math.isfinite(vals[3]) else float(vals[3])
+        la_norm = math.sqrt(max(0.0, float(vals[4]))) if math.isfinite(vals[4]) else float(vals[4])
+        l0_to_last = l0_norm / la_norm if la_norm > 1e-12 else 0.0
+        if max_norm is None:
+            return float("nan"), trunk_norm, head_norm, l0_to_last
+        if math.isfinite(total_norm) and total_norm > float(max_norm):
+            torch._foreach_mul_(grads, float(max_norm) / (total_norm + 1e-6))
+        return total_norm, trunk_norm, head_norm, l0_to_last
+
+    # 非满覆盖（如测试或局部冻结梯度）：安全回退
+    layers_obj = getattr(model, "layers", None)
+    n_layers = len(layers_obj) if isinstance(layers_obj, Sized) else 0
+    last_prefix = f"layers.{n_layers - 1}." if n_layers > 0 else ""
+    trunk_g: list[torch.Tensor] = []
+    head_g: list[torch.Tensor] = []
+    l0_g: list[torch.Tensor] = []
+    la_g: list[torch.Tensor] = []
     for name, param in model.named_parameters():
-        grad = param.grad
-        if grad is None:
+        if param.grad is None:
             continue
-        g_det = grad.detach()
-        if name.startswith("head."):
-            head_grads.append(g_det)
-        else:
-            trunk_grads.append(g_det)
+        gd = param.grad.detach()
+        (head_g if name.startswith("head.") else trunk_g).append(gd)
         if n_layers > 0 and name.startswith("layers.0."):
-            l0_grads.append(g_det)
+            l0_g.append(gd)
         if n_layers > 0 and name.startswith(last_prefix):
-            last_grads.append(g_det)
+            la_g.append(gd)
 
     def _sum_sq(tensors: list[torch.Tensor]) -> torch.Tensor:
         if not tensors:
             return torch.zeros((), dtype=torch.float32)
         dev = tensors[0].device
-        norms = torch._foreach_norm([t.float() for t in tensors], 2.0)
-        return sum((n * n for n in norms), torch.zeros((), dtype=torch.float32, device=dev))
+        return sum(
+            (n.float().square() for n in torch._foreach_norm(tensors, 2.0)),
+            torch.zeros((), dtype=torch.float32, device=dev),
+        )
 
-    trunk_t = _sum_sq(trunk_grads)
-    head_t = _sum_sq(head_grads)
-    l0_t = _sum_sq(l0_grads)
-    last_t = _sum_sq(last_grads)
+    t_t, h_t, l0_t, la_t = _sum_sq(trunk_g), _sum_sq(head_g), _sum_sq(l0_g), _sum_sq(la_g)
     ref_dev = next(
-        (t.device for t in (trunk_t, head_t, l0_t, last_t) if t.device.type != "cpu"),
-        torch.device("cpu"),
+        (x.device for x in (t_t, h_t, l0_t, la_t) if x.device.type != "cpu"), torch.device("cpu")
     )
-    vals = torch.stack([t.to(ref_dev) for t in (trunk_t, head_t, l0_t, last_t)]).cpu().tolist()
+    vals = torch.stack([x.to(ref_dev) for x in (t_t, h_t, l0_t, la_t)]).cpu().tolist()
     trunk_norm = math.sqrt(max(0.0, float(vals[0])))
     head_norm = math.sqrt(max(0.0, float(vals[1])))
     l0_norm = math.sqrt(max(0.0, float(vals[2])))
-    last_norm = math.sqrt(max(0.0, float(vals[3])))
-    l0_to_last = l0_norm / last_norm if last_norm > 1e-12 else 0.0
-    return trunk_norm, head_norm, l0_to_last
+    la_norm = math.sqrt(max(0.0, float(vals[3])))
+    l0_to_last = l0_norm / la_norm if la_norm > 1e-12 else 0.0
+    grad_norm = (
+        float(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm))
+        if max_norm is not None
+        else float("nan")
+    )
+    return grad_norm, trunk_norm, head_norm, l0_to_last
 
 
 def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明更清楚，拆函数会把状态切碎
@@ -1485,6 +1588,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             frozen,
         )
     optimizer = _build_optimizer(model, cfg)
+    grad_norm_masks = _build_grad_norm_masks(model)
     start_step = 1
     resumed_has_opt_state = True
     if resume_from is not None:
@@ -1708,12 +1812,11 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             fast_outs.clear()
             value = bad_loss_val if step_nonfinite else step_loss_sum / float(accum_steps)
             if not step_nonfinite:
-                grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = _component_grad_norms(model)
-                grad_norm = float("nan")
-                if cfg.optim.grad_clip_norm is not None:
-                    grad_norm = float(
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.optim.grad_clip_norm)
+                grad_norm, grad_norm_trunk, grad_norm_head, grad_norm_l0_to_last = (
+                    _clip_and_component_grad_norms(
+                        model, grad_norm_masks, max_norm=cfg.optim.grad_clip_norm
                     )
+                )
             else:
                 grad_norm = float("nan")
                 grad_norm_trunk = float("nan")

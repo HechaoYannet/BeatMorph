@@ -98,6 +98,7 @@ class ModelSchema:
     global_period: int = _DEFAULT_MODEL.global_period
     k_max: int = _DEFAULT_MODEL.k_max
     dropout: float = _DEFAULT_MODEL.dropout
+    attn_dropout: float | None = _DEFAULT_MODEL.attn_dropout
     head: str = str(_DEFAULT_MODEL.head)
     audio_dim: int = _DEFAULT_MODEL.audio_dim
     extended_dim: int = _DEFAULT_MODEL.extended_dim

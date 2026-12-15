@@ -65,21 +65,128 @@ class SparseFieldTargets:
         event_bkt: `(N_nz, 3)` int32 非零格的 `(b, k, t)` 坐标。
         event_cell: `(N_nz,)` int32 非零格在 `[0, X*S*C)` 内的平坦 cell 下标。
         event_val: `(N_nz,)` float32 非零格计数。
+        vis_bkt / vis_coo_*: 可选的 CPU 预拼可见活跃 token COO 索引（消除步内 `torch.nonzero` 同步）。
+        sup_bkt / sup_coo_*: 可选的 CPU 预拼监督活跃 token COO 索引（消除步内 `torch.nonzero` 同步）。
     """
 
     counts_tok: Tensor
     event_bkt: Tensor
     event_cell: Tensor
     event_val: Tensor
+    vis_bkt: Tensor | None = None
+    vis_coo_slot: Tensor | None = None
+    vis_coo_cell: Tensor | None = None
+    vis_coo_val: Tensor | None = None
+    sup_bkt: Tensor | None = None
+    sup_coo_slot: Tensor | None = None
+    sup_coo_cell: Tensor | None = None
+    sup_coo_val: Tensor | None = None
+
+    def with_precomputed_split_coo(
+        self,
+        *,
+        token_occlusion: Tensor,
+        valid_domain_mask: Tensor,
+    ) -> SparseFieldTargets:
+        """在 CPU 上预先切分可见/监督活跃 token 稀疏索引（零 GPU `nonzero` 同步）。"""
+        b_size, k_lines, t_bins = self.counts_tok.shape
+        any_occ = bool(token_occlusion.any().item())
+        dom = (token_occlusion & valid_domain_mask) if any_occ else valid_domain_mask
+        vis_active = (self.counts_tok > 0) & (~token_occlusion)
+        sup_active = (self.counts_tok > 0) & dom
+
+        vb, vk, vt = torch.nonzero(vis_active, as_tuple=True)
+        sb, sk, st = torch.nonzero(sup_active, as_tuple=True)
+        vis_bkt = (
+            torch.stack([vb, vk, vt], dim=-1).to(dtype=torch.int64)
+            if vb.numel()
+            else torch.zeros((0, 3), dtype=torch.int64)
+        )
+        sup_bkt = (
+            torch.stack([sb, sk, st], dim=-1).to(dtype=torch.int64)
+            if sb.numel()
+            else torch.zeros((0, 3), dtype=torch.int64)
+        )
+
+        if int(self.event_cell.shape[0]) == 0:
+            z0 = torch.zeros((0,), dtype=torch.int64)
+            z0f = torch.zeros((0,), dtype=torch.float32)
+            return SparseFieldTargets(
+                counts_tok=self.counts_tok,
+                event_bkt=self.event_bkt,
+                event_cell=self.event_cell,
+                event_val=self.event_val,
+                vis_bkt=vis_bkt,
+                vis_coo_slot=z0,
+                vis_coo_cell=z0,
+                vis_coo_val=z0f,
+                sup_bkt=sup_bkt,
+                sup_coo_slot=z0,
+                sup_coo_cell=z0,
+                sup_coo_val=z0f,
+            )
+
+        eb = self.event_bkt[:, 0].long()
+        ek = self.event_bkt[:, 1].long()
+        et = self.event_bkt[:, 2].long()
+
+        def _gather_coo(
+            b_idx: Tensor, k_idx: Tensor, t_idx: Tensor
+        ) -> tuple[Tensor, Tensor, Tensor]:
+            if b_idx.numel() == 0:
+                return (
+                    torch.zeros((0,), dtype=torch.int64),
+                    torch.zeros((0,), dtype=torch.int64),
+                    torch.zeros((0,), dtype=torch.float32),
+                )
+            lut = torch.full((b_size, k_lines, t_bins), -1, dtype=torch.int64)
+            lut[b_idx, k_idx, t_idx] = torch.arange(b_idx.numel(), dtype=torch.int64)
+            slots = lut[eb, ek, et]
+            keep = slots >= 0
+            return (
+                slots[keep],
+                self.event_cell[keep].long(),
+                self.event_val[keep].float(),
+            )
+
+        v_slot, v_cell, v_val = _gather_coo(vb, vk, vt)
+        s_slot, s_cell, s_val = _gather_coo(sb, sk, st)
+        return SparseFieldTargets(
+            counts_tok=self.counts_tok,
+            event_bkt=self.event_bkt,
+            event_cell=self.event_cell,
+            event_val=self.event_val,
+            vis_bkt=vis_bkt,
+            vis_coo_slot=v_slot,
+            vis_coo_cell=v_cell,
+            vis_coo_val=v_val,
+            sup_bkt=sup_bkt,
+            sup_coo_slot=s_slot,
+            sup_coo_cell=s_cell,
+            sup_coo_val=s_val,
+        )
 
     def to(self, device: torch.device | str) -> SparseFieldTargets:
-        """将稀疏目标张量搬运到目标设备。"""
+        """将稀疏目标张量异步搬运到目标设备。"""
         target = torch.device(device)
+        nb = target.type == "cuda"
+
+        def _mv(tensor: Tensor | None) -> Tensor | None:
+            return None if tensor is None else tensor.to(target, non_blocking=nb)
+
         return SparseFieldTargets(
-            counts_tok=self.counts_tok.to(target),
-            event_bkt=self.event_bkt.to(target),
-            event_cell=self.event_cell.to(target),
-            event_val=self.event_val.to(target),
+            counts_tok=self.counts_tok.to(target, non_blocking=nb),
+            event_bkt=self.event_bkt.to(target, non_blocking=nb),
+            event_cell=self.event_cell.to(target, non_blocking=nb),
+            event_val=self.event_val.to(target, non_blocking=nb),
+            vis_bkt=_mv(self.vis_bkt),
+            vis_coo_slot=_mv(self.vis_coo_slot),
+            vis_coo_cell=_mv(self.vis_coo_cell),
+            vis_coo_val=_mv(self.vis_coo_val),
+            sup_bkt=_mv(self.sup_bkt),
+            sup_coo_slot=_mv(self.sup_coo_slot),
+            sup_coo_cell=_mv(self.sup_coo_cell),
+            sup_coo_val=_mv(self.sup_coo_val),
         )
 
     def slice_samples(self, start: int, stop: int) -> SparseFieldTargets:
@@ -489,22 +596,23 @@ class FieldBatch:
         return sliced
 
     def to(self, device: torch.device | str) -> FieldBatch:
-        """把批次的**张量**搬到设备上（门禁在 GPU 上跑真实批次的入口）。
+        """把批次的**张量**搬到设备上（CUDA 目标自动走 `non_blocking` 异步传输）。
 
         `grid` 是宿主侧对象（不搬）；`frame_rate` / `range_mask` 的语义与取值不变，
         需要时由 `range_mask_bool()` 按当前设备的 dtype 派生。
         """
         target = torch.device(device)
+        nb = target.type == "cuda"
 
         def move_required(tensor: Tensor) -> Tensor:
-            return tensor.to(target)
+            return tensor.to(target, non_blocking=nb)
 
         def move_optional(tensor: Tensor | None) -> Tensor | None:
-            return None if tensor is None else tensor.to(target)
+            return None if tensor is None else tensor.to(target, non_blocking=nb)
 
         verified_tok = self.verified_token_occlusion()
         if verified_tok is not None:
-            moved_tok: Tensor | None = verified_tok.to(target)
+            moved_tok: Tensor | None = verified_tok.to(target, non_blocking=nb)
             assert moved_tok is not None
             moved_occ: Tensor | None = (
                 None

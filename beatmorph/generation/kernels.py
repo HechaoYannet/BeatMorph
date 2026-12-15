@@ -38,6 +38,7 @@ __all__ = [
     "apply_rope_cached",
     "banded_sliding_window_sdpa",
     "fast_rmsnorm",
+    "fused_qk_rmsnorm_rope",
     "precompute_rope_cos_sin",
     "varlen_prefix_padded_sdpa",
 ]
@@ -45,6 +46,14 @@ __all__ = [
 _TRITON_HEAD_DIMS: frozenset[int] = frozenset({32, 64})
 _TRITON_MIN_SEQ_LEN: int = 32
 _TRITON_ATTN_DTYPES: frozenset[torch.dtype] = frozenset({torch.float16, torch.bfloat16})
+_RDNA3_TILE_BM: int = 32
+_RDNA3_TILE_BN: int = 32
+_RDNA3_NUM_WARPS: int = 2
+_RDNA3_NUM_STAGES: int = 1
+
+
+def _ensure_unit_last_stride(t: Tensor) -> Tensor:
+    return t if t.stride(-1) == 1 else t.contiguous()
 
 
 def precompute_rope_cos_sin(
@@ -121,7 +130,7 @@ if HAS_TRITON:
         tl.store(Y_ptr + row * stride_x + cols, y.to(Y_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit  # type: ignore[untyped-decorator]
-    def _rmsnorm_bwd_dx_kernel(  # type: ignore[no-untyped-def]
+    def _rmsnorm_bwd_grouped_kernel(  # type: ignore[no-untyped-def]
         dY_ptr,
         X_ptr,
         W_ptr,
@@ -129,22 +138,27 @@ if HAS_TRITON:
         dX_ptr,
         dW_partial_ptr,
         stride_x,
+        rows,
         N,
+        NUM_PROGS,
         BLOCK_N: tl.constexpr,
     ) -> None:
-        row = tl.program_id(0)
+        pid = tl.program_id(0)
         cols = tl.arange(0, BLOCK_N)
         mask = cols < N
-        x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dY_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.load(Rstd_ptr + row)
-        normed = x * rstd
-        dy_w = dy * w
-        c = tl.sum(dy_w * normed, axis=0) / N
-        dx = rstd * (dy_w - normed * c)
-        tl.store(dX_ptr + row * stride_x + cols, dx.to(dX_ptr.dtype.element_ty), mask=mask)
-        tl.store(dW_partial_ptr + row * stride_x + cols, dy * normed, mask=mask)
+        dw_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for row in range(pid, rows, NUM_PROGS):
+            x = tl.load(X_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(dY_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+            rstd = tl.load(Rstd_ptr + row)
+            normed = x * rstd
+            dy_w = dy * w
+            c = tl.sum(dy_w * normed, axis=0) / N
+            dx = rstd * (dy_w - normed * c)
+            tl.store(dX_ptr + row * stride_x + cols, dx.to(dX_ptr.dtype.element_ty), mask=mask)
+            dw_acc += dy * normed
+        tl.store(dW_partial_ptr + pid * N + cols, dw_acc, mask=mask)
 
     class _TritonRMSNormFn(torch.autograd.Function):
         @staticmethod
@@ -154,16 +168,17 @@ if HAS_TRITON:
             block_n = triton.next_power_of_2(cols)
             y = torch.empty_like(x_2d)
             rstd = torch.empty((rows,), dtype=torch.float32, device=x.device)
-            _rmsnorm_fwd_kernel[(rows,)](
-                x_2d,
-                weight.contiguous(),
-                y,
-                rstd,
-                x_2d.stride(0),
-                cols,
-                float(eps),
-                BLOCK_N=block_n,
-            )
+            if rows > 0:
+                _rmsnorm_fwd_kernel[(rows,)](
+                    x_2d,
+                    weight.contiguous(),
+                    y,
+                    rstd,
+                    x_2d.stride(0),
+                    cols,
+                    float(eps),
+                    BLOCK_N=block_n,
+                )
             ctx.save_for_backward(x_2d, weight.contiguous(), rstd)
             ctx.x_shape = x.shape
             ctx.block_n = block_n
@@ -176,8 +191,11 @@ if HAS_TRITON:
             rows, cols = x_2d.shape
             dy_2d = dy.contiguous().reshape(rows, cols)
             dx = torch.empty_like(x_2d)
-            dw_partial = torch.empty((rows, cols), dtype=torch.float32, device=x_2d.device)
-            _rmsnorm_bwd_dx_kernel[(rows,)](
+            if rows == 0:
+                return dx.reshape(ctx.x_shape), torch.zeros_like(weight), None
+            num_progs = max(1, min(rows, 512))
+            dw_partial = torch.empty((num_progs, cols), dtype=torch.float32, device=x_2d.device)
+            _rmsnorm_bwd_grouped_kernel[(num_progs,)](
                 dy_2d,
                 x_2d,
                 weight,
@@ -185,11 +203,257 @@ if HAS_TRITON:
                 dx,
                 dw_partial,
                 x_2d.stride(0),
+                rows,
                 cols,
+                num_progs,
                 BLOCK_N=ctx.block_n,
             )
             dw = dw_partial.sum(dim=0).to(dtype=weight.dtype)
             return dx.reshape(ctx.x_shape), dw, None
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _qk_rmsnorm_rope_fwd_kernel(  # type: ignore[no-untyped-def]
+        X_ptr,
+        W_ptr,
+        Cos_ptr,
+        Sin_ptr,
+        Out_ptr,
+        Rstd_ptr,
+        stride_xb,
+        stride_xh,
+        stride_xl,
+        stride_ob,
+        stride_oh,
+        stride_ol,
+        H,
+        L,
+        eps,
+        HAS_ROPE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+    ) -> None:
+        l_idx = tl.program_id(0)
+        b_idx = tl.program_id(1)
+        h_idx = tl.program_id(2)
+        bh_idx = b_idx * H + h_idx
+
+        x_ptr = X_ptr + b_idx * stride_xb + h_idx * stride_xh + l_idx * stride_xl
+        o_ptr = Out_ptr + b_idx * stride_ob + h_idx * stride_oh + l_idx * stride_ol
+
+        if not HAS_ROPE:
+            cols = tl.arange(0, HEAD_DIM)
+            x = tl.load(x_ptr + cols).to(tl.float32)
+            w = tl.load(W_ptr + cols).to(tl.float32)
+            mean_sq = tl.sum(x * x, axis=0) / HEAD_DIM
+            rstd = tl.rsqrt(mean_sq + eps)
+            tl.store(Rstd_ptr + bh_idx * L + l_idx, rstd)
+            y = x * rstd * w
+            tl.store(o_ptr + cols, y.to(Out_ptr.dtype.element_ty))
+            return
+
+        pairs = tl.arange(0, HALF_DIM)
+        even_cols = pairs * 2
+        odd_cols = even_cols + 1
+        x_e = tl.load(x_ptr + even_cols).to(tl.float32)
+        x_o = tl.load(x_ptr + odd_cols).to(tl.float32)
+        w_e = tl.load(W_ptr + even_cols).to(tl.float32)
+        w_o = tl.load(W_ptr + odd_cols).to(tl.float32)
+
+        mean_sq = (tl.sum(x_e * x_e, axis=0) + tl.sum(x_o * x_o, axis=0)) / HEAD_DIM
+        rstd = tl.rsqrt(mean_sq + eps)
+        tl.store(Rstd_ptr + bh_idx * L + l_idx, rstd)
+
+        n_e = x_e * rstd * w_e
+        n_o = x_o * rstd * w_o
+        c = tl.load(Cos_ptr + l_idx * HALF_DIM + pairs).to(tl.float32)
+        s = tl.load(Sin_ptr + l_idx * HALF_DIM + pairs).to(tl.float32)
+        rot_e = n_e * c - n_o * s
+        rot_o = n_e * s + n_o * c
+        tl.store(o_ptr + even_cols, rot_e.to(Out_ptr.dtype.element_ty))
+        tl.store(o_ptr + odd_cols, rot_o.to(Out_ptr.dtype.element_ty))
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _qk_rmsnorm_rope_bwd_kernel(  # type: ignore[no-untyped-def]  # noqa: PLR0915
+        dOut_ptr,
+        X_ptr,
+        W_ptr,
+        Rstd_ptr,
+        Cos_ptr,
+        Sin_ptr,
+        dX_ptr,
+        dW_partial_ptr,
+        stride_xb,
+        stride_xh,
+        stride_xl,
+        stride_dob,
+        stride_doh,
+        stride_dol,
+        stride_dxb,
+        stride_dxh,
+        stride_dxl,
+        B,
+        H,
+        L,
+        NUM_PROGS,
+        HAS_ROPE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HALF_DIM: tl.constexpr,
+    ) -> None:
+        pid = tl.program_id(0)
+        total_rows = B * H * L
+        pairs = tl.arange(0, HALF_DIM)
+        even_cols = pairs * 2
+        odd_cols = even_cols + 1
+
+        if not HAS_ROPE:
+            cols = tl.arange(0, HEAD_DIM)
+            w = tl.load(W_ptr + cols).to(tl.float32)
+            dw_acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
+            for row in range(pid, total_rows, NUM_PROGS):
+                l_idx = row % L
+                bh = row // L
+                h_idx = bh % H
+                b_idx = bh // H
+                x = tl.load(
+                    X_ptr + b_idx * stride_xb + h_idx * stride_xh + l_idx * stride_xl + cols
+                ).to(tl.float32)
+                dy = tl.load(
+                    dOut_ptr + b_idx * stride_dob + h_idx * stride_doh + l_idx * stride_dol + cols
+                ).to(tl.float32)
+                rstd = tl.load(Rstd_ptr + row)
+                normed = x * rstd
+                dy_w = dy * w
+                c_dot = tl.sum(dy_w * normed, axis=0) / HEAD_DIM
+                dx = rstd * (dy_w - normed * c_dot)
+                tl.store(
+                    dX_ptr + b_idx * stride_dxb + h_idx * stride_dxh + l_idx * stride_dxl + cols,
+                    dx.to(dX_ptr.dtype.element_ty),
+                )
+                dw_acc += dy * normed
+            tl.store(dW_partial_ptr + pid * HEAD_DIM + cols, dw_acc)
+            return
+
+        w_e = tl.load(W_ptr + even_cols).to(tl.float32)
+        w_o = tl.load(W_ptr + odd_cols).to(tl.float32)
+        dw_e_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+        dw_o_acc = tl.zeros([HALF_DIM], dtype=tl.float32)
+        for row in range(pid, total_rows, NUM_PROGS):
+            l_idx = row % L
+            bh = row // L
+            h_idx = bh % H
+            b_idx = bh // H
+            x_p = X_ptr + b_idx * stride_xb + h_idx * stride_xh + l_idx * stride_xl
+            do_p = dOut_ptr + b_idx * stride_dob + h_idx * stride_doh + l_idx * stride_dol
+            dx_p = dX_ptr + b_idx * stride_dxb + h_idx * stride_dxh + l_idx * stride_dxl
+
+            x_e = tl.load(x_p + even_cols).to(tl.float32)
+            x_o = tl.load(x_p + odd_cols).to(tl.float32)
+            g_e = tl.load(do_p + even_cols).to(tl.float32)
+            g_o = tl.load(do_p + odd_cols).to(tl.float32)
+            c = tl.load(Cos_ptr + l_idx * HALF_DIM + pairs).to(tl.float32)
+            s = tl.load(Sin_ptr + l_idx * HALF_DIM + pairs).to(tl.float32)
+            # 2D 旋转矩阵 [[c, -s], [s, c]] 的转置是 [[c, s], [-s, c]]
+            dy_e = g_e * c + g_o * s
+            dy_o = -g_e * s + g_o * c
+
+            rstd = tl.load(Rstd_ptr + row)
+            norm_e = x_e * rstd
+            norm_o = x_o * rstd
+            dw_e = dy_e * w_e
+            dw_o = dy_o * w_o
+            c_dot = (tl.sum(dw_e * norm_e, axis=0) + tl.sum(dw_o * norm_o, axis=0)) / HEAD_DIM
+            dx_e = rstd * (dw_e - norm_e * c_dot)
+            dx_o = rstd * (dw_o - norm_o * c_dot)
+            tl.store(dx_p + even_cols, dx_e.to(dX_ptr.dtype.element_ty))
+            tl.store(dx_p + odd_cols, dx_o.to(dX_ptr.dtype.element_ty))
+            dw_e_acc += dy_e * norm_e
+            dw_o_acc += dy_o * norm_o
+
+        tl.store(dW_partial_ptr + pid * HEAD_DIM + even_cols, dw_e_acc)
+        tl.store(dW_partial_ptr + pid * HEAD_DIM + odd_cols, dw_o_acc)
+
+    class _FusedStridedQKNormRoPEFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            x: Tensor,
+            weight: Tensor,
+            eps: float,
+            cos: Tensor | None,
+            sin: Tensor | None,
+        ) -> Tensor:
+            x_in = _ensure_unit_last_stride(x)
+            B, H, L, D = x_in.shape
+            out = torch.empty((B, H, L, D), dtype=x_in.dtype, device=x_in.device)
+            rstd = torch.empty((B, H, L), dtype=torch.float32, device=x_in.device)
+            has_rope = cos is not None and sin is not None
+            w_c = weight.contiguous()
+            cos_2d = cos.reshape(L, D // 2).contiguous() if (has_rope and cos is not None) else w_c
+            sin_2d = sin.reshape(L, D // 2).contiguous() if (has_rope and sin is not None) else w_c
+            _qk_rmsnorm_rope_fwd_kernel[(L, B, H)](
+                x_in,
+                w_c,
+                cos_2d,
+                sin_2d,
+                out,
+                rstd,
+                x_in.stride(0),
+                x_in.stride(1),
+                x_in.stride(2),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                H,
+                L,
+                float(eps),
+                HAS_ROPE=has_rope,
+                HEAD_DIM=D,
+                HALF_DIM=D // 2,
+                num_warps=2 if D <= 64 else 4,
+            )
+            ctx.save_for_backward(x_in, w_c, rstd, cos_2d, sin_2d)
+            ctx.has_rope = has_rope
+            return out
+
+        @staticmethod
+        def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, None, None, None]:
+            (do,) = grad_outputs
+            x_in, weight, rstd, cos_2d, sin_2d = ctx.saved_tensors
+            B, H, L, D = x_in.shape
+            dx = torch.empty((B, H, L, D), dtype=x_in.dtype, device=x_in.device)
+            do_in = _ensure_unit_last_stride(do)
+            total_rows = B * H * L
+            num_progs = max(1, min(total_rows, 512))
+            dw_partial = torch.empty((num_progs, D), dtype=torch.float32, device=x_in.device)
+            _qk_rmsnorm_rope_bwd_kernel[(num_progs,)](
+                do_in,
+                x_in,
+                weight,
+                rstd,
+                cos_2d,
+                sin_2d,
+                dx,
+                dw_partial,
+                x_in.stride(0),
+                x_in.stride(1),
+                x_in.stride(2),
+                do_in.stride(0),
+                do_in.stride(1),
+                do_in.stride(2),
+                dx.stride(0),
+                dx.stride(1),
+                dx.stride(2),
+                B,
+                H,
+                L,
+                num_progs,
+                HAS_ROPE=ctx.has_rope,
+                HEAD_DIM=D,
+                HALF_DIM=D // 2,
+                num_warps=2 if D <= 64 else 4,
+            )
+            dw = dw_partial.sum(dim=0).to(dtype=weight.dtype)
+            return dx, dw, None, None, None
 
     @triton.jit  # type: ignore[untyped-decorator]
     def _banded_attn_fwd_kernel(  # type: ignore[no-untyped-def]
@@ -238,6 +502,7 @@ if HAS_TRITON:
         m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
 
         lo_n = tl.maximum(0, (m_block * BLOCK_M - window) // BLOCK_N)
         hi_n = tl.minimum(
@@ -253,16 +518,14 @@ if HAS_TRITON:
                 mask=n_mask[:, None],
                 other=0.0,
             )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             band = tl.abs(offs_m[:, None] - offs_n[None, :]) <= window
             valid = m_mask[:, None] & n_mask[None, :] & band
             qk = tl.where(valid, qk, float("-inf"))
 
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp(qk - m_ij[:, None])
-            p = tl.where(valid, p, 0.0)
-            alpha = tl.exp(m_i - m_ij)
-            alpha = tl.where(m_i == float("-inf"), 0.0, alpha)
+            p = tl.where(valid, tl.exp(qk - m_ij[:, None]), 0.0)
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - m_ij))
             l_i = l_i * alpha + tl.sum(p, axis=1)
             v = tl.load(
                 v_base + offs_n[:, None] * stride_vn + offs_d[None, :],
@@ -289,6 +552,9 @@ if HAS_TRITON:
         stride_ob,
         stride_oh,
         stride_om,
+        stride_dob,
+        stride_doh,
+        stride_dom,
         T,
         HEAD_DIM: tl.constexpr,
         BLOCK_M: tl.constexpr,
@@ -310,9 +576,9 @@ if HAS_TRITON:
         ).to(tl.float32)
         do = tl.load(
             dO
-            + b_idx * stride_ob
-            + h_idx * stride_oh
-            + offs_m[:, None] * stride_om
+            + b_idx * stride_dob
+            + h_idx * stride_doh
+            + offs_m[:, None] * stride_dom
             + offs_d[None, :],
             mask=mask[:, None],
             other=0.0,
@@ -335,6 +601,15 @@ if HAS_TRITON:
         stride_kb,
         stride_kh,
         stride_kn,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_dob,
+        stride_doh,
+        stride_dom,
+        stride_dqb,
+        stride_dqh,
+        stride_dqm,
         T,
         window,
         sm_scale,
@@ -350,6 +625,7 @@ if HAS_TRITON:
         offs_m = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_d = tl.arange(0, HEAD_DIM)
         m_mask = offs_m < T
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
         q = tl.load(
             Q
             + b_idx * stride_qb
@@ -361,9 +637,9 @@ if HAS_TRITON:
         )
         do = tl.load(
             dO
-            + b_idx * stride_qb
-            + h_idx * stride_qh
-            + offs_m[:, None] * stride_qm
+            + b_idx * stride_dob
+            + h_idx * stride_doh
+            + offs_m[:, None] * stride_dom
             + offs_d[None, :],
             mask=m_mask[:, None],
             other=0.0,
@@ -391,14 +667,14 @@ if HAS_TRITON:
             )
             v = tl.load(
                 V
-                + b_idx * stride_kb
-                + h_idx * stride_kh
-                + offs_n[:, None] * stride_kn
+                + b_idx * stride_vb
+                + h_idx * stride_vh
+                + offs_n[:, None] * stride_vn
                 + offs_d[None, :],
                 mask=n_mask[:, None],
                 other=0.0,
             )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             valid = (
                 m_mask[:, None]
                 & n_mask[None, :]
@@ -406,14 +682,14 @@ if HAS_TRITON:
             )
             p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v)).to(tl.float32)
-            ds = p * (dp - delta[:, None]) * sm_scale
+            ds = p * (dp - delta[:, None]) * sm_scale_f32
             dq += tl.dot(ds.to(k.dtype), k).to(tl.float32)
 
         tl.store(
             dQ
-            + b_idx * stride_qb
-            + h_idx * stride_qh
-            + offs_m[:, None] * stride_qm
+            + b_idx * stride_dqb
+            + h_idx * stride_dqh
+            + offs_m[:, None] * stride_dqm
             + offs_d[None, :],
             dq.to(dQ.dtype.element_ty),
             mask=m_mask[:, None],
@@ -435,6 +711,15 @@ if HAS_TRITON:
         stride_kb,
         stride_kh,
         stride_kn,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_dob,
+        stride_doh,
+        stride_dom,
+        stride_dkb,
+        stride_dkh,
+        stride_dkn,
         T,
         window,
         sm_scale,
@@ -450,6 +735,7 @@ if HAS_TRITON:
         offs_n = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, HEAD_DIM)
         n_mask = offs_n < T
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
         k = tl.load(
             K
             + b_idx * stride_kb
@@ -461,9 +747,9 @@ if HAS_TRITON:
         )
         v = tl.load(
             V
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_vb
+            + h_idx * stride_vh
+            + offs_n[:, None] * stride_vn
             + offs_d[None, :],
             mask=n_mask[:, None],
             other=0.0,
@@ -490,16 +776,16 @@ if HAS_TRITON:
             )
             do = tl.load(
                 dO
-                + b_idx * stride_qb
-                + h_idx * stride_qh
-                + offs_m[:, None] * stride_qm
+                + b_idx * stride_dob
+                + h_idx * stride_doh
+                + offs_m[:, None] * stride_dom
                 + offs_d[None, :],
                 mask=m_mask[:, None],
                 other=0.0,
             )
             lse = tl.load(Lse + bh_idx * T + offs_m, mask=m_mask, other=0.0)
             delta = tl.load(Delta + bh_idx * T + offs_m, mask=m_mask, other=0.0)
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             valid = (
                 m_mask[:, None]
                 & n_mask[None, :]
@@ -508,23 +794,23 @@ if HAS_TRITON:
             p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do).to(tl.float32)
             dp = tl.dot(do, tl.trans(v)).to(tl.float32)
-            ds = p * (dp - delta[:, None]) * sm_scale
+            ds = p * (dp - delta[:, None]) * sm_scale_f32
             dk += tl.dot(tl.trans(ds.to(q.dtype)), q).to(tl.float32)
 
         tl.store(
             dK
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_dkb
+            + h_idx * stride_dkh
+            + offs_n[:, None] * stride_dkn
             + offs_d[None, :],
             dk.to(dK.dtype.element_ty),
             mask=n_mask[:, None],
         )
         tl.store(
             dV
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_dkb
+            + h_idx * stride_dkh
+            + offs_n[:, None] * stride_dkn
             + offs_d[None, :],
             dv.to(dV.dtype.element_ty),
             mask=n_mask[:, None],
@@ -533,13 +819,15 @@ if HAS_TRITON:
     class _TritonBandedAttnFn(torch.autograd.Function):
         @staticmethod
         def forward(ctx: Any, q: Tensor, k: Tensor, v: Tensor, window: int) -> Tensor:
-            q_c, k_c, v_c = q.contiguous(), k.contiguous(), v.contiguous()
+            q_c = _ensure_unit_last_stride(q)
+            k_c = _ensure_unit_last_stride(k)
+            v_c = _ensure_unit_last_stride(v)
             B, H, T, D = q_c.shape
-            out = torch.empty_like(q_c)
+            out = torch.empty((B, H, T, D), dtype=q_c.dtype, device=q_c.device)
             lse = torch.empty((B, H, T), dtype=torch.float32, device=q_c.device)
             sm_scale = 1.0 / math.sqrt(float(D))
-            block_m, block_n = 64, 64
-            grid = (triton.cdiv(T, block_m), B, H)
+            bm, bn, nw = _RDNA3_TILE_BM, _RDNA3_TILE_BN, _RDNA3_NUM_WARPS
+            grid = (triton.cdiv(T, bm), B, H)
             _banded_attn_fwd_kernel[grid](
                 q_c,
                 k_c,
@@ -562,8 +850,10 @@ if HAS_TRITON:
                 int(window),
                 sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
             ctx.save_for_backward(q_c, k_c, v_c, out, lse)
             ctx.window = int(window)
@@ -573,26 +863,31 @@ if HAS_TRITON:
         @staticmethod
         def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor, None]:
             (do,) = grad_outputs
-            do_c = do.contiguous()
+            do_c = _ensure_unit_last_stride(do)
             q_c, k_c, v_c, out, lse = ctx.saved_tensors
             B, H, T, D = q_c.shape
             delta = torch.empty((B, H, T), dtype=torch.float32, device=q_c.device)
-            dq = torch.empty_like(q_c)
-            dk = torch.empty_like(k_c)
-            dv = torch.empty_like(v_c)
-            block_m, block_n = 64, 64
-            _banded_attn_bwd_preprocess[(triton.cdiv(T, block_m), B, H)](
+            dq = torch.empty((B, H, T, D), dtype=q_c.dtype, device=q_c.device)
+            dk = torch.empty((B, H, T, D), dtype=k_c.dtype, device=k_c.device)
+            dv = torch.empty((B, H, T, D), dtype=v_c.dtype, device=v_c.device)
+            bm, bn, nw = _RDNA3_TILE_BM, _RDNA3_TILE_BN, _RDNA3_NUM_WARPS
+            _banded_attn_bwd_preprocess[(triton.cdiv(T, bm), B, H)](
                 out,
                 do_c,
                 delta,
                 out.stride(0),
                 out.stride(1),
                 out.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
                 T,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
+                BLOCK_M=bm,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
-            _banded_attn_bwd_dq_kernel[(triton.cdiv(T, block_m), B, H)](
+            _banded_attn_bwd_dq_kernel[(triton.cdiv(T, bm), B, H)](
                 q_c,
                 k_c,
                 v_c,
@@ -606,14 +901,25 @@ if HAS_TRITON:
                 k_c.stride(0),
                 k_c.stride(1),
                 k_c.stride(2),
+                v_c.stride(0),
+                v_c.stride(1),
+                v_c.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
+                dq.stride(0),
+                dq.stride(1),
+                dq.stride(2),
                 T,
                 ctx.window,
                 ctx.sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
-            _banded_attn_bwd_dkdv_kernel[(triton.cdiv(T, block_n), B, H)](
+            _banded_attn_bwd_dkdv_kernel[(triton.cdiv(T, bn), B, H)](
                 q_c,
                 k_c,
                 v_c,
@@ -628,12 +934,23 @@ if HAS_TRITON:
                 k_c.stride(0),
                 k_c.stride(1),
                 k_c.stride(2),
+                v_c.stride(0),
+                v_c.stride(1),
+                v_c.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
+                dk.stride(0),
+                dk.stride(1),
+                dk.stride(2),
                 T,
                 ctx.window,
                 ctx.sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
             return dq, dk, dv, None
 
@@ -702,6 +1019,7 @@ if HAS_TRITON:
         m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
         k_base = K + b_idx * stride_kb + h_idx * stride_kh
         v_base = V + b_idx * stride_vb + h_idx * stride_vh
 
@@ -714,7 +1032,7 @@ if HAS_TRITON:
                 mask=n_mask[:, None],
                 other=0.0,
             )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             valid = m_mask[:, None] & n_mask[None, :]
             qk = tl.where(valid, qk, float("-inf"))
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
@@ -759,6 +1077,15 @@ if HAS_TRITON:
         stride_kb,
         stride_kh,
         stride_kn,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_dob,
+        stride_doh,
+        stride_dom,
+        stride_dqb,
+        stride_dqh,
+        stride_dqm,
         Q_LEN,
         has_valid_q: tl.constexpr,
         sm_scale,
@@ -779,15 +1106,16 @@ if HAS_TRITON:
             zeros_dq = tl.zeros([BLOCK_M, HEAD_DIM], dtype=dQ.dtype.element_ty)
             tl.store(
                 dQ
-                + b_idx * stride_qb
-                + h_idx * stride_qh
-                + offs_m[:, None] * stride_qm
+                + b_idx * stride_dqb
+                + h_idx * stride_dqh
+                + offs_m[:, None] * stride_dqm
                 + offs_d[None, :],
                 zeros_dq,
                 mask=out_store_mask[:, None],
             )
             return
 
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
         m_mask = offs_m < valid_q
         q = tl.load(
             Q
@@ -800,9 +1128,9 @@ if HAS_TRITON:
         )
         do = tl.load(
             dO
-            + b_idx * stride_qb
-            + h_idx * stride_qh
-            + offs_m[:, None] * stride_qm
+            + b_idx * stride_dob
+            + h_idx * stride_doh
+            + offs_m[:, None] * stride_dom
             + offs_d[None, :],
             mask=m_mask[:, None],
             other=0.0,
@@ -825,25 +1153,25 @@ if HAS_TRITON:
             )
             v = tl.load(
                 V
-                + b_idx * stride_kb
-                + h_idx * stride_kh
-                + offs_n[:, None] * stride_kn
+                + b_idx * stride_vb
+                + h_idx * stride_vh
+                + offs_n[:, None] * stride_vn
                 + offs_d[None, :],
                 mask=n_mask[:, None],
                 other=0.0,
             )
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             valid = m_mask[:, None] & n_mask[None, :]
             p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
             dp = tl.dot(do, tl.trans(v)).to(tl.float32)
-            ds = p * (dp - delta[:, None]) * sm_scale
+            ds = p * (dp - delta[:, None]) * sm_scale_f32
             dq += tl.dot(ds.to(k.dtype), k).to(tl.float32)
         dq = tl.where(m_mask[:, None], dq, 0.0)
         tl.store(
             dQ
-            + b_idx * stride_qb
-            + h_idx * stride_qh
-            + offs_m[:, None] * stride_qm
+            + b_idx * stride_dqb
+            + h_idx * stride_dqh
+            + offs_m[:, None] * stride_dqm
             + offs_d[None, :],
             dq.to(dQ.dtype.element_ty),
             mask=out_store_mask[:, None],
@@ -867,6 +1195,15 @@ if HAS_TRITON:
         stride_kb,
         stride_kh,
         stride_kn,
+        stride_vb,
+        stride_vh,
+        stride_vn,
+        stride_dob,
+        stride_doh,
+        stride_dom,
+        stride_dkb,
+        stride_dkh,
+        stride_dkn,
         Q_LEN,
         K_LEN,
         has_valid_q: tl.constexpr,
@@ -889,24 +1226,25 @@ if HAS_TRITON:
             zeros_dv = tl.zeros([BLOCK_N, HEAD_DIM], dtype=dV.dtype.element_ty)
             tl.store(
                 dK
-                + b_idx * stride_kb
-                + h_idx * stride_kh
-                + offs_n[:, None] * stride_kn
+                + b_idx * stride_dkb
+                + h_idx * stride_dkh
+                + offs_n[:, None] * stride_dkn
                 + offs_d[None, :],
                 zeros_dk,
                 mask=out_store_mask[:, None],
             )
             tl.store(
                 dV
-                + b_idx * stride_kb
-                + h_idx * stride_kh
-                + offs_n[:, None] * stride_kn
+                + b_idx * stride_dkb
+                + h_idx * stride_dkh
+                + offs_n[:, None] * stride_dkn
                 + offs_d[None, :],
                 zeros_dv,
                 mask=out_store_mask[:, None],
             )
             return
 
+        sm_scale_f32 = tl.full([], sm_scale, dtype=tl.float32)
         n_mask = offs_n < valid_k
         k = tl.load(
             K
@@ -919,9 +1257,9 @@ if HAS_TRITON:
         )
         v = tl.load(
             V
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_vb
+            + h_idx * stride_vh
+            + offs_n[:, None] * stride_vn
             + offs_d[None, :],
             mask=n_mask[:, None],
             other=0.0,
@@ -943,39 +1281,39 @@ if HAS_TRITON:
             )
             do = tl.load(
                 dO
-                + b_idx * stride_qb
-                + h_idx * stride_qh
-                + offs_m[:, None] * stride_qm
+                + b_idx * stride_dob
+                + h_idx * stride_doh
+                + offs_m[:, None] * stride_dom
                 + offs_d[None, :],
                 mask=m_mask[:, None],
                 other=0.0,
             )
             lse = tl.load(Lse + bh_idx * Q_LEN + offs_m, mask=m_mask, other=0.0)
             delta = tl.load(Delta + bh_idx * Q_LEN + offs_m, mask=m_mask, other=0.0)
-            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            qk = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale_f32
             valid = m_mask[:, None] & n_mask[None, :]
             p = tl.where(valid, tl.exp(qk - lse[:, None]), 0.0)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do).to(tl.float32)
             dp = tl.dot(do, tl.trans(v)).to(tl.float32)
-            ds = p * (dp - delta[:, None]) * sm_scale
+            ds = p * (dp - delta[:, None]) * sm_scale_f32
             dk += tl.dot(tl.trans(ds.to(q.dtype)), q).to(tl.float32)
 
         dk = tl.where(n_mask[:, None], dk, 0.0)
         dv = tl.where(n_mask[:, None], dv, 0.0)
         tl.store(
             dK
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_dkb
+            + h_idx * stride_dkh
+            + offs_n[:, None] * stride_dkn
             + offs_d[None, :],
             dk.to(dK.dtype.element_ty),
             mask=out_store_mask[:, None],
         )
         tl.store(
             dV
-            + b_idx * stride_kb
-            + h_idx * stride_kh
-            + offs_n[:, None] * stride_kn
+            + b_idx * stride_dkb
+            + h_idx * stride_dkh
+            + offs_n[:, None] * stride_dkn
             + offs_d[None, :],
             dv.to(dV.dtype.element_ty),
             mask=out_store_mask[:, None],
@@ -991,7 +1329,9 @@ if HAS_TRITON:
             valid_k_lens: Tensor,
             valid_q_lens: Tensor | None,
         ) -> Tensor:
-            q_c, k_c, v_c = q.contiguous(), k.contiguous(), v.contiguous()
+            q_c = _ensure_unit_last_stride(q)
+            k_c = _ensure_unit_last_stride(k)
+            v_c = _ensure_unit_last_stride(v)
             B, H, Q_LEN, D = q_c.shape
             K_LEN = int(k_c.shape[2])
             vk = valid_k_lens.to(dtype=torch.int32, device=q_c.device).contiguous()
@@ -1001,11 +1341,11 @@ if HAS_TRITON:
                 if valid_q_lens is not None
                 else vk
             )
-            out = torch.empty_like(q_c)
+            out = torch.empty((B, H, Q_LEN, D), dtype=q_c.dtype, device=q_c.device)
             lse = torch.empty((B, H, Q_LEN), dtype=torch.float32, device=q_c.device)
             sm_scale = 1.0 / math.sqrt(float(D))
-            block_m, block_n = 64, 64
-            _varlen_attn_fwd_kernel[(triton.cdiv(Q_LEN, block_m), B, H)](
+            bm, bn, nw = _RDNA3_TILE_BM, _RDNA3_TILE_BN, _RDNA3_NUM_WARPS
+            _varlen_attn_fwd_kernel[(triton.cdiv(Q_LEN, bm), B, H)](
                 q_c,
                 k_c,
                 v_c,
@@ -1030,8 +1370,10 @@ if HAS_TRITON:
                 has_valid_q=has_vq,
                 sm_scale=sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
             ctx.save_for_backward(q_c, k_c, v_c, out, lse, vq, vk)
             ctx.has_vq = has_vq
@@ -1041,27 +1383,32 @@ if HAS_TRITON:
         @staticmethod
         def backward(ctx: Any, *grad_outputs: Tensor) -> tuple[Tensor, Tensor, Tensor, None, None]:
             (do,) = grad_outputs
-            do_c = do.contiguous()
+            do_c = _ensure_unit_last_stride(do)
             q_c, k_c, v_c, out, lse, vq, vk = ctx.saved_tensors
             B, H, Q_LEN, D = q_c.shape
             K_LEN = int(k_c.shape[2])
             delta = torch.empty((B, H, Q_LEN), dtype=torch.float32, device=q_c.device)
-            dq = torch.empty_like(q_c)
-            dk = torch.empty_like(k_c)
-            dv = torch.empty_like(v_c)
-            block_m, block_n = 64, 64
-            _banded_attn_bwd_preprocess[(triton.cdiv(Q_LEN, block_m), B, H)](
+            dq = torch.empty((B, H, Q_LEN, D), dtype=q_c.dtype, device=q_c.device)
+            dk = torch.empty((B, H, K_LEN, D), dtype=k_c.dtype, device=k_c.device)
+            dv = torch.empty((B, H, K_LEN, D), dtype=v_c.dtype, device=v_c.device)
+            bm, bn, nw = _RDNA3_TILE_BM, _RDNA3_TILE_BN, _RDNA3_NUM_WARPS
+            _banded_attn_bwd_preprocess[(triton.cdiv(Q_LEN, bm), B, H)](
                 out,
                 do_c,
                 delta,
                 out.stride(0),
                 out.stride(1),
                 out.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
                 Q_LEN,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
+                BLOCK_M=bm,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
-            _varlen_attn_bwd_dq_kernel[(triton.cdiv(Q_LEN, block_m), B, H)](
+            _varlen_attn_bwd_dq_kernel[(triton.cdiv(Q_LEN, bm), B, H)](
                 q_c,
                 k_c,
                 v_c,
@@ -1077,14 +1424,25 @@ if HAS_TRITON:
                 k_c.stride(0),
                 k_c.stride(1),
                 k_c.stride(2),
+                v_c.stride(0),
+                v_c.stride(1),
+                v_c.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
+                dq.stride(0),
+                dq.stride(1),
+                dq.stride(2),
                 Q_LEN,
                 has_valid_q=ctx.has_vq,
                 sm_scale=ctx.sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
-            _varlen_attn_bwd_dkdv_kernel[(triton.cdiv(K_LEN, block_n), B, H)](
+            _varlen_attn_bwd_dkdv_kernel[(triton.cdiv(K_LEN, bn), B, H)](
                 q_c,
                 k_c,
                 v_c,
@@ -1101,15 +1459,64 @@ if HAS_TRITON:
                 k_c.stride(0),
                 k_c.stride(1),
                 k_c.stride(2),
+                v_c.stride(0),
+                v_c.stride(1),
+                v_c.stride(2),
+                do_c.stride(0),
+                do_c.stride(1),
+                do_c.stride(2),
+                dk.stride(0),
+                dk.stride(1),
+                dk.stride(2),
                 Q_LEN,
                 K_LEN,
                 has_valid_q=ctx.has_vq,
                 sm_scale=ctx.sm_scale,
                 HEAD_DIM=D,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=bm,
+                BLOCK_N=bn,
+                num_warps=nw,
+                num_stages=_RDNA3_NUM_STAGES,
             )
             return dq, dk, dv, None, None
+
+
+def fused_qk_rmsnorm_rope(
+    x: Tensor,
+    weight: Tensor,
+    eps: float = 1e-6,
+    cos: Tensor | None = None,
+    sin: Tensor | None = None,
+) -> Tensor:
+    """Strided 4D `(B, H, L, Dh)` 单趟融合 QK-RMSNorm + 可选 1D-RoPE。"""
+    if (
+        HAS_TRITON
+        and x.is_cuda
+        and x.dim() == 4
+        and int(x.shape[0]) > 0
+        and int(x.shape[1]) > 0
+        and int(x.shape[2]) > 0
+        and int(x.shape[3]) in _TRITON_HEAD_DIMS
+        and int(x.shape[3]) % 2 == 0
+        and x.stride(-1) == 1
+        and (
+            cos is None
+            or (
+                sin is not None
+                and cos.dim() == 4
+                and int(cos.shape[0]) == 1
+                and int(cos.shape[2]) == int(x.shape[2])
+            )
+        )
+    ):
+        out: Tensor = _FusedStridedQKNormRoPEFn.apply(  # type: ignore[no-untyped-call]
+            x, weight, float(eps), cos, sin
+        )
+        return out
+    normed = fast_rmsnorm(x, weight, eps)
+    if cos is None or sin is None:
+        return normed
+    return apply_rope_cached(normed, cos, sin)
 
 
 def fast_rmsnorm(x: Tensor, weight: Tensor, eps: float = 1e-6) -> Tensor:

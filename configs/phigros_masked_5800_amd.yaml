@@ -2,7 +2,7 @@
 #
 # 双卷独立缓存：Volume-0 (train=259,795 + val=21,066，原地二进制升 CLEANING_VERSION=3)
 #             + Volume-1 (train=276,500，+2,800 精选谱面) = 536,295 活跃训练窗。
-# 以 B_eff = batch_size(16) * grad_accum_steps(2) = 32 计，1 epoch = ceil(536295 / 32) = 16,760 步；
+# 以 B_eff = batch_size(32) * grad_accum_steps(1) = 32 计，1 epoch = ceil(536295 / 32) = 16,760 步；
 # max_steps=134,100 对应 8 个 epoch（严格从 Ep 12 best.pt step=102,324 热启动）。
 run:
   experiment: phigros_masked_5800_warmstart
@@ -15,8 +15,8 @@ run:
   keep_best: 1
   e2e_every: 0
   e2e_dir: tests/e2e-val
-  # 8h 实例在 7.5h 主动完成当前步、刷盘日志与完整断点后安全退出（exit 0）
-  max_wall_hours: 7.5
+  # 48h 长期实例在 44h 主动完成当前步、刷盘日志与完整断点后安全退出（exit 0）
+  max_wall_hours: 44.0
   init_from: runs/phigros_masked_3k_20ep/20261213-remask-ep7/checkpoints/best.pt
 
 data:
@@ -67,6 +67,7 @@ model:
   global_period: 4
   k_max: 128
   dropout: 0.1
+  attn_dropout: 0.0
   head: factorized
   global_mode: axial
   track_dropout: 0.4
@@ -94,16 +95,16 @@ optim:
   min_lr_ratio: 0.1
   loss_reduction: measure
   decouple_norm_wd: true
-  batch_size: 16
-  grad_accum_steps: 2
+  batch_size: 32
+  grad_accum_steps: 1
   grad_clip_norm: 10.0
   train_head_only: false
   max_steps: 134100
-  val_every: 8400
+  val_every: 1000
   val_windows: 512
   val_batch: 16
   cell_entropy_weight: 0.0
-  vram_hygiene_gib: 4.0
+  vram_hygiene_gib: 38.0
   max_vram_fraction: null
   precision: bf16-mixed
   seed: 0

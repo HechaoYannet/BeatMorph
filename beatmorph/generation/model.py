@@ -49,9 +49,9 @@ from beatmorph.generation.batch import (
     SparseFieldTargets,
 )
 from beatmorph.generation.kernels import (
-    apply_rope_cached,
     banded_sliding_window_sdpa,
     fast_rmsnorm,
+    fused_qk_rmsnorm_rope,
     precompute_rope_cos_sin,
     varlen_prefix_padded_sdpa,
 )
@@ -85,7 +85,7 @@ _ADA_GATE_INIT: float = 0.2
 #: 大张量激活检查点阈值（B*K*T 超过它时在训练期分段重算，防止大 K/长窗溢出显存）
 _CHECKPOINT_TOKEN_THRESHOLD: int = 4096
 #: 大显存 GPU（>= 24 GiB，如 AMD W7900D 48 GiB）放宽激活重算阈值，避免常规批双倍前向开销
-_LARGE_VRAM_CHECKPOINT_THRESHOLD: int = 131072
+_LARGE_VRAM_CHECKPOINT_THRESHOLD: int = 196608
 _LARGE_VRAM_MIN_BYTES: int = 24 * (1024**3)
 _DEVICE_CKPT_THRESHOLD_CACHE: dict[int, int] = {}
 #: 稀疏事件先验偏置（per 1/48 拍基本格 softplus(-4.0) ≈ 0.018，避免 step-1 虚高积分阶梯）
@@ -251,6 +251,7 @@ class ModelConfig:
     global_period: int = 4
     k_max: int = DEFAULT_K_MAX
     dropout: float = 0.0
+    attn_dropout: float | None = None
     head: HeadMode = "factorized"
     audio_dim: int = MERT_DEFAULT_FEAT_DIM
     extended_dim: int = 0
@@ -288,6 +289,8 @@ class ModelConfig:
             raise ValueError("n_layers 必须 >= 1")
         if self.window < 0 or self.global_period < 1:
             raise ValueError("window >= 0 且 global_period >= 1")
+        if self.attn_dropout is not None and not 0.0 <= float(self.attn_dropout) < 1.0:
+            raise ValueError(f"attn_dropout 必须落在 [0, 1) 或为 None，得到 {self.attn_dropout}")
         if self.global_mode not in {"axial", "joint"}:
             raise ValueError(f"global_mode 必须是 'axial' 或 'joint'，得到 {self.global_mode!r}")
         if not 0.0 <= float(self.track_dropout) < 1.0:
@@ -423,13 +426,20 @@ class _QKNormAttention(nn.Module):
         q = self.q_proj(query).view(batch_size, q_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(key).view(batch_size, k_len, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(value).view(batch_size, k_len, self.n_heads, self.head_dim).transpose(1, 2)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        if self.use_rope:
-            if rope_cos_sin is not None and k_len == q_len:
-                q = apply_rope_cached(q, rope_cos_sin[0], rope_cos_sin[1])
-                k = apply_rope_cached(k, rope_cos_sin[0], rope_cos_sin[1])
-            elif q_pos is not None:
+        if not self.use_rope:
+            q = fused_qk_rmsnorm_rope(q, self.q_norm.weight, self.q_norm.eps)
+            k = fused_qk_rmsnorm_rope(k, self.k_norm.weight, self.k_norm.eps)
+        elif rope_cos_sin is not None and k_len == q_len:
+            q = fused_qk_rmsnorm_rope(
+                q, self.q_norm.weight, self.q_norm.eps, rope_cos_sin[0], rope_cos_sin[1]
+            )
+            k = fused_qk_rmsnorm_rope(
+                k, self.k_norm.weight, self.k_norm.eps, rope_cos_sin[0], rope_cos_sin[1]
+            )
+        else:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            if q_pos is not None:
                 q = _apply_rope_tensor(q, q_pos, max_period=self.max_period)
                 pos_k = q_pos if k_pos is None else k_pos
                 k = _apply_rope_tensor(k, pos_k, max_period=self.max_period)
@@ -521,13 +531,14 @@ class DecoderLayer(nn.Module):
         self.global_mode: GlobalMode = config.global_mode
         d_model = config.d_model
         use_rope = kind == "local" or config.global_mode == "axial"
+        attn_drop = config.dropout if config.attn_dropout is None else float(config.attn_dropout)
 
         # 自注意力（τ 轴或联合轴）
         self.ada = AdaNorm(d_model, d_model)
         self.self_attn = _QKNormAttention(
             d_model,
             config.n_heads,
-            dropout=config.dropout,
+            dropout=attn_drop,
             use_rope=use_rope,
             max_period=config.position_max_period,
         )
@@ -542,7 +553,7 @@ class DecoderLayer(nn.Module):
             self.cross_line_attn = _QKNormAttention(
                 d_model,
                 config.n_heads,
-                dropout=config.dropout,
+                dropout=attn_drop,
                 use_rope=False,
                 max_period=config.position_max_period,
             )
@@ -553,7 +564,7 @@ class DecoderLayer(nn.Module):
         self.cross_audio = _QKNormAttention(
             d_model,
             config.n_heads,
-            dropout=config.dropout,
+            dropout=attn_drop,
             use_rope=False,
             max_period=config.position_max_period,
         )
@@ -567,7 +578,7 @@ class DecoderLayer(nn.Module):
         self.cross_tracks = _QKNormAttention(
             d_model,
             config.n_heads,
-            dropout=config.dropout,
+            dropout=attn_drop,
             use_rope=False,
             max_period=config.position_max_period,
         )
@@ -682,6 +693,64 @@ class DecoderLayer(nn.Module):
             tracks_q_lens=tracks_q_lens,
             prefix_line_mask=prefix_line_mask,
         )
+
+    def forward_local(
+        self,
+        tokens: Tensor,
+        cond_k: Tensor,
+        audio: Tensor,
+        own_tracks: Tensor,
+        *,
+        attn_mask: Tensor | None = None,
+        tau_positions: Tensor | None = None,
+        rope_cos_sin: tuple[Tensor, Tensor] | None = None,
+        band_window: int | None = None,
+        audio_k_lens: Tensor | None = None,
+    ) -> Tensor:
+        """局部层折叠前向：`cross_audio` 在 `(B, K*T, d)` 上共享 `(B, Ta, d)` 投影以消除 K× 冗余。"""
+        batch_size, n_lines, t_bins, d_model = tokens.shape
+        flat_in = tokens.reshape(batch_size * n_lines, t_bins, d_model)
+        prepared, gate_self = self.ada(flat_in, cond_k)
+        attended, _ = self.self_attn(
+            prepared,
+            prepared,
+            prepared,
+            attn_mask=attn_mask,
+            need_weights=False,
+            q_pos=tau_positions,
+            k_pos=tau_positions,
+            rope_cos_sin=rope_cos_sin,
+            band_window=band_window,
+        )
+        t_flat = flat_in + gate_self * self.norm_self(attended)
+        q_aud = self.pre_audio(t_flat).reshape(batch_size, n_lines * t_bins, d_model)
+        from_audio, _ = self.cross_audio(
+            q_aud,
+            audio,
+            audio,
+            valid_k_lens=audio_k_lens,
+            use_triton_varlen=True,
+            need_weights=False,
+        )
+        t_flat = t_flat + torch.tanh(self.audio_gate).to(dtype=t_flat.dtype) * self.norm_audio(
+            from_audio.reshape(batch_size * n_lines, t_bins, d_model)
+        )
+        q_trk = self.pre_tracks(t_flat)
+        from_tracks, _ = self.cross_tracks(
+            q_trk,
+            own_tracks,
+            own_tracks,
+            need_weights=False,
+        )
+        t_flat = t_flat + torch.tanh(self.tracks_gate).to(dtype=t_flat.dtype) * self.norm_tracks(
+            from_tracks
+        )
+        ffn_in, ffn_gate = self.ada_ffn(t_flat, cond_k)
+        ffn_out: Tensor = self.norm_ffn(self.ffn(ffn_in))
+        updated: Tensor = (t_flat + ffn_gate * ffn_out).reshape(
+            batch_size, n_lines, t_bins, d_model
+        )
+        return updated
 
     def forward_axial(
         self,
@@ -950,29 +1019,37 @@ class FieldTokenEmbedding(nn.Module):
             batch_size = int(counts.shape[0])
             counts_tok = counts.sum(dim=(3, 4, 5))
         eff_tok_occ = torch.ones_like(tok_occ) if self.blind else tok_occ
-        vis_active = (
-            torch.zeros_like(eff_tok_occ) if self.blind else (counts_tok > 0) & (~eff_tok_occ)
+        use_pre_vis = (
+            not self.blind and sparse_targets is not None and sparse_targets.vis_bkt is not None
         )
-        b_v, k_v, t_v = torch.nonzero(vis_active, as_tuple=True)
+        if use_pre_vis:
+            assert sparse_targets is not None
+            assert sparse_targets.vis_bkt is not None
+            vis_bkt = sparse_targets.vis_bkt
+            b_v, k_v, t_v = vis_bkt[:, 0], vis_bkt[:, 1], vis_bkt[:, 2]
+        else:
+            vis_active = (
+                torch.zeros_like(eff_tok_occ) if self.blind else (counts_tok > 0) & (~eff_tok_occ)
+            )
+            b_v, k_v, t_v = torch.nonzero(vis_active, as_tuple=True)
         n_vis = int(b_v.numel())
         if n_vis > 0:
-            if sparse_targets is not None:
+            if use_pre_vis:
+                assert sparse_targets is not None
+                assert sparse_targets.vis_coo_slot is not None
+                assert sparse_targets.vis_coo_cell is not None
+                assert sparse_targets.vis_coo_val is not None
                 vis_cells = torch.zeros((n_vis, self.cells), dtype=torch.float32, device=device)
-                if int(sparse_targets.event_cell.numel()) > 0:
-                    vis_slot = torch.full(
-                        (batch_size, n_lines, t_bins), -1, dtype=torch.long, device=device
-                    )
-                    vis_slot[b_v, k_v, t_v] = torch.arange(n_vis, dtype=torch.long, device=device)
-                    eb = sparse_targets.event_bkt[:, 0].long()
-                    ek = sparse_targets.event_bkt[:, 1].long()
-                    et = sparse_targets.event_bkt[:, 2].long()
-                    slots = vis_slot[eb, ek, et]
-                    keep = slots >= 0
+                if int(sparse_targets.vis_coo_slot.shape[0]) > 0:
                     vis_cells.index_put_(
-                        (slots[keep], sparse_targets.event_cell[keep].long()),
-                        sparse_targets.event_val[keep].float(),
+                        (sparse_targets.vis_coo_slot, sparse_targets.vis_coo_cell),
+                        sparse_targets.vis_coo_val,
                         accumulate=True,
                     )
+            elif sparse_targets is not None:
+                vis_cells = self._scatter_sparse_token_cells(
+                    sparse_targets, b_v, k_v, t_v, (batch_size, n_lines, t_bins), device
+                )
             else:
                 assert counts is not None
                 vis_cells = counts[b_v, k_v, t_v].reshape(-1, self.cells).to(dtype=torch.float32)
@@ -1011,6 +1088,33 @@ class FieldTokenEmbedding(nn.Module):
         )
         normed: Tensor = self.norm(tokens)
         return normed, counts_tok
+
+    def _scatter_sparse_token_cells(
+        self,
+        sparse_targets: SparseFieldTargets,
+        b_idx: Tensor,
+        k_idx: Tensor,
+        t_idx: Tensor,
+        tok_shape: tuple[int, int, int],
+        device: torch.device,
+    ) -> Tensor:
+        """从无预拼 COO 的 SparseFieldTargets 在设备上提取活跃 token 稠密计数行。"""
+        n_tok = int(b_idx.numel())
+        cells_act = torch.zeros((n_tok, self.cells), dtype=torch.float32, device=device)
+        if int(sparse_targets.event_cell.numel()) > 0:
+            lut = torch.full(tok_shape, -1, dtype=torch.long, device=device)
+            lut[b_idx, k_idx, t_idx] = torch.arange(n_tok, dtype=torch.long, device=device)
+            eb = sparse_targets.event_bkt[:, 0].long()
+            ek = sparse_targets.event_bkt[:, 1].long()
+            et = sparse_targets.event_bkt[:, 2].long()
+            slots = lut[eb, ek, et]
+            keep = slots >= 0
+            cells_act.index_put_(
+                (slots[keep], sparse_targets.event_cell[keep].long()),
+                sparse_targets.event_val[keep].float(),
+                accumulate=True,
+            )
+        return cells_act
 
     def forward(
         self,
@@ -1826,7 +1930,6 @@ class MaskedFieldModel(nn.Module):
             if batch.audio_lengths is None
             else batch.audio_lengths.to(device=tokens.device, dtype=torch.int32)
         )
-        audio_k_lens_k = None if audio_k_lens is None else audio_k_lens.repeat_interleave(n_lines)
         tau_pos = torch.arange(t_bins, dtype=torch.float32, device=tokens.device)
         rope_cos_sin = precompute_rope_cos_sin(
             tau_pos,
@@ -1836,7 +1939,6 @@ class MaskedFieldModel(nn.Module):
             device=tokens.device,
         )
         cond_k = cond.repeat_interleave(n_lines, dim=0)
-        audio_k = audio.repeat_interleave(n_lines, dim=0)
         use_ckpt = (
             self.training
             and torch.is_grad_enabled()
@@ -1853,19 +1955,17 @@ class MaskedFieldModel(nn.Module):
                     _mod: DecoderLayer = module,
                     _attn_mask: Tensor | None = attn_mask,
                 ) -> Tensor:
-                    flat_in = tok.reshape(batch_size * n_lines, t_bins, d_model)
-                    out: Tensor = _mod(
-                        flat_in,
+                    return _mod.forward_local(
+                        tok,
                         cond_k,
-                        audio_k,
+                        audio,
                         own_tracks,
                         attn_mask=_attn_mask,
                         tau_positions=tau_pos,
                         rope_cos_sin=rope_cos_sin,
                         band_window=int(self.config.window),
-                        audio_k_lens=audio_k_lens_k,
+                        audio_k_lens=audio_k_lens,
                     )
-                    return out.reshape(batch_size, n_lines, t_bins, d_model)
 
                 tokens = (
                     _activation_checkpoint(_run_local, tokens, use_reentrant=False)
@@ -2137,7 +2237,14 @@ class MaskedFieldModel(nn.Module):
     ) -> Tensor:
         """仅对含监督事件的 `(b, k, t)` 活性 token 计算空间头 `-sum n log p(x,s,c|h)`。"""
         batch_size, n_lines, t_bins = int(h.shape[0]), int(h.shape[1]), int(h.shape[2])
-        b_i, k_i, t_i = torch.nonzero(sup_counts_tok > 0, as_tuple=True)
+        use_pre_sup = sparse_targets is not None and sparse_targets.sup_bkt is not None
+        if use_pre_sup:
+            assert sparse_targets is not None
+            assert sparse_targets.sup_bkt is not None
+            sup_bkt = sparse_targets.sup_bkt
+            b_i, k_i, t_i = sup_bkt[:, 0], sup_bkt[:, 1], sup_bkt[:, 2]
+        else:
+            b_i, k_i, t_i = torch.nonzero(sup_counts_tok > 0, as_tuple=True)
         cell_event_per_line = torch.zeros(
             (batch_size, n_lines), dtype=torch.float32, device=h.device
         )
@@ -2168,25 +2275,24 @@ class MaskedFieldModel(nn.Module):
             style_log_odds=slo_act,
         ).reshape(n_active, self.head.cells)
         log_p_act = F.log_softmax(logits_act, dim=-1)
-        if sparse_targets is not None:
+        if use_pre_sup:
+            assert sparse_targets is not None
+            assert sparse_targets.sup_coo_slot is not None
+            assert sparse_targets.sup_coo_cell is not None
+            assert sparse_targets.sup_coo_val is not None
             counts_act = torch.zeros(
                 (n_active, self.head.cells), dtype=torch.float32, device=h.device
             )
-            if int(sparse_targets.event_cell.numel()) > 0:
-                act_slot = torch.full(
-                    (batch_size, n_lines, t_bins), -1, dtype=torch.long, device=h.device
-                )
-                act_slot[b_i, k_i, t_i] = torch.arange(n_active, dtype=torch.long, device=h.device)
-                eb = sparse_targets.event_bkt[:, 0].long()
-                ek = sparse_targets.event_bkt[:, 1].long()
-                et = sparse_targets.event_bkt[:, 2].long()
-                slots = act_slot[eb, ek, et]
-                keep = slots >= 0
+            if int(sparse_targets.sup_coo_slot.shape[0]) > 0:
                 counts_act.index_put_(
-                    (slots[keep], sparse_targets.event_cell[keep].long()),
-                    sparse_targets.event_val[keep].float(),
+                    (sparse_targets.sup_coo_slot, sparse_targets.sup_coo_cell),
+                    sparse_targets.sup_coo_val,
                     accumulate=True,
                 )
+        elif sparse_targets is not None:
+            counts_act = self.embedding._scatter_sparse_token_cells(
+                sparse_targets, b_i, k_i, t_i, (batch_size, n_lines, t_bins), h.device
+            )
         else:
             assert counts is not None
             counts_act = (

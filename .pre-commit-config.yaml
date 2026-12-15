@@ -16,10 +16,12 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
         args: ["--maxkb=1024"]           # 阻止大文件入库（模型/音频走 LFS/外部存储）
+        # prpr::core::resource::ResourcePack::from_path 启动时无条件加载 ending.ogg (1055.6 KB)
+        exclude: ^plugins/phira-preview/engine/assets/ending\.ogg$
       - id: end-of-file-fixer
-        exclude: \.osu$|\.sm$|\.ma2$     # 谱面文件保留原始尾行
+        exclude: \.osu$|\.sm$|\.ma2$|\.patch$|^plugins/phira-preview/engine/vendor/     # 谱面/补丁/vendored 上游文件保留原始尾行
       - id: trailing-whitespace
-        exclude: \.osu$|\.sm$|\.ma2$
+        exclude: \.osu$|\.sm$|\.ma2$|\.patch$|^plugins/phira-preview/engine/vendor/
       - id: mixed-line-ending
         args: ["--fix=lf"]
       - id: detect-private-key            # 防密钥泄露

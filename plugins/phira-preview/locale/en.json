@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Phira chart preview",
+    "description": "Debug BeatMorph RPEJSON charts and packaged PEZ charts in DSH with Phira's prpr renderer: play, scrub, click a note or judge line to inspect its data and JSON, and copy the current frame with its selection highlight as a screenshot. Open it from the “Phira chart preview” button below the composer."
+  }
+}

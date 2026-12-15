@@ -1,0 +1,3 @@
+- insert:
+    - id: phira-preview
+      name: '@local/phira-preview'

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Phira 谱面预览",
+    "description": "用 Phira 的 prpr 渲染器在 DSH 中调试 BeatMorph 的 RPEJSON 谱面与打包好的 PEZ 谱面包：播放、拖动进度、点击音符或判定线查看元素与对应 JSON，还可以把当前画面（含选中高亮）截图复制到剪贴板。入口：输入框下方的「Phira 谱面预览」。"
+  }
+}

@@ -1,0 +1,248 @@
+--- a/prpr/src/bin.rs
++++ b/prpr/src/bin.rs
+@@ -332,6 +332,7 @@
+         };
+         let hitsound = HitSound::default_from_kind(&kind);
+         Ok(Self {
++            source_index: 0,
+             object,
+             kind,
+             hitsound,
+--- a/prpr/src/core.rs
++++ b/prpr/src/core.rs
+@@ -20,6 +20,66 @@
+ pub type Point = nalgebra::Point2<f32>;
+ pub type Vector = nalgebra::Vector2<f32>;
+ pub type Matrix = nalgebra::Matrix3<f32>;
++
++/// A screen-space hit region recorded while prpr draws one frame.
++///
++/// Coordinates use macroquad's normalised device space ([-1, 1], y down).
++/// Headless preview tools can use these boxes to map a click back to the
++/// judge line or note that prpr actually drew at that moment.
++#[derive(Clone, Debug, serde::Serialize)]
++pub struct PickBox {
++    /// 0 = judge line, 1 = note.
++    pub kind: u8,
++    pub line: usize,
++    pub note: Option<usize>,
++    pub x0: f32,
++    pub y0: f32,
++    pub x1: f32,
++    pub y1: f32,
++}
++
++thread_local! {
++    pub static PICK_BOXES: RefCell<Vec<PickBox>> = const { RefCell::new(Vec::new()) };
++    pub static PICK_NOTE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
++    pub static PICK_LINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++pub fn clear_pick_boxes() {
++    PICK_BOXES.with(|it| it.borrow_mut().clear());
++    PICK_NOTE.with(|it| it.set(None));
++}
++
++pub fn set_pick_line(line: usize) {
++    PICK_LINE.with(|it| it.set(line));
++}
++
++pub fn push_line_pick_box(line: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
++    PICK_BOXES.with(|it| {
++        it.borrow_mut().push(PickBox {
++            kind: 0,
++            line,
++            note: None,
++            x0,
++            y0,
++            x1,
++            y1,
++        })
++    });
++}
++
++pub fn push_note_pick_box(line: usize, note: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
++    PICK_BOXES.with(|it| {
++        it.borrow_mut().push(PickBox {
++            kind: 1,
++            line,
++            note: Some(note),
++            x0,
++            y0,
++            x1,
++            y1,
++        })
++    });
++}
+ 
+ mod anim;
+ pub use anim::{Anim, AnimFloat, AnimVector, Keyframe};
+--- a/prpr/src/core/chart.rs
++++ b/prpr/src/core/chart.rs
+@@ -185,6 +185,7 @@
+ 
+             let mut guard = self.bpm_list.borrow_mut();
+             for id in &self.order {
++                crate::core::set_pick_line(*id);
+                 self.lines[*id].render(ui, res, &self.lines, &mut guard, &self.settings, *id);
+             }
+             drop(guard);
+--- a/prpr/src/core/line.rs
++++ b/prpr/src/core/line.rs
+@@ -243,6 +243,28 @@
+                 });
+             }
+             res.with_model(self.object.now_scale(Vector::default()), |res| {
++                if alpha > 0.01 {
++                    let len = if settings.line_reference_y_axis {
++                        res.info.line_length * settings.line_length_scale / res.aspect_ratio
++                    } else {
++                        res.info.line_length * settings.line_length_scale
++                    };
++                    let pad = if settings.line_reference_y_axis {
++                        0.030 / res.aspect_ratio
++                    } else {
++                        0.025
++                    };
++                    let m = res.model_stack.last().unwrap();
++                    let a = m.transform_point(&Point::new(-len, 0.));
++                    let b = m.transform_point(&Point::new(len, 0.));
++                    crate::core::push_line_pick_box(
++                        id,
++                        a.x.min(b.x) - pad,
++                        a.y.min(b.y) - pad,
++                        a.x.max(b.x) + pad,
++                        a.y.max(b.y) + pad,
++                    );
++                }
+                 res.apply_model(|res| match &self.kind {
+                     JudgeLineKind::Normal => {
+                         let mut color = color.unwrap_or(res.judge_line_color);
+--- a/prpr/src/core/note.rs
++++ b/prpr/src/core/note.rs
+@@ -30,6 +30,10 @@
+ }
+ 
+ pub struct Note {
++    /// Index of this note in the source chart JSON (`notes[source_index]`).
++    /// `JudgeLineCache::new` reorders `JudgeLine::notes` for rendering, so
++    /// this separate index is needed to map a clicked note back to its JSON.
++    pub source_index: usize,
+     pub object: Object,
+     pub kind: NoteKind,
+     pub hitsound: HitSound,
+@@ -87,6 +91,13 @@
+         || p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) < -1.
+     {
+         return;
++    }
++    if let Some((line, note)) = crate::core::PICK_NOTE.with(|it| it.get()) {
++        let x0 = p[0].x.min(p[1].x).min(p[2].x).min(p[3].x);
++        let x1 = p[0].x.max(p[1].x).max(p[2].x).max(p[3].x);
++        let y0 = p[0].y.min(p[1].y).min(p[2].y).min(p[3].y);
++        let y1 = p[0].y.max(p[1].y).max(p[2].y).max(p[3].y);
++        crate::core::push_note_pick_box(line, note, x0, y0, x1, y1);
+     }
+     let Rect { x: sx, y: sy, w: sw, h: sh } = params.source.unwrap_or(Rect { x: 0., y: 0., w: 1., h: 1. });
+ 
+@@ -263,6 +274,8 @@
+                 draw_center(res, tex, order, scale, color);
+             });
+         };
++        let line = crate::core::PICK_LINE.with(|it| it.get());
++        crate::core::PICK_NOTE.with(|it| it.set(Some((line, self.source_index))));
+         match self.kind {
+             NoteKind::Click => {
+                 draw(res, *style.click);
+@@ -363,6 +376,7 @@
+                 draw(res, *style.drag);
+             }
+         }
++        crate::core::PICK_NOTE.with(|it| it.set(None));
+     }
+ }
+ 
+--- a/prpr/src/parse/pec.rs
++++ b/prpr/src/parse/pec.rs
+@@ -260,6 +260,7 @@
+                     };
+                     let hitsound = HitSound::default_from_kind(&kind);
+                     line.notes.push(Note {
++                        source_index: line.notes.len(),
+                         object: Object {
+                             translation: AnimVector(AnimFloat::fixed(position_x), AnimFloat::default()),
+                             ..Default::default()
+--- a/prpr/src/parse/pgr.rs
++++ b/prpr/src/parse/pgr.rs
+@@ -203,6 +203,7 @@
+             };
+             let hitsound = HitSound::default_from_kind(&kind);
+             Ok(Note {
++                source_index: 0,
+                 object: Object {
+                     translation: AnimVector(AnimFloat::fixed(pgr.position_x * (2. * 9. / 160.)), AnimFloat::default()),
+                     ..Default::default()
+--- a/prpr/src/parse/rpe.rs
++++ b/prpr/src/parse/rpe.rs
+@@ -531,7 +531,7 @@
+     hitsounds: &mut HitSoundMap,
+ ) -> Result<Vec<Note>> {
+     let mut notes = Vec::new();
+-    for note in rpe {
++    for (source_index, note) in rpe.into_iter().enumerate() {
+         let time = r.time(&note.start_time);
+         height.set_time(time);
+         let note_height = height.now();
+@@ -574,6 +574,7 @@
+             None => HitSound::default_from_kind(&kind),
+         };
+         notes.push(Note {
++            source_index,
+             object: Object {
+                 alpha: if note.visible_time >= time {
+                     if note.alpha >= 255 {
+--- a/prpr/src/scene/game.rs
++++ b/prpr/src/scene/game.rs
+@@ -118,6 +118,9 @@
+     next_scene: Option<NextScene>,
+ 
+     pub mode: GameMode,
++    /// When set, `render` draws the chart without score, combo, pause or
++    /// other player HUD elements. Used by external headless preview tools.
++    pub preview_mode: bool,
+     pub res: Resource,
+     pub chart: Chart,
+     pub judge: Judge,
+@@ -310,6 +313,7 @@
+             next_scene: None,
+ 
+             mode,
++            preview_mode: false,
+             res,
+             chart,
+             judge,
+@@ -1195,14 +1199,16 @@
+                 .or_else(|| res.camera.render_pass()),
+         );
+ 
+-        self.bad_notes.retain(|dummy| dummy.render(res));
+-        let t = tm.real_time();
+-        let dt = (t - std::mem::replace(&mut self.last_update_time, t)) as f32;
+-        if res.config.particle {
+-            res.emitter.draw(dt);
+-        }
+-        self.ui(ui, tm)?;
+-        self.overlay_ui(ui, tm)?;
++        if !self.preview_mode {
++            self.bad_notes.retain(|dummy| dummy.render(res));
++            let t = tm.real_time();
++            let dt = (t - std::mem::replace(&mut self.last_update_time, t)) as f32;
++            if res.config.particle {
++                res.emitter.draw(dt);
++            }
++            self.ui(ui, tm)?;
++            self.overlay_ui(ui, tm)?;
++        }
+ 
+         if self.mode == GameMode::TweakOffset {
+             push_camera_state();

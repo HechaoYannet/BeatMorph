@@ -36,6 +36,10 @@
 *.tar    binary
 *.gz     binary
 *.7z     binary
+*.ttf    binary
+*.ogg    binary
+*.wav    binary
+*.exe    binary
 
 # ── Git LFS：模型权重与数据走 LFS ──
 # 已启用 git lfs install。大文件二进制经 LFS 存储（免费配额 1GB 存储/1GB 月带宽，
@@ -56,3 +60,4 @@
 # 将数据/权重目录排除出语言统计
 data/** linguist-vendored
 models/** linguist-vendored
+plugins/phira-preview/engine/vendor/** linguist-vendored

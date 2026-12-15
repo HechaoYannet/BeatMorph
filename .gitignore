@@ -171,3 +171,11 @@ scripts/local_*
 # ── 运行时与测试临时目录 ──
 .tensorboard-info/
 pytest-of-*/
+
+# ── DSH 插件（plugins/phira-preview）──
+# 放行插件自有 JS 模块与 prpr 启动必需的音频资源（覆盖上方 Python lib/ 与全局 *.wav/*.ogg）
+!plugins/phira-preview/lib/
+!plugins/phira-preview/lib/**
+!plugins/phira-preview/engine/assets/
+!plugins/phira-preview/engine/assets/**/*.wav
+!plugins/phira-preview/engine/assets/**/*.ogg

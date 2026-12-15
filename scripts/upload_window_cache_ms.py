@@ -84,11 +84,21 @@ def resolve_modelscope_exe(explicit: Path | None = None) -> str:
 
 
 def _clean_env() -> dict[str, str]:
-    """生成不含 PYTHONPATH 的干净环境，并禁用 `urllib3` 对非可寻址 PUT 流的中途重传死锁。"""
+    """生成不含 PYTHONPATH/代理环境变量的直连环境，并禁用 `urllib3` 对非可寻址 PUT 流的中途重传死锁。"""
     env = dict(os.environ)
     for key in list(env):
-        if key.upper() in {"PYTHONPATH", "PYTHONHOME"}:
+        if key.upper() in {
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        }:
             env.pop(key, None)
+    # 屏蔽 Windows 系统注册表代理，让国内 modelscope.cn / lfs.modelscope.cn 直连（避免高并发打满本地代理）
+    env["NO_PROXY"] = "*"
+    env["no_proxy"] = "*"
     # modelscope_hub._upload._CountedReadStream 不支持 seek() 回到字节 0；
     # 关闭 urllib3 内层重试后，外层 UPLOAD_BLOB_MAX_RETRIES 会重新 open(data, "rb") 从头安全重传。
     env["MODELSCOPE_API_MAX_RETRIES"] = "0"

@@ -468,6 +468,32 @@ def make_step_fn(
     return step
 
 
+def _ensure_posix_nofile_limit(target_soft: int = 131072) -> tuple[int, int] | None:
+    """POSIX 容器下把 RLIMIT_NOFILE 软上限抬至 min(hard, target_soft)，防 DataLoader FD 耗尽。"""
+    if os.name != "posix":
+        return None
+    import importlib
+
+    try:
+        resource = importlib.import_module("resource")
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        rlim_inf = int(getattr(resource, "RLIM_INFINITY", -1))
+        desired = int(target_soft) if int(hard) == rlim_inf else min(int(hard), int(target_soft))
+        if desired > int(soft):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, int(hard)))
+            logger.info(
+                "已提升进程 RLIMIT_NOFILE 软上限：%d -> %d（硬上限 %d）",
+                int(soft),
+                desired,
+                int(hard),
+            )
+            return desired, int(hard)
+        return int(soft), int(hard)
+    except (ImportError, OSError, ValueError) as exc:
+        logger.warning("无法调整 RLIMIT_NOFILE（忽略）：%s", exc)
+        return None
+
+
 def _release_cuda() -> None:
     """把已释放的显存还给驱动（门禁装配的显存卫生，见 :func:`build_gate_inputs`）。
 
@@ -1554,6 +1580,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     report = TrainReport(
         steps=0, first_loss=float("nan"), last_loss=float("nan"), best_loss=float("nan")
     )
+    _ensure_posix_nofile_limit()
     report.data_source = source.describe()
     first_batch = source.batch(masked=True)
     target_device = torch.device(device)
@@ -2342,7 +2369,7 @@ class ManifestBatchSource:
                 num_workers=workers,
                 persistent_workers=True,
                 prefetch_factor=2,
-                pin_memory=torch.cuda.is_available(),
+                pin_memory=False,
                 in_order=self._ab_force_in_order,
             )
             # 生成器被提前关闭时由 GC 回收 loader（DataLoader.__del__ 会收掉 worker 进程）；
@@ -2991,10 +3018,10 @@ class ManifestValSource:
         """
         chunks = self._slots()
         workers = max(0, int(self.cfg.data.workers))
-        if workers == 0:
+        dataset = self._ensure()
+        if workers == 0 or getattr(dataset, "_window_cache", None) is not None:
             from beatmorph.data.dataset import collate_field_batch
 
-            dataset = self._ensure()
             for chunk in chunks:
                 yield collate_field_batch([dataset[index] for index in chunk])
             return
@@ -3028,7 +3055,7 @@ class ManifestValSource:
             collate_fn=partial(_collate_with_slot, collate_field_batch),
             num_workers=workers,
             prefetch_factor=2,
-            pin_memory=torch.cuda.is_available(),
+            pin_memory=False,
             in_order=ManifestBatchSource._ab_force_in_order,
         )
         buffer: dict[int, FieldBatch] = {}

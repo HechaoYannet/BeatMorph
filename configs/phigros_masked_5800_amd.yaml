@@ -9,7 +9,7 @@ run:
   purpose: train
   backend: torch
   runs_dir: runs
-  save_every: 4200
+  save_every: 2000
   log_every: 50
   keep_last: 3
   keep_best: 1

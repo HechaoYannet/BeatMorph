@@ -552,3 +552,20 @@ def test_val_improvements_write_best_only_when_they_improve(tmp_path: Path) -> N
         train_loop_mod._save_best = original_save_best  # type: ignore[assignment]
         train_loop_mod.evaluate_val = original_evaluate  # type: ignore[assignment]
     assert steps == [1], f"只有第一次 val 是最优，却写了 {steps}"
+
+
+def test_val_source_with_window_cache_reads_in_process_without_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """启用 mmap 窗口预切缓存时 val 直接在进程内读取，不额外派生 worker 与传递 FD。"""
+    source = _val_source(monkeypatch, workers=4)
+    source._dataset._window_cache = object()  # type: ignore[attr-defined]
+
+    def _forbid_parallel(*_args: Any, **_kwargs: Any) -> Iterator[Any]:
+        raise AssertionError("window_cache 就绪时不应走多进程 _batches_parallel")
+
+    monkeypatch.setattr(train_loop_mod.ManifestValSource, "_batches_parallel", _forbid_parallel)
+    batches = list(source.batches())
+    assert sum(len(b) for b in batches) == source.windows()
+    res = train_loop_mod._ensure_posix_nofile_limit()
+    assert res is None or (len(res) == 2 and res[0] > 0)

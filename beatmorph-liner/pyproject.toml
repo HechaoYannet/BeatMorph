@@ -1,0 +1,20 @@
+[project]
+name = "beatmorph-liner"
+version = "0.1.0"
+description = "BeatMorph-Liner — Phigros 判定线条件生成、音符微振动与群对称表演合成引擎"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+authors = [
+    { name = "BeatMorph Team" },
+]
+license = { text = "Apache-2.0" }
+dependencies = [
+    "beatmorph",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/beatmorph_liner"]

@@ -1,0 +1,132 @@
+# AMD W7900D 48G + BeatMorph-Phira-5.8K-v2（5,400 train / 200 val / 200 test）RFC-0055 正式长训配置
+#
+# Phase 1 七臂受控消融 + 8L 选择门禁裁决胜出架构（E3b_alibi_full）：
+# - 保持 6L gp=4 (L,L,L,G,L,G) 18.47M 有效参数（较 C3 净减 0.46M，零 L1 翻转破坏）；
+# - M1-v2 多尺度非对称连续 Audio-ALiBi（50ms / 150ms / 400ms / global，零 4D mask Triton 融合核）；
+# - M3a 无泄漏遮盖态条件（occ_cond=true）+ M3b 顶层瞬态直连（cum_audio_trans=true）+ M3c 多押辅助头（chord_aux_weight=0.15）；
+# - M4 遮盖课程对齐（full_mask_prob=0.25, stage_slice_prob=0.80, x_smooth_sigma_bins=0.50）；
+# - 外科恒等热启动自 C3 best.pt（reset_cross_audio_qk=true, reset_audio_gate=0.20）。
+# 5.8K-v2 双卷 536,295 活跃训练窗在 B=32 实测 20,031 批/epoch；max_steps=120,200 对应完整 6 个 epoch。
+run:
+  experiment: phigros_masked_5800_rfc0055
+  purpose: train
+  backend: torch
+  runs_dir: runs
+  save_every: 2000
+  log_every: 50
+  keep_last: 3
+  keep_best: 1
+  e2e_every: 0
+  e2e_dir: tests/e2e-val
+  max_wall_hours: 40.0
+  init_from: runs/phigros_masked_5800_warmstart/20261215-151854/checkpoints/best.pt
+  init_warmstart_surgical: true
+  init_reset_cross_audio_qk: true
+  init_reset_audio_gate: 0.20
+
+data:
+  source: manifest
+  manifest_path: data/processed/pairs_5800_v2.json
+  chart_dir: data/processed/charts
+  feature_dir: data/processed/features
+  window_cache_dir: data/processed/window_cache
+  window_cache_standalone: true
+  window_cache_audio_encoding: uint8_chan
+  split_train: train
+  split_val: val
+  provenance:
+    source: "https://api.phira.cn/chart（Phira 官方 API，见 docs/knowledges/phira-dataset-survey.md）"
+    query: "type=3（any）全量分页 pageNum=30（322 页，实测 9651 张）；BeatMorph-Phira-5.8K-v2 (Train 5400 / Val 200 / Test 200, CLEANING_VERSION=3, RFC-0054/0055)"
+    fetched_at: "2026-09-26T15:22:18.020816+00:00"
+    purpose: train
+    script: "scripts/fetch_phira.py"
+    script_version: "1.0.0"
+  t_window: 192
+  x_bins: 128
+  k_max: 128
+  occlusion_ratio: 0.5
+  occlusion_schedule: cosine
+  occlusion_granularity: event
+  clean_chart: true
+  world_space_tracks: true
+  permute_lines: true
+  epoch_remask: true
+  mixed_occlusion: true
+  full_mask_prob: 0.25
+  stage_slice_prob: 0.80
+  multi_bpm_batch: true
+  fast_sparse_targets: true
+  scorable_target: false
+  index_jobs: 12
+  tau_end_policy: audio
+  chart_cache_size: 8
+  feature_cache_size: 2
+  workers: 8
+  plan_window_shuffle: true
+  max_samples: null
+
+model:
+  mask_lambda: true
+  d_model: 256
+  n_heads: 4
+  n_layers: 6
+  window: 48
+  global_period: 4
+  k_max: 128
+  dropout: 0.1
+  attn_dropout: 0.0
+  head: factorized
+  global_mode: axial
+  track_dropout: 0.4
+  audio_dim: 1024
+  head_skip: false
+  audio_align: true
+  head_tau_bias: true
+  periodic_tau_bias: true
+  head_cell_tau_bias: false
+  stage_routing: true
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
+  audio_time_mask_prob: 0.5
+  audio_time_mask_max_s: 0.4
+  audio_feat_dropout: 0.15
+  x_smooth_sigma_bins: 0.50
+  audio_rope: false
+  audio_alibi: true
+  occ_cond: true
+  cum_audio_trans: true
+  chord_aux_weight: 0.15
+
+optim:
+  lr: 0.00020
+  weight_decay: 0.01
+  warmup_steps: 1000
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
+  batch_size: 32
+  grad_accum_steps: 1
+  grad_clip_norm: 10.0
+  train_head_only: false
+  max_steps: 120200
+  val_every: 1000
+  val_windows: 512
+  val_batch: 16
+  cell_entropy_weight: 0.0
+  vram_hygiene_gib: 38.0
+  max_vram_fraction: null
+  precision: bf16-mixed
+  seed: 0
+
+gates:
+  required: true
+  smoke_max_samples: 8
+  gate_samples: 200
+  overfit_steps: 300
+  overfit_target_ratio: 0.1
+  baseline_steps: 100
+  baseline_samples: 16
+  baseline_chunks: 16

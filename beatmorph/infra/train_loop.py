@@ -44,6 +44,7 @@ from beatmorph.core.logging import get_logger
 from beatmorph.eval.val_metrics import (
     ReweightMode,
     ValAccumulator,
+    constant_field_nll,
     full_event_nll,
     masked_nll,
     masked_readout,
@@ -151,6 +152,8 @@ SCALAR_TAGS: Mapping[str, str] = {
     "val_nll_oracle_style": "val/nll_oracle_style",
     "val_nll_oracle_style_delta": "val/nll_oracle_style_delta",
     "val_nll_full_event": "val/nll_full_event",
+    "val_nll_full_constant": "val/nll_full_constant",
+    "val_blind_ratio": "val/blind_ratio",
     # ── 条件干预三元组（plan 07 §9-46 ③：唯一能回答「音频条件有没有被用上」的手段）──
     "cond_audio_zero_delta": "cond/audio_zero_delta",
     "cond_audio_perm_delta": "cond/audio_perm_delta",
@@ -671,14 +674,12 @@ def evaluate_val(
                 )
                 shuffled_nll: float | None = None
                 if blind_batch.counts is not None and blind_batch.occlusion is not None:
-                    # RFC-0037 R5：线内置换（每线事件数不变；旧全局置换的 nuisance 见 RFC-0036 §2.5）。
+                    # RFC-0037 R5：线内置换保持可见场 counts*~occlusion 逐位不变 ⇒ 复用 output.lam 等价省 1 整遍前向
                     shuffled = shuffle_counts_within_line(
                         blind_batch, seed=int(seed) + VAL_SHUFFLE_SEED_OFFSET
                     )
-                    with autocast_context(precision, device):
-                        shuffled_output = model(shuffled, compute_loss=False)
                     shuffled_nll = masked_nll(
-                        shuffled, shuffled_output.lam, reweight=reweight, subdomain=use_sub
+                        shuffled, output.lam, reweight=reweight, subdomain=use_sub
                     )
                 oracle_style_nll: float | None = None
                 if (
@@ -701,6 +702,7 @@ def evaluate_val(
                             perturbed, perturbed_output.lam, reweight=reweight, subdomain=use_sub
                         )
                 full_lam = output.lam
+                nll_full_const: float | None = None
                 if (
                     bool(getattr(getattr(model, "config", None), "mask_lambda", False))
                     and blind_batch.occlusion is not None
@@ -725,11 +727,15 @@ def evaluate_val(
                     with autocast_context(precision, device):
                         full_output = model(all_occluded, compute_loss=False)
                     full_lam = full_output.lam
+                    nll_full_const = constant_field_nll(
+                        all_occluded, reweight=reweight, reduction="mean", subdomain=use_sub
+                    )
                 accumulator.add(
                     readout,
                     nll_shuffled=shuffled_nll,
                     nll_oracle_style=oracle_style_nll,
                     nll_full_event=full_event_nll(blind_batch, full_lam),
+                    nll_full_constant=nll_full_const,
                     contrasts=contrasts,
                 )
     finally:
@@ -1599,10 +1605,28 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             if isinstance(raw_ckpt, Mapping) and "model_state" in raw_ckpt
             else raw_ckpt
         )
-        model.load_state_dict(dict(state_dict), strict=True)
-        logger.info(
-            "热启动（RFC-0054）：已 strict=True 载入初始权重 %s（step 从 1 起计）", init_path
-        )
+        if bool(getattr(cfg.run, "init_warmstart_surgical", False)):
+            from beatmorph.generation.model import load_warmstart_state
+
+            ws_info = load_warmstart_state(
+                model,
+                dict(state_dict),
+                reset_cross_audio_qk=bool(getattr(cfg.run, "init_reset_cross_audio_qk", False)),
+                reset_audio_gate=getattr(cfg.run, "init_reset_audio_gate", None),
+            )
+            logger.info(
+                "外科热启动（RFC-0055）：载入 %d / 丢弃死分支 %d / 恒等新增 %d / 重置 %d（%s）",
+                len(ws_info["loaded"]),
+                len(ws_info["dropped"]),
+                len(ws_info["new"]),
+                len(ws_info["reset"]),
+                init_path,
+            )
+        else:
+            model.load_state_dict(dict(state_dict), strict=True)
+            logger.info(
+                "热启动（RFC-0054）：已 strict=True 载入初始权重 %s（step 从 1 起计）", init_path
+            )
     if bool(cfg.optim.train_head_only):
         # 诊断用：冻结除输出头以外的一切（见 OptimConfig.train_head_only）。
         frozen = 0
@@ -2112,6 +2136,8 @@ class ManifestBatchSource:
                     world_space_tracks=bool(data.world_space_tracks),
                     permute_lines=(bool(data.permute_lines) and is_train_split),
                     allow_full_mask=bool(self.cfg.model.mask_lambda),
+                    full_mask_prob=(data.full_mask_prob if is_train_split else None),
+                    stage_slice_prob=(float(data.stage_slice_prob) if is_train_split else 0.5),
                     mixed_occlusion=(bool(data.mixed_occlusion) and is_train_split),
                     multi_bpm_batch=(bool(data.multi_bpm_batch) and is_train_split),
                     fast_sparse_targets=fast_ok,

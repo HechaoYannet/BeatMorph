@@ -254,6 +254,8 @@ class FieldBatch:
     sample_tau_seconds: Tensor | None = None
     audio_lengths: Tensor | None = None
     prefix_line_mask: bool = False
+    style_ratios_verified: bool = False
+    has_line_padding: bool | None = None
 
     # ── 便捷访问（不改变数据）───────────────────────────────────
     def n_lines(self) -> int:
@@ -457,16 +459,17 @@ class FieldBatch:
                 raise AssertionError(
                     f"style_ratios 必须是 ({batch_size}, 4)，得到 {tuple(self.style_ratios.shape)}"
                 )
-            if not bool(torch.isfinite(self.style_ratios).all()) or not bool(
-                (self.style_ratios >= 0.0).all()
-            ):
-                raise AssertionError("style_ratios 必须非负且有限")
-            row_sums = self.style_ratios.float().sum(dim=-1)
-            ones = torch.ones(batch_size, dtype=torch.float32, device=self.style_ratios.device)
-            if not bool(torch.allclose(row_sums, ones, atol=1e-3)):
-                raise AssertionError(
-                    f"style_ratios 每行之和必须近似 1.0（±1e-3），得到 {row_sums.tolist()}"
-                )
+            if not self.style_ratios_verified:
+                if not bool(torch.isfinite(self.style_ratios).all()) or not bool(
+                    (self.style_ratios >= 0.0).all()
+                ):
+                    raise AssertionError("style_ratios 必须非负且有限")
+                row_sums = self.style_ratios.float().sum(dim=-1)
+                ones = torch.ones(batch_size, dtype=torch.float32, device=self.style_ratios.device)
+                if not bool(torch.allclose(row_sums, ones, atol=1e-3)):
+                    raise AssertionError(
+                        f"style_ratios 每行之和必须近似 1.0（±1e-3），得到 {row_sums.tolist()}"
+                    )
 
     def _assert_targets(self) -> None:
         """目标侧场（counts / occlusion）与网格的一致性。"""
@@ -591,6 +594,8 @@ class FieldBatch:
             sample_tau_seconds=cut_optional(self.sample_tau_seconds),
             audio_lengths=cut_optional(self.audio_lengths),
             prefix_line_mask=self.prefix_line_mask,
+            style_ratios_verified=self.style_ratios_verified,
+            has_line_padding=False if self.has_line_padding is False else None,
         )
         sliced.assert_shapes()
         return sliced
@@ -650,6 +655,8 @@ class FieldBatch:
             sample_tau_seconds=move_optional(self.sample_tau_seconds),
             audio_lengths=move_optional(self.audio_lengths),
             prefix_line_mask=self.prefix_line_mask,
+            style_ratios_verified=self.style_ratios_verified,
+            has_line_padding=self.has_line_padding,
         )
         moved.assert_shapes()
         return moved

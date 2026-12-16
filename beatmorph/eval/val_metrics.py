@@ -434,6 +434,8 @@ class ValAccumulator:
     lines_oracle_style: float = 0.0
     loss_full_event: float = 0.0
     lines_full_event: float = 0.0
+    loss_full_constant: float = 0.0
+    lines_full_constant: float = 0.0
     #: 条件对照臂：名字 -> (Σ(损失 x 有效线), Σ有效线)。
     contrasts: dict[str, tuple[float, float]] = field(default_factory=dict)
 
@@ -444,6 +446,7 @@ class ValAccumulator:
         nll_shuffled: float | None = None,
         nll_oracle_style: float | None = None,
         nll_full_event: float | None = None,
+        nll_full_constant: float | None = None,
         contrasts: dict[str, float] | None = None,
     ) -> None:
         """累加一个批的读数（`contrasts` 是**同一批**上对照臂的绝对 NLL）。"""
@@ -469,6 +472,9 @@ class ValAccumulator:
         if nll_full_event is not None:
             self.loss_full_event += float(nll_full_event) * readout.lines
             self.lines_full_event += readout.lines
+        if nll_full_constant is not None:
+            self.loss_full_constant += float(nll_full_constant) * readout.lines
+            self.lines_full_constant += readout.lines
         for name, value in (contrasts or {}).items():
             previous, weight = self.contrasts.get(name, (0.0, 0.0))
             self.contrasts[name] = (previous + float(value) * readout.lines, weight + readout.lines)
@@ -531,7 +537,13 @@ class ValAccumulator:
         if self.lines_nonempty > 0.0:
             out["val_nll_nonempty"] = float(self.loss_nonempty / self.lines_nonempty)
         if self.lines_full_event > 0.0:
-            out["val_nll_full_event"] = float(self.loss_full_event / self.lines_full_event)
+            full_ev = float(self.loss_full_event / self.lines_full_event)
+            out["val_nll_full_event"] = full_ev
+            if self.lines_full_constant > 0.0:
+                full_const = float(self.loss_full_constant / self.lines_full_constant)
+                out["val_nll_full_constant"] = full_const
+                if full_const > 0.0:
+                    out["val_blind_ratio"] = float(full_ev / full_const)
         if self.events > 0.0:
             out["val_pred_over_true"] = float(self.integral / self.events)
         self._populate_derived_scalars(out, model)

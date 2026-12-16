@@ -96,6 +96,7 @@ class ModelSchema:
     n_layers: int = _DEFAULT_MODEL.n_layers
     window: int = _DEFAULT_MODEL.window
     global_period: int = _DEFAULT_MODEL.global_period
+    global_layer_indices: list[int] | None = None
     k_max: int = _DEFAULT_MODEL.k_max
     dropout: float = _DEFAULT_MODEL.dropout
     attn_dropout: float | None = _DEFAULT_MODEL.attn_dropout
@@ -126,6 +127,12 @@ class ModelSchema:
     audio_time_mask_max_s: float = _DEFAULT_MODEL.audio_time_mask_max_s
     audio_feat_dropout: float = _DEFAULT_MODEL.audio_feat_dropout
     x_smooth_sigma_bins: float = _DEFAULT_MODEL.x_smooth_sigma_bins
+    audio_rope: bool = _DEFAULT_MODEL.audio_rope
+    audio_rope_max_period: float = _DEFAULT_MODEL.audio_rope_max_period
+    audio_alibi: bool = _DEFAULT_MODEL.audio_alibi
+    occ_cond: bool = _DEFAULT_MODEL.occ_cond
+    cum_audio_trans: bool = _DEFAULT_MODEL.cum_audio_trans
+    chord_aux_weight: float = _DEFAULT_MODEL.chord_aux_weight
 
     def to_model_config(self) -> ModelConfig:
         """构造真正的 ModelConfig（其 __post_init__ 做架构级校验）。
@@ -141,8 +148,11 @@ class ModelSchema:
             raise ConfigError(
                 f"model.global_mode={self.global_mode!r} 不在 {sorted(allowed_global)} 中"
             )
+        raw = dataclasses.asdict(self)
+        if raw.get("global_layer_indices") is not None:
+            raw["global_layer_indices"] = tuple(int(i) for i in raw["global_layer_indices"])
         try:
-            return ModelConfig(**dataclasses.asdict(self))
+            return ModelConfig(**raw)
         except ValueError as exc:
             raise ConfigError(f"model 超参不合法：{exc}") from exc
 
@@ -265,6 +275,10 @@ class DataConfig:
     epoch_remask: bool = True
     #: 混合拓扑遮盖（65% 散点 MCAR + 15% 前缀续写 + 10% 区间遮盖 + 10% 全遮盖盲生；RFC-0054 P3）。
     mixed_occlusion: bool = False
+    #: 训练期独立全遮盖概率覆写（None = 沿用 DEFAULT_FULL_MASK_PROB=0.15；RFC-0055 M4）。
+    full_mask_prob: float | None = None
+    #: 训练期部分遮盖采用整舞台时间片同步遮盖的比例（默认 0.5；RFC-0055 M4）。
+    stage_slice_prob: float = 0.5
     #: 训练期启用同构 `(K_bucket, BPM_bucket)` 跨曲混批（RFC-0054 P1）。
     multi_bpm_batch: bool = False
     #: 训练期跳过 6D counts/occlusion 稠密展开，仅搬运 `SparseFieldTargets`（RFC-0054 P1）。
@@ -479,8 +493,14 @@ class RunConfig:
     e2e_dir: str = "tests/e2e-val"
     #: 墙钟运行时限（小时；None = 不限）。到达后在当前步完成参数更新、刷盘日志与完整断点后安全退出。
     max_wall_hours: float | None = None
-    #: 热启动权重快照路径（step == 0 且未传 `--resume` 时 strict=True 载入 model_state；进 RESUME_IGNORED_KEYS）。
+    #: 热启动权重快照路径（step == 0 且未传 `--resume` 时载入 model_state；进 RESUME_IGNORED_KEYS）。
     init_from: str | None = None
+    #: RFC-0055 外科热启动开关（True 时允许白名单新增层/门控以 AdaLN-Zero 恒等热启动；进 RESUME_IGNORED_KEYS）。
+    init_warmstart_surgical: bool = False
+    #: RFC-0055 热启动时重置已有层 cross_audio Q/K 投影以加速 frame-seconds RoPE 对齐（进 RESUME_IGNORED_KEYS）。
+    init_reset_cross_audio_qk: bool = False
+    #: RFC-0055 热启动时重置已有层 audio_gate 到指定 tanh 值（None = 不重置；进 RESUME_IGNORED_KEYS）。
+    init_reset_audio_gate: float | None = None
 
     @property
     def purpose_kind(self) -> RunPurpose:

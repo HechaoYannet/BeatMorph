@@ -588,6 +588,8 @@ class DatasetConfig:
     world_space_tracks: bool = False
     permute_lines: bool = False
     allow_full_mask: bool = False
+    full_mask_prob: float | None = None
+    stage_slice_prob: float = 0.5
     window_cache_standalone: bool = False
     window_cache_audio_encoding: str = "float32"
     mixed_occlusion: bool = False
@@ -1378,6 +1380,7 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             seed=seed,
             granularity=self.config.occlusion_granularity,
             allow_full_mask=bool(self.config.allow_full_mask),
+            stage_slice_prob=float(self.config.stage_slice_prob),
         )
         updated = dataclasses.replace(
             sample, occlusion=occlusion, tau_start_bins=entry.tau_start_bins
@@ -1401,6 +1404,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
                     index,
                     dynamic_cosine_seed=eff_seed,
                     allow_full_mask=bool(self.config.allow_full_mask),
+                    full_mask_prob=self.config.full_mask_prob,
+                    stage_slice_prob=float(self.config.stage_slice_prob),
                     permute_lines=bool(self.config.permute_lines),
                     permute_seed=eff_seed,
                     mixed_topology=bool(self.config.mixed_occlusion),
@@ -1413,6 +1418,8 @@ class ChartPairDataset(torch.utils.data.Dataset[PairSample]):
             sample = self._window_cache.sample(
                 index,
                 allow_full_mask=bool(self.config.allow_full_mask),
+                full_mask_prob=self.config.full_mask_prob,
+                stage_slice_prob=float(self.config.stage_slice_prob),
                 permute_lines=(False if need_remask else bool(self.config.permute_lines)),
                 permute_seed=eff_seed,
                 mixed_topology=bool(self.config.mixed_occlusion),
@@ -1982,9 +1989,14 @@ def _permute_sample_lines(sample: PairSample, *, permute: bool, seed: int) -> Pa
 def _effective_occlusion_ratio(config: DatasetConfig, seed: int) -> float:
     """确定性返回当前窗口遮盖比例（fixed 固定比例，cosine 按窗口种子从余弦调度抽样）。"""
     if config.occlusion_schedule == "cosine":
+        eff_full_prob = (
+            DEFAULT_FULL_MASK_PROB
+            if config.full_mask_prob is None
+            else float(config.full_mask_prob)
+        )
         return sample_cosine_occlusion_ratio(
             seed=seed ^ 0x9E3779B9,
-            full_mask_prob=(DEFAULT_FULL_MASK_PROB if config.allow_full_mask else 0.0),
+            full_mask_prob=(eff_full_prob if config.allow_full_mask else 0.0),
         )
     return config.occlusion_ratio
 
@@ -1996,6 +2008,7 @@ def _window_occlusion(
     seed: int,
     granularity: Granularity = "event",
     allow_full_mask: bool = False,
+    stage_slice_prob: float = 0.5,
 ) -> tuple[Tensor, int, bool]:
     """构造窗口遮盖；`allow_full_mask=False` 时保 `r < 1`，`True` 时配对 $\\Omega_{\\text{occ}}$ 测度允许 `r == 1` 与空窗遮盖。"""
     if granularity == "event":
@@ -2020,6 +2033,7 @@ def _window_occlusion(
             seed_step=_OCCLUSION_SEED_STEP,
             seed_modulus=_SEED_MODULUS,
             allow_full_mask=allow_full_mask,
+            stage_slice_prob=float(stage_slice_prob),
         )
         if degraded:
             return torch.zeros_like(counts, dtype=torch.bool), attempts, True
@@ -2506,6 +2520,7 @@ def collate_field_batch(  # noqa: PLR0912, PLR0915
         )
 
     style_ratios = _stack_optional_style_ratios(samples)
+    has_line_padding = any(int(sample.line_tracks.shape[0]) != n_lines for sample in samples)
     batch = FieldBatch(
         audio_emb=audio,
         frame_rate=frame_rate,
@@ -2524,8 +2539,10 @@ def collate_field_batch(  # noqa: PLR0912, PLR0915
         sample_tau_seconds=sample_tau_seconds,
         audio_lengths=audio_lengths,
         prefix_line_mask=True,
+        has_line_padding=has_line_padding,
     )
     batch.assert_shapes()
+    batch = dataclasses.replace(batch, style_ratios_verified=True)
     if batch.sparse_targets is not None:
         tok_occ_v = batch.verified_token_occlusion()
         if tok_occ_v is not None:

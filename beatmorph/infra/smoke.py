@@ -291,18 +291,25 @@ def shuffle_counts_within_line(batch: FieldBatch, *, seed: int) -> FieldBatch:
     """
     if batch.counts is None or batch.occlusion is None:
         raise ValueError("线内置换需要遮盖批次（counts + occlusion）：无遮盖时输入就是目标")
+    orig_device = batch.counts.device
     occlusion = batch.occlusion_bool()
-    counts = batch.counts.clone()
+    if orig_device.type != "cpu":
+        occ_work = occlusion.detach().cpu()
+        counts_work = batch.counts.detach().cpu().clone()
+    else:
+        occ_work = occlusion
+        counts_work = batch.counts.clone()
     generator = torch.Generator().manual_seed(int(seed))
-    for row in range(int(counts.shape[0])):
-        for line in range(int(counts.shape[1])):
-            selector = occlusion[row, line]
-            values = counts[row, line][selector]
+    for row in range(int(counts_work.shape[0])):
+        for line in range(int(counts_work.shape[1])):
+            selector = occ_work[row, line]
+            values = counts_work[row, line][selector]
             if int(values.numel()) <= 1:
                 continue
             order = torch.randperm(int(values.numel()), generator=generator)
-            counts[row, line][selector] = values[order]
-    return replace(batch, counts=counts)
+            counts_work[row, line][selector] = values[order]
+    counts_out = counts_work.to(orig_device) if orig_device.type != "cpu" else counts_work
+    return replace(batch, counts=counts_out)
 
 
 def event_density_signal(counts: torch.Tensor, frames: int) -> torch.Tensor:

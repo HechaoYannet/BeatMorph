@@ -105,8 +105,13 @@ RESUME_IGNORED_KEYS: tuple[str, ...] = (
     "data.epoch_remask",
     # RFC-0054：仅控遮盖采样/稀疏打包/热启动路径，不改变跨断点续训契约。
     "data.mixed_occlusion",
+    "data.full_mask_prob",
+    "data.stage_slice_prob",
     "data.fast_sparse_targets",
     "run.init_from",
+    "run.init_warmstart_surgical",
+    "run.init_reset_cross_audio_qk",
+    "run.init_reset_audio_gate",
     "run.max_wall_hours",
     # 显存护栏仅依赖宿主机硬件与驱动（8 GB Windows WDDM vs 55 GB AMD Linux），不改梯度或样本序列。
     "optim.vram_hygiene_gib",

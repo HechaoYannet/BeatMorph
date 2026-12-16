@@ -811,6 +811,8 @@ class WindowCacheReader:
         *,
         dynamic_cosine_seed: int | None = None,
         allow_full_mask: bool = False,
+        full_mask_prob: float | None = None,
+        stage_slice_prob: float = 0.5,
         permute_lines: bool = False,
         permute_seed: int = 0,
         mixed_topology: bool = False,
@@ -848,9 +850,12 @@ class WindowCacheReader:
         window_index = int(meta[7])
         if dynamic_cosine_seed is not None:
             w_seed = _window_seed(dynamic_cosine_seed, global_row_index, window_index)
+            eff_full_prob = (
+                DEFAULT_FULL_MASK_PROB if full_mask_prob is None else float(full_mask_prob)
+            )
             ratio = sample_cosine_occlusion_ratio(
                 seed=w_seed ^ 0x9E3779B9,
-                full_mask_prob=(DEFAULT_FULL_MASK_PROB if allow_full_mask else 0.0),
+                full_mask_prob=(eff_full_prob if allow_full_mask else 0.0),
             )
             token, _attempts, _degraded = build_event_token_occlusion_from_sparse(
                 shape,
@@ -863,6 +868,7 @@ class WindowCacheReader:
                 seed_modulus=_SEED_MODULUS,
                 allow_full_mask=allow_full_mask,
                 mixed_topology=mixed_topology,
+                stage_slice_prob=float(stage_slice_prob),
             )
         else:
             if shard.occl_ptr is None or shard.occl_tok is None:
@@ -1127,6 +1133,8 @@ class CompositeWindowCacheReader:
         *,
         dynamic_cosine_seed: int | None = None,
         allow_full_mask: bool = False,
+        full_mask_prob: float | None = None,
+        stage_slice_prob: float = 0.5,
         permute_lines: bool = False,
         permute_seed: int = 0,
         mixed_topology: bool = False,
@@ -1138,6 +1146,8 @@ class CompositeWindowCacheReader:
             l_i,
             dynamic_cosine_seed=dynamic_cosine_seed,
             allow_full_mask=allow_full_mask,
+            full_mask_prob=full_mask_prob,
+            stage_slice_prob=stage_slice_prob,
             permute_lines=permute_lines,
             permute_seed=permute_seed,
             mixed_topology=mixed_topology,

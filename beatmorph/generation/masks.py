@@ -835,6 +835,7 @@ def _mcar_allow_full_mask(
     seed: int,
     seed_modulus: int,
     mixed_topology: bool = False,
+    stage_slice_prob: float = 0.5,
 ) -> NDArray[np.bool_]:
     """RFC-0050 R2 / RFC-0054 P3：满足 MCAR 与 Hold 闭合的混合拓扑动态遮盖。"""
     k_dim, t_dim, x_dim, s_dim, channels = shape
@@ -869,7 +870,11 @@ def _mcar_allow_full_mask(
         masked_empty[rng.permutation(total_tokens)[:n_mask]] = True
         return masked_empty.reshape(k_dim, t_dim)
 
-    use_stage_slice = k_dim > 1 and t_dim >= 16 and (((int(seed) // 7) & 1) == 1)
+    if abs(float(stage_slice_prob) - 0.5) < 1e-9:
+        use_stage_slice = k_dim > 1 and t_dim >= 16 and (((int(seed) // 7) & 1) == 1)
+    else:
+        threshold = round(max(0.0, min(1.0, float(stage_slice_prob))) * 1000.0)
+        use_stage_slice = k_dim > 1 and t_dim >= 16 and (((int(seed) // 7) % 1000) < threshold)
     if use_stage_slice:
         tau_pairs = [
             ((lt // cells_per_token) % t_dim, (rt // cells_per_token) % t_dim)
@@ -903,6 +908,7 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
     seed_modulus: int = 1 << 32,
     allow_full_mask: bool = False,
     mixed_topology: bool = False,
+    stage_slice_prob: float = 0.5,
 ) -> tuple[NDArray[np.bool_], int, bool]:
     r"""`O(nnz + K·T)` 稀疏事件 token 遮盖（与稠密 `_window_occlusion` + `event` 逐位等价）。
 
@@ -938,6 +944,7 @@ def build_event_token_occlusion_from_sparse(  # noqa: PLR0912, PLR0915
                 seed=int(seed),
                 seed_modulus=int(seed_modulus),
                 mixed_topology=mixed_topology,
+                stage_slice_prob=float(stage_slice_prob),
             ),
             1,
             False,

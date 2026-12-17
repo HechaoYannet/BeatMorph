@@ -18,16 +18,16 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-15** ｜ 交接人：主会话（[RFC-0054](docs/decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) 5.8K 增量扩展与双卷热启动训练就绪）
+> 上次交接：**2026-12-17** ｜ 交接人：主会话（[RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) `C6` 训推一致性生产闭环完成）
 
 ### 当前状态
 
-- **5.8K 增量集与双卷独立缓存就绪**：`pairs_5800_v2.json`（`Train 5,400 / Val 200 / Test 200`，`CLEANING_VERSION=3`，`chart_id=15831` 锁定 `test`）已构建；Volume-0 通过 `18.89 MB` 原位二进制补丁 `patch_v3_to_v4.tar.gz` 升级（零改动 `35.6 GB` 音频），Volume-1（`+2,800` 新曲，`04facc260ace0bb8`）经 `volumes.json` 无缝挂载（总活跃训练窗 `536,295` / 验证窗 `21,066`）。
-- **RFC-0054 算子与配置落地**：稀疏 6D 直算 `SparseFieldTargets`、`(K, BPM)` 跨曲混批、ROCm Triton / zero-4D SDPA、防锐化正则与混合遮盖已进主干；[phigros_masked_5800_amd.yaml](configs/phigros_masked_5800_amd.yaml)（8 epoch = `134,100` 步，`B=16×2`，严格载入 `Ep 12 best.pt`）通过 CUDA `G1/G3/G4` 全绿与 50 步热启动验证（`val/ratio=0.265`、`skipped_nonfinite=0`）。
+- **生产主干（`main`）**：`6L-256d (18.47M)` + 5.8K-v2 双卷（`536,295` 训练窗 / `21,066` 验证窗）已全量落地 [RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md)（Tier 0 无孤儿 Hold-safe 填充 + 有效域前置门控 + `chord_head` 离散 Copula + Hold-safe DF 前缀；Tier 1 2-step rollout + noisy-vis + DF-prefix 混合一致性训练），默认配置 [phigros_masked_5800_rfc0057_amd.yaml](configs/phigros_masked_5800_rfc0057_amd.yaml)，单测 `611/611` 全绿。
+- **当前最优权重**：`C6_best_8k`（`best.pt @8k`，OOD `83696` `F1@50=0.6775 / cF1@25=0.6626`，`ov=2` `tAcc=0.610 / tTVD=0.096 / drop=0+0 / unp=0`）与 `C6_blind_5k`（`best_blind.pt @5k`，512 窗 blind `0.45471` 历史新低，80 窗 Mirror Gap `occ=0.85 self=0.42853`），已归档 ModelScope `UnSultan/BeatMorph-Checkpoints` 并下载至本地 `runs/phigros_masked_5800_rfc0057/20261217-105859/`；对应可玩 `.pez` 在 `tests/e2e-val/outputs/c6_rfc0057_20261217/`（W7900D 实例 `rgapi-one-click-54610-b2c38022` 剩 `12h`，`2026-12-18 23:55` 自动销毁）。
 
 ### 下一步
 
-1. **完成增量上云与 W7900D 8-epoch 长训**：完成 `v4_patch/` + `v4_ext2800/` 至 ModelScope `UnSultan/BeatMorph-Phira-3K-v1` 上传；在云端执行 `upgrade_and_unpack_v4.sh` 原位升级双卷（免重下 `39.78 GB`）并传 `Ep 12 best.pt`，以 [phigros_masked_5800_amd.yaml](configs/phigros_masked_5800_amd.yaml) 跑通 8 epoch 续训与 `.pez` 盲测。
+1. **人工试玩 `.pez` 与释放/复用云实例**：审阅 `tests/e2e-val/outputs/c6_rfc0057_20261217/` 中 `C6_best_8k` 与 `C6_blind_5k`（`ov=0` / `ov=2`）试玩手感，决定是否保留 W7900D 做下一轮迭代（如加强后段正则抑制 10k 后 `GT_ord` 轻度漂移、扩大模型容量或解锁 `overlap_beats=2` 默认值）。
 
 ## 系统架构
 

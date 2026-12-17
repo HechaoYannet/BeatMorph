@@ -18,16 +18,16 @@ BeatMorph 从原始音频（WAV/MP3）+ 难度（+ 可选判定线事件轨）�
 
 > 本节读者是**下一个 session 的 agent**，不是历史记录。
 > **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-17** ｜ 交接人：主会话（[RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) `C6` 训推一致性生产闭环完成）
+> 上次交接：**2026-12-18** ｜ 交接人：主会话（[RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) v3 `C6-v3` 盲生突破 `< 0.450` 生产闭环完成）
 
 ### 当前状态
 
-- **生产主干（`main`）**：`6L-256d (18.47M)` + 5.8K-v2 双卷（`536,295` 训练窗 / `21,066` 验证窗）已全量落地 [RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md)（Tier 0 无孤儿 Hold-safe 填充 + 有效域前置门控 + `chord_head` 离散 Copula + Hold-safe DF 前缀；Tier 1 2-step rollout + noisy-vis + DF-prefix 混合一致性训练），默认配置 [phigros_masked_5800_rfc0057_amd.yaml](configs/phigros_masked_5800_rfc0057_amd.yaml)，单测 `611/611` 全绿。
-- **当前最优权重**：`C6_best_8k`（`best.pt @8k`，OOD `83696` `F1@50=0.6775 / cF1@25=0.6626`，`ov=2` `tAcc=0.610 / tTVD=0.096 / drop=0+0 / unp=0`）与 `C6_blind_5k`（`best_blind.pt @5k`，512 窗 blind `0.45471` 历史新低，80 窗 Mirror Gap `occ=0.85 self=0.42853`），已归档 ModelScope `UnSultan/BeatMorph-Checkpoints` 并下载至本地 `runs/phigros_masked_5800_rfc0057/20261217-105859/`；对应可玩 `.pez` 在 `tests/e2e-val/outputs/c6_rfc0057_20261217/`（W7900D 实例 `rgapi-one-click-54610-b2c38022` 剩 `12h`，`2026-12-18 23:55` 自动销毁）。
+- **生产主干（`main`）**：`6L-256d (18.47M)` + 5.8K-v2 双卷已全量落地 [RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) v3（精确 Phigros $\mathbb{Z}_2$ 八分边界水平镜像 `horizontal_mirror_prob=0.50`、零泊松 Jensen 塌缩正则、盲态尖峰保真 `x_sb=0.55 + x_uniform_blind_eps=0.045` 与起手通道平滑 `chan_smooth_blind_eps=0.05`、高层非对称 L2-SP + 适量一致性 `14/5/9`），默认生产配置 [phigros_masked_5800_rfc0057_v3_amd.yaml](configs/phigros_masked_5800_rfc0057_v3_amd.yaml)（`G1/G3/G4` 全绿，全程 8,000 步零退化）。
+- **当前最优权重**：`C6v3_blind_3k`（`best_blind.pt @3k`，512 窗 blind **`0.44745`** 历史新低，生产口径 `0.45049`，`15831 cF1@25=0.4918/0.4761`，`83696 ov=2 BDR=2.96`，`73532 F1@50=0.6310`，全 6 曲 `unp=0`）与 `C6v3_best_1k`（`best.pt @1k`，blind `0.44893`、`m30=0.5636` 历史新低、`83696 ov=2 dx=146.6`），已归档 ModelScope `UnSultan/BeatMorph-Checkpoints`（`33 files / 557.2 MiB`）并 SHA-256 校验落盘 `runs/phigros_masked_5800_rfc0057_v3/20261217-214255/`；8 份可玩 `.pez` 在 `tests/e2e-val/outputs/c6_v3_rfc0057_20261218/`（云端 W7900D 实例已释放，账户余 `2` GPUh）。
 
 ### 下一步
 
-1. **人工试玩 `.pez` 与释放/复用云实例**：审阅 `tests/e2e-val/outputs/c6_rfc0057_20261217/` 中 `C6_best_8k` 与 `C6_blind_5k`（`ov=0` / `ov=2`）试玩手感，决定是否保留 W7900D 做下一轮迭代（如加强后段正则抑制 10k 后 `GT_ord` 轻度漂移、扩大模型容量或解锁 `overlap_beats=2` 默认值）。
+1. **人工试玩 `C6-v3` `.pez` 并规划下一轮迭代**：对比 `tests/e2e-val/outputs/c6_v3_rfc0057_20261218/` 中 `C6v3_blind_3k` 与 `C6v3_best_1k`（`ov=0` / `ov=2`）及前版 `C6` 手感，确定是否针对 OOD 分布对齐（如 `83696 ov=2` 的 Drag/Hold 占比）或更深一轮 `val/blind_ratio` 突破重新申请云端算力。
 
 ## 系统架构
 

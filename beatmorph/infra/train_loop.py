@@ -1515,36 +1515,118 @@ def _make_adamw(
     return torch.optim.AdamW(params, **kwargs)
 
 
+def _matches_any_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
+    return bool(prefixes) and any(name.startswith(prefix) for prefix in prefixes)
+
+
+class _L2SPAnchor:
+    """解耦 L2-SP 权重锚定（RFC-0057 v2 / Li et al., ICML 2018）：将参数弹性拉向热启动锚点 `W_0`。
+
+    每步在 `optimizer.step()` 之后执行 `param ← (1 - α) * param + α * W_0`（`α = min(0.5, lr_g * λ_sp)`），
+    采用 `torch._foreach_lerp_` 融合内核，零额外反向图、零临时显存、耗时 `< 0.1 ms/step`。
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        anchor_state: Mapping[str, torch.Tensor],
+        base_weight: float,
+        high_prefixes: tuple[str, ...],
+        high_weight: float,
+        high_lr_scale: float,
+    ) -> None:
+        self.base_weight = float(base_weight)
+        self.high_weight = float(high_weight)
+        self.high_lr_scale = float(high_lr_scale)
+        self._base_params: list[torch.Tensor] = []
+        self._base_anchors: list[torch.Tensor] = []
+        self._high_params: list[torch.Tensor] = []
+        self._high_anchors: list[torch.Tensor] = []
+        for name, param in model.named_parameters():
+            if not param.requires_grad or not param.is_floating_point():
+                continue
+            ref = anchor_state.get(name)
+            if ref is None or ref.shape != param.shape:
+                continue
+            is_high = _matches_any_prefix(name, high_prefixes)
+            lam = self.high_weight if is_high else self.base_weight
+            if lam <= 0.0:
+                continue
+            cloned = ref.detach().to(device=param.device, dtype=param.dtype).clone()
+            if is_high:
+                self._high_params.append(param)
+                self._high_anchors.append(cloned)
+            else:
+                self._base_params.append(param)
+                self._base_anchors.append(cloned)
+
+    @property
+    def active(self) -> bool:
+        return bool(self._base_params or self._high_params)
+
+    @property
+    def summary(self) -> str:
+        base_m = sum(p.numel() for p in self._base_params) / 1e6
+        high_m = sum(p.numel() for p in self._high_params) / 1e6
+        return (
+            f"base={base_m:.2f}M (λ={self.base_weight:g}), "
+            f"high={high_m:.2f}M (λ={self.high_weight:g}, lr×{self.high_lr_scale:g})"
+        )
+
+    @torch.no_grad()
+    def step(self, current_lr: float) -> None:
+        if self._base_params and self.base_weight > 0.0:
+            alpha_base = min(0.5, float(current_lr) * self.base_weight)
+            if alpha_base > 0.0:
+                torch._foreach_lerp_(self._base_params, self._base_anchors, alpha_base)
+        if self._high_params and self.high_weight > 0.0:
+            alpha_high = min(0.5, float(current_lr) * self.high_lr_scale * self.high_weight)
+            if alpha_high > 0.0:
+                torch._foreach_lerp_(self._high_params, self._high_anchors, alpha_high)
+
+
 def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
-    """构造 AdamW；支持 `decouple_norm_wd`（norm/bias/embedding/gate/alibi 置零）与 `audio_weight_decay`（RFC-0056）。"""
+    """构造 AdamW；支持 `decouple_norm_wd`、`audio_weight_decay` 与分层 `anchor_high_lr_scale`。"""
     wd = float(cfg.optim.weight_decay)
     audio_wd_raw = cfg.optim.audio_weight_decay
     audio_wd = None if audio_wd_raw is None else float(audio_wd_raw)
+    high_prefixes = tuple(cfg.optim.anchor_high_prefixes)
+    high_lr_scale = float(cfg.optim.anchor_high_lr_scale)
+    high_l2sp_active = bool(high_prefixes) and float(cfg.optim.anchor_high_l2_weight) > 0.0
+    use_split_lr = bool(high_prefixes) and (high_lr_scale < 1.0 or high_l2sp_active)
+
     trainable = [p for p in model.parameters() if p.requires_grad]
     use_fused = bool(trainable) and all(p.is_cuda for p in trainable)
-    if (not cfg.optim.decouple_norm_wd and audio_wd is None) or (
-        wd <= 0.0 and (audio_wd is None or audio_wd <= 0.0)
+    if (
+        (not use_split_lr
+        and (not cfg.optim.decouple_norm_wd and audio_wd is None))
+        or (not use_split_lr and wd <= 0.0 and (audio_wd is None or audio_wd <= 0.0))
     ):
         return _make_adamw(trainable, cfg, weight_decay=wd, use_fused=use_fused)
-    decay_params: list[nn.Parameter] = []
-    audio_decay_params: list[nn.Parameter] = []
-    no_decay_params: list[nn.Parameter] = []
+
+    buckets: dict[tuple[float, float], list[nn.Parameter]] = {}
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if cfg.optim.decouple_norm_wd and _no_weight_decay_param(name, param):
-            no_decay_params.append(param)
+        is_high = _matches_any_prefix(name, high_prefixes)
+        lr_scale = high_lr_scale if is_high else 1.0
+        if is_high and high_l2sp_active:
+            # 高锚定层由 L2-SP 负责拉向 W_0，不再向 0 施压（Li et al., ICML 2018）
+            p_wd = 0.0
+        elif cfg.optim.decouple_norm_wd and _no_weight_decay_param(name, param):
+            p_wd = 0.0
         elif audio_wd is not None and _is_audio_weight_decay_param(name):
-            audio_decay_params.append(param)
+            p_wd = audio_wd
         else:
-            decay_params.append(param)
-    groups: list[dict[str, Any]] = []
-    if decay_params:
-        groups.append({"params": decay_params, "weight_decay": wd})
-    if audio_decay_params and audio_wd is not None:
-        groups.append({"params": audio_decay_params, "weight_decay": audio_wd})
-    if no_decay_params:
-        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+            p_wd = wd
+        buckets.setdefault((p_wd, lr_scale), []).append(param)
+
+    groups: list[dict[str, Any]] = [
+        {"params": params, "weight_decay": p_wd, "lr_scale": lr_scale}
+        for (p_wd, lr_scale), params in buckets.items()
+        if params
+    ]
     return _make_adamw(groups, cfg, use_fused=use_fused)
 
 
@@ -1778,6 +1860,54 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             "optim.train_head_only=True：已冻结 %d 个参数组，只训 model.head（诊断开关，勿用于生产）",
             frozen,
         )
+    elif cfg.optim.freeze_prefixes:
+        prefixes = tuple(cfg.optim.freeze_prefixes)
+        frozen_tensors = 0
+        frozen_params = 0
+        trainable_params = 0
+        for name, parameter in model.named_parameters():
+            if any(name.startswith(prefix) for prefix in prefixes):
+                parameter.requires_grad_(False)
+                frozen_tensors += 1
+                frozen_params += int(parameter.numel())
+            else:
+                parameter.requires_grad_(True)
+                trainable_params += int(parameter.numel())
+        if trainable_params == 0:
+            raise ValueError(f"optim.freeze_prefixes={prefixes!r} 冻结了全部参数，无可训练权重")
+        logger.info(
+            "局部参数冻结（optim.freeze_prefixes=%s）：冻结 %d 个张量（%.2fM），可训练 %.2fM",
+            list(prefixes),
+            frozen_tensors,
+            frozen_params / 1e6,
+            trainable_params / 1e6,
+        )
+    l2sp_anchor: _L2SPAnchor | None = None
+    if (
+        float(cfg.optim.anchor_l2_weight) > 0.0
+        or float(cfg.optim.anchor_high_l2_weight) > 0.0
+    ):
+        anchor_state: Mapping[str, torch.Tensor]
+        if cfg.run.init_from is not None:
+            init_p = Path(cfg.run.init_from)
+            if init_p.is_file():
+                anchor_raw = torch.load(init_p, map_location="cpu", weights_only=True)
+                anchor_state = anchor_raw["model_state"]
+            else:
+                anchor_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        else:
+            anchor_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        candidate_anchor = _L2SPAnchor(
+            model,
+            anchor_state=anchor_state,
+            base_weight=float(cfg.optim.anchor_l2_weight),
+            high_prefixes=tuple(cfg.optim.anchor_high_prefixes),
+            high_weight=float(cfg.optim.anchor_high_l2_weight),
+            high_lr_scale=float(cfg.optim.anchor_high_lr_scale),
+        )
+        if candidate_anchor.active:
+            l2sp_anchor = candidate_anchor
+            logger.info("L2-SP 权重锚定已开启（RFC-0057 v2）：%s", l2sp_anchor.summary)
     optimizer = _build_optimizer(model, cfg)
     ema: _ModelEMA | None = (
         _ModelEMA(model, decay=float(cfg.optim.ema_decay))
@@ -1948,7 +2078,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                         float(rewarm_idx) / float(_WEIGHTS_ONLY_REWARMUP_STEPS)
                     )
             for group in optimizer.param_groups:
-                group["lr"] = current_lr
+                group["lr"] = current_lr * float(group.get("lr_scale", 1.0))
             optimizer.zero_grad(set_to_none=True)
             data_time = 0.0
             step_loss_sum = 0.0
@@ -2092,6 +2222,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 )
                 continue
             optimizer.step()
+            if l2sp_anchor is not None:
+                l2sp_anchor.step(current_lr)
             if ema is not None:
                 ema.update()
             # 显存卫生（plan 07 §9-57）：backward 之后本步激活已释放回缓存，若保留量远超

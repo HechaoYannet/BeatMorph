@@ -344,6 +344,17 @@ class OptimConfig:
     #: §9-72 又把现场定位到解码器（输入里完美可分的遮盖信号在解码器输出处变随机），
     #: 所以这是唯一能把两者分开的对照。**语义字段**（会进续训指纹）：它改的是优化路径。
     train_head_only: bool = False
+    #: 局部参数冻结前缀（RFC-0057 两阶段精冻防过拟合；空元组 = 全部解冻）。
+    #: 凡参数名以任一前缀开头（如 `"layers.3."` / `"occ_cond_"`）均设 `requires_grad_(False)`，
+    #: 优化器状态、梯度范数与 EMA 影子副本均自动跳过冻结张量。语义字段（进续训指纹）。
+    freeze_prefixes: tuple[str, ...] = ()
+    #: RFC-0057 v2 非对称 L2-SP 权重锚定与分层差异学习率（Li et al., ICML 2018）：
+    #: 在热启动续训时将参数弹性锚定回 `run.init_from` 初始权重 `W_0`，数学上封死后半段过拟合漂移
+    #: 与硬冻结的“水床效应”（均默认 0.0 / () / 1.0 = 关闭，零额外开销）。
+    anchor_l2_weight: float = 0.0
+    anchor_high_prefixes: tuple[str, ...] = ()
+    anchor_high_l2_weight: float = 0.0
+    anchor_high_lr_scale: float = 1.0
     betas: tuple[float, float] = (0.9, 0.95)
     grad_clip_norm: float = 1.0
     #: **显存卫生阈值（GiB，plan 07 §9-57 事故后新增）**：当 PyTorch 缓存分配器的
@@ -666,6 +677,33 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         problems.append(f"optim.max_steps 必须 >= 1，得到 {optim.max_steps}")
     if len(optim.betas) != 2 or not all(0.0 <= beta < 1.0 for beta in optim.betas):
         problems.append(f"optim.betas 必须是两个 [0,1) 内的数，得到 {optim.betas}")
+    if any(not isinstance(prefix, str) or not prefix for prefix in optim.freeze_prefixes):
+        problems.append(f"optim.freeze_prefixes 必须全为非空字符串，得到 {optim.freeze_prefixes!r}")
+    if optim.train_head_only and optim.freeze_prefixes:
+        problems.append("optim.train_head_only=True 与 optim.freeze_prefixes 不得同时开启")
+    if (
+        not math.isfinite(float(optim.anchor_l2_weight))
+        or float(optim.anchor_l2_weight) < 0.0
+    ):
+        problems.append(f"optim.anchor_l2_weight 必须 >= 0，得到 {optim.anchor_l2_weight}")
+    if (
+        not math.isfinite(float(optim.anchor_high_l2_weight))
+        or float(optim.anchor_high_l2_weight) < 0.0
+    ):
+        problems.append(
+            f"optim.anchor_high_l2_weight 必须 >= 0，得到 {optim.anchor_high_l2_weight}"
+        )
+    if (
+        not math.isfinite(float(optim.anchor_high_lr_scale))
+        or not 0.0 < float(optim.anchor_high_lr_scale) <= 1.0
+    ):
+        problems.append(
+            f"optim.anchor_high_lr_scale 必须落在 (0, 1]，得到 {optim.anchor_high_lr_scale}"
+        )
+    if any(not isinstance(prefix, str) or not prefix for prefix in optim.anchor_high_prefixes):
+        problems.append(
+            f"optim.anchor_high_prefixes 必须全为非空字符串，得到 {optim.anchor_high_prefixes!r}"
+        )
     if optim.val_every < 0:
         problems.append(f"optim.val_every 必须 >= 0，得到 {optim.val_every}")
     if optim.val_windows < 1:

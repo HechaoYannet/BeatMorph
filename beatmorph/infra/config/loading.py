@@ -85,6 +85,10 @@ def config_from_mapping(
     if len(betas) != 2:
         raise ConfigError(f"optim.betas 必须是两个数，得到 {betas}")
     cfg.optim.betas = (betas[0], betas[1])
+    cfg.optim.freeze_prefixes = tuple(str(prefix) for prefix in cfg.optim.freeze_prefixes)
+    cfg.optim.anchor_high_prefixes = tuple(
+        str(prefix) for prefix in cfg.optim.anchor_high_prefixes
+    )
     assert_valid_config(cfg)
     return cfg
 

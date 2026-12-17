@@ -1,0 +1,160 @@
+# AMD W7900D 48G + BeatMorph-Phira-5.8K-v2（5,400 train / 200 val / 200 test）RFC-0057 v2 生产配置（C6-v2）
+#
+# 针对首轮 C6 后半段（step 10k–30k）blind_ratio 恶化（0.4547 → 0.4642，gapBL 翻倍 +0.0187 → +0.0380）的
+# 双向权重置换、Train-Val 泛化差拆解、6 组 10k 步正交消融与 WiSE-FT 几何验证结论：
+# 1. 92% 盲生过拟合集中于 layers.3..5，occ_cond 漂移拉坏低遮盖 Mirror Gap（m30 +0.079）；
+# 2. 硬冻结（α_high=0）会引发水床效应或锁死域适应，而分层 WiSE(α_low=1.0, α_high=0.25–0.35) 创全项目新低
+#    （vlBL=0.45249、df=0.31922、m30=0.59151、gapBL=+0.0241）；
+# 3. 采用解耦非对称 L2-SP 权重锚定（Li et al., ICML 2018）+ 分层差异学习率：
+#    - layers.3..5 + occ_cond_：lr × 0.30（2.1e-5）+ λ_high=6.0（弹性锚回 C5，稳态锁定 α_high≈0.30）；
+#    - audio + tracks + L0..2 + head：lr × 1.00（7.0e-5）+ λ_base=0.4（放开一致性学习并封死水床效应）；
+# 4. 补齐有效盲生占比至 25.0%（full_mask_prob=0.385 × 0.65 非覆写批），平衡一致性 20/20/15（45% 干净 GT），
+#    vis_drop 0.12→0.08 保护 occ_cond，适中音频正则（0.045/0.14/0.25/0.12）+ x_smooth_blind=1.00；
+# 5. 20,000 步 = 1.0 完整 epoch（跨过原第 10k 步悬崖 2× 距离，W7900D 约 1.2 GPU-hours）。
+run:
+  experiment: phigros_masked_5800_rfc0057_v2
+  purpose: train
+  backend: torch
+  runs_dir: runs
+  save_every: 2000
+  log_every: 50
+  keep_last: 3
+  keep_best: 1
+  e2e_every: 0
+  e2e_dir: tests/e2e-val
+  max_wall_hours: 4.0
+  init_from: runs/phigros_masked_5800_rfc0056/20261217-044021/checkpoints/best.pt
+  init_warmstart_surgical: false
+  init_reset_cross_audio_qk: false
+  init_reset_audio_gate: null
+
+data:
+  source: manifest
+  manifest_path: data/processed/pairs_5800_v2.json
+  chart_dir: data/processed/charts
+  feature_dir: data/processed/features
+  window_cache_dir: data/processed/window_cache
+  window_cache_standalone: true
+  window_cache_audio_encoding: uint8_chan
+  split_train: train
+  split_val: val
+  provenance:
+    source: "https://api.phira.cn/chart（Phira 官方 API，见 docs/knowledges/phira-dataset-survey.md）"
+    query: "type=3（any）全量分页 pageNum=30（322 页，实测 9651 张）；BeatMorph-Phira-5.8K-v2 (Train 5400 / Val 200 / Test 200, CLEANING_VERSION=3, RFC-0054/0055/0056/0057-v2)"
+    fetched_at: "2026-09-26T15:22:18.020816+00:00"
+    purpose: train
+    script: "scripts/fetch_phira.py"
+    script_version: "1.0.0"
+  t_window: 192
+  x_bins: 128
+  k_max: 128
+  occlusion_ratio: 0.5
+  occlusion_schedule: cosine
+  occlusion_granularity: event
+  clean_chart: true
+  world_space_tracks: true
+  permute_lines: true
+  epoch_remask: true
+  mixed_occlusion: true
+  full_mask_prob: 0.385
+  stage_slice_prob: 0.80
+  multi_bpm_batch: true
+  fast_sparse_targets: true
+  scorable_target: false
+  index_jobs: 12
+  tau_end_policy: audio
+  chart_cache_size: 8
+  feature_cache_size: 2
+  workers: 8
+  plan_window_shuffle: true
+  max_samples: null
+
+model:
+  mask_lambda: true
+  d_model: 256
+  n_heads: 4
+  n_layers: 6
+  window: 48
+  global_period: 4
+  k_max: 128
+  dropout: 0.1
+  attn_dropout: 0.0
+  head: factorized
+  global_mode: axial
+  track_dropout: 0.4
+  audio_dim: 1024
+  head_skip: false
+  audio_align: true
+  head_tau_bias: true
+  periodic_tau_bias: true
+  head_cell_tau_bias: false
+  stage_routing: true
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
+  audio_time_mask_prob: 0.25
+  audio_time_mask_max_s: 0.4
+  audio_feat_dropout: 0.14
+  audio_noise_std: 0.045
+  audio_trans_regularize: true
+  audio_trans_dropout: 0.12
+  x_smooth_sigma_bins: 0.40
+  x_smooth_blind_sigma_bins: 1.00
+  audio_rope: false
+  audio_alibi: true
+  occ_cond: true
+  cum_audio_trans: true
+  chord_aux_weight: 0.15
+  blind_line_gate_suppression: false
+
+optim:
+  lr: 0.00007
+  weight_decay: 0.01
+  audio_weight_decay: 0.03
+  ema_decay: 0.999
+  warmup_steps: 500
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
+  batch_size: 32
+  grad_accum_steps: 1
+  grad_clip_norm: 10.0
+  train_head_only: false
+  freeze_prefixes: []
+  anchor_l2_weight: 0.4
+  anchor_high_prefixes:
+    - "layers.3."
+    - "layers.4."
+    - "layers.5."
+    - "occ_cond_"
+  anchor_high_l2_weight: 6.0
+  anchor_high_lr_scale: 0.30
+  max_steps: 20000
+  val_every: 1000
+  val_windows: 512
+  val_batch: 16
+  cell_entropy_weight: 0.0
+  consistency_rollout_prob: 0.20
+  consistency_noisy_vis_prob: 0.20
+  consistency_df_prefix_prob: 0.15
+  consistency_vis_x_jitter_std: 1.5
+  consistency_vis_drop_prob: 0.08
+  consistency_vis_chan_flip_prob: 0.04
+  consistency_rollout_rate_scale: 1.05
+  consistency_rollout_temp: 0.65
+  vram_hygiene_gib: 38.0
+  max_vram_fraction: null
+  precision: bf16-mixed
+  seed: 0
+
+gates:
+  required: true
+  smoke_max_samples: 8
+  gate_samples: 200
+  overfit_steps: 300
+  overfit_target_ratio: 0.1
+  baseline_steps: 100
+  baseline_samples: 16
+  baseline_chunks: 16

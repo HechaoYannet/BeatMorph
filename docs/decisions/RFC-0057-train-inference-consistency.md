@@ -71,3 +71,14 @@
 
 - 前置研究报告：[train_inference_consistency_research.md](file:///C:/Users/UnSultan/.gemini/antigravity/brain/36942625-5132-4195-98a5-01848b044e33/train_inference_consistency_research.md)
 - 上游基座与校准：RFC-0055（Audio-ALiBi / `occ_cond` / `chord_head`）、RFC-0056（抗音频记忆化 / EMA / `best_blind.pt`）
+
+## 附录 A：首轮 C6 后半段 `blind_ratio` 恶化根因与 `C6-v2` 修正（2026-12-17）
+
+- **观测现象**：首轮 `C6`（30,000 步）在 `step 5k`（`best_blind=0.45471`）与 `step 8k`（`best=0.27186`）达优后，第 `10k` 步起 `val/blind_ratio` 跳涨并持续恶化至 `0.46420`（`step 30k`）。
+- **因果定位（双向权重置换 + Train/Val 泛化差 + 6 组 10k 消融 + WiSE-FT 几何）**：
+  1. **92% 盲生过拟合集中于 `layers.3..5`**（`C6_30k` `trBL 0.4424→0.4263` 而 `vlBL 0.4547→0.4642`，`gapBL` 翻倍 `+0.0187→+0.0380`；仅回退 `layers.3..5` 至 `C5` 立刻将 `vlBL` 压至 `0.44997`、`gapBL` 压回 `+0.02031`；音频通路实为净正向，证伪“音频记忆化”猜想）；`occ_cond` 漂移拉坏低遮盖 Mirror Gap（`m30 +0.079`）。
+  2. **硬冻结（`α_high=0`）与纯重正则均次优**：硬冻结配轻正则会引发“水床效应”（过拟合转移进 `L0..2+head`），配 `C5` 重正则则压死盲生学习（`vlBL=0.459–0.461`）。
+  3. **分层 `WiSE-FT` 实证帕累托最优点**：`WiSE(α_low=1.00, α_high=0.25–0.35)` 同时创全项目新低 `vlBL=0.45249`、`df_suffix=0.31922`、`m30=0.59151`、`gapBL=+0.0241`。
+- **`C6-v2` 工程落地**（[phigros_masked_5800_rfc0057_v2_amd.yaml](../../configs/phigros_masked_5800_rfc0057_v2_amd.yaml)）：
+  - `OptimConfig` 新增 `freeze_prefixes` 与解耦非对称 **L2-SP 权重锚定 + 分层差异学习率**（`anchor_l2_weight=0.4`、`anchor_high_prefixes=["layers.3.","layers.4.","layers.5.","occ_cond_"]`、`anchor_high_l2_weight=6.0`、`anchor_high_lr_scale=0.30`），在优化步内以 `torch._foreach_lerp_` 零开销原生收敛至 `(α_low≈1.0, α_high≈0.30)`；
+  - 有效盲生占比由 `15%` 补回 `25%`（`full_mask_prob=0.385`），一致性配比调至 `20/20/15`（`vis_drop=0.08`），适中音频正则（`0.045/0.14/0.25/0.12`, `x_smooth_blind=1.00`），训练 `20,000` 步（`1.0` Epoch）。

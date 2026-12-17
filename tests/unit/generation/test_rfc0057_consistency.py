@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -293,7 +295,7 @@ def test_tier1_consistency_batch_transforms_and_config_validation() -> None:
                 source="test",
                 query="test",
                 fetched_at="2026-12-17T00:00:00Z",
-                purpose="test",
+                purpose="train",
                 script="test",
                 script_version="1",
             ),
@@ -305,3 +307,211 @@ def test_tier1_consistency_batch_transforms_and_config_validation() -> None:
     )
     problems = validate_config(bad_cfg)
     assert any("consistency" in msg for msg in problems)
+
+
+def test_optim_freeze_prefixes_schema_and_train_loop(tmp_path: Path) -> None:
+    """`optim.freeze_prefixes` 支持 YAML 往返、校验非法输入，并在 `init_from` 续训中精准冻结目标张量。"""
+    from beatmorph.infra.artifacts import RunArtifacts
+    from beatmorph.infra.checkpoint import save_checkpoint
+    from beatmorph.infra.config.loading import config_from_mapping
+    from beatmorph.infra.config.schema import config_to_dict
+    from beatmorph.infra.smoke import SmokeBatchSource
+    from beatmorph.infra.train_loop import train
+
+    init_ckpt = tmp_path / "init.pt"
+    cfg = TrainConfig(
+        model=ModelSchema(d_model=32, n_heads=2, n_layers=2, window=8, k_max=4),
+        data=DataConfig(
+            source="synthetic",
+            k_max=4,
+            t_window=16,
+            x_bins=16,
+            max_samples=4,
+            provenance=DataProvenanceConfig(
+                source="test",
+                query="test",
+                fetched_at="2026-12-17T00:00:00Z",
+                purpose="train",
+                script="test",
+                script_version="1",
+            ),
+        ),
+        optim=OptimConfig(
+            lr=1e-2,
+            ema_decay=0.99,
+            batch_size=2,
+            max_steps=2,
+            val_every=0,
+            precision="fp32",
+            freeze_prefixes=("layers.1.",),
+        ),
+    )
+    cfg.run.runs_dir = str(tmp_path)
+    cfg.run.purpose = "smoke"
+    cfg.run.save_every = 2
+    cfg.run.init_from = str(init_ckpt)
+    cfg.gates.required = False
+
+    reloaded = config_from_mapping(config_to_dict(cfg))
+    assert reloaded.optim.freeze_prefixes == ("layers.1.",)
+
+    bad_cfg = TrainConfig(
+        model=cfg.model,
+        data=cfg.data,
+        optim=OptimConfig(freeze_prefixes=("",)),
+    )
+    assert any("freeze_prefixes" in msg for msg in validate_config(bad_cfg))
+
+    bad_conflict = TrainConfig(
+        model=cfg.model,
+        data=cfg.data,
+        optim=OptimConfig(train_head_only=True, freeze_prefixes=("layers.1.",)),
+    )
+    assert any("freeze_prefixes" in msg for msg in validate_config(bad_conflict))
+
+    init_model = MaskedFieldModel(
+        reloaded.model.to_model_config(),
+        FieldGrid(x_bins=16, t_bins=16),
+    )
+    before_l1 = {
+        k: v.detach().clone()
+        for k, v in init_model.state_dict().items()
+        if k.startswith("layers.1.")
+    }
+    before_head = {
+        k: v.detach().clone()
+        for k, v in init_model.state_dict().items()
+        if k.startswith("head.")
+    }
+    assert before_l1
+    save_checkpoint(
+        init_ckpt,
+        model=init_model,
+        optimizer=None,
+        step=0,
+        cfg=reloaded,
+        data_rev="test",
+        git_rev="test",
+        gates_green=True,
+    )
+
+    artifacts = RunArtifacts.create(runs_dir=tmp_path, experiment="freeze_test")
+    source = SmokeBatchSource(reloaded)
+    train(
+        reloaded,
+        source=source,
+        artifacts=artifacts,
+        data_rev="test",
+        gates_green=True,
+        device="cpu",
+    )
+    after = torch.load(
+        artifacts.checkpoints / "step-0000002.pt", map_location="cpu", weights_only=True
+    )["model_state"]
+    for name, orig in before_l1.items():
+        assert torch.equal(after[name], orig), f"frozen param drifted: {name}"
+    assert any(not torch.equal(after[k], before_head[k]) for k in before_head)
+
+
+def test_optim_l2sp_anchor_and_v2_yaml(tmp_path: Path) -> None:
+    """RFC-0057 v2 非对称 L2-SP 锚定与分层差异学习率契约测试 + 生产 YAML 校验。"""
+    from beatmorph.infra.config.loading import config_from_mapping, load_config
+    from beatmorph.infra.config.schema import config_to_dict
+    from beatmorph.infra.train_loop import _build_optimizer, _L2SPAnchor
+
+    # 1. 生产 C6-v2 YAML 必须完整通过结构与取值校验
+    v2_cfg = load_config(
+        config_name="phigros_masked_5800_rfc0057_v2_amd",
+        directory=Path(__file__).resolve().parents[3] / "configs",
+    )
+    assert v2_cfg.optim.anchor_high_prefixes == (
+        "layers.3.",
+        "layers.4.",
+        "layers.5.",
+        "occ_cond_",
+    )
+    assert v2_cfg.optim.anchor_high_lr_scale == pytest.approx(0.30)
+    assert v2_cfg.optim.anchor_high_l2_weight == pytest.approx(6.0)
+    assert v2_cfg.optim.anchor_l2_weight == pytest.approx(0.4)
+
+    # 2. 分层差异学习率与解耦 L2-SP 向 W_0 精确弹性收缩
+    cfg = TrainConfig(
+        model=ModelSchema(d_model=32, n_heads=2, n_layers=2, window=8, k_max=4),
+        data=DataConfig(
+            source="synthetic",
+            k_max=4,
+            t_window=16,
+            x_bins=16,
+            max_samples=4,
+            provenance=DataProvenanceConfig(
+                source="test",
+                query="test",
+                fetched_at="2026-12-17T00:00:00Z",
+                purpose="train",
+                script="test",
+                script_version="1",
+            ),
+        ),
+        optim=OptimConfig(
+            lr=1e-2,
+            weight_decay=0.01,
+            decouple_norm_wd=True,
+            anchor_l2_weight=1.0,
+            anchor_high_prefixes=("layers.1.",),
+            anchor_high_l2_weight=10.0,
+            anchor_high_lr_scale=0.25,
+        ),
+    )
+    reloaded = config_from_mapping(config_to_dict(cfg))
+    model = MaskedFieldModel(
+        reloaded.model.to_model_config(),
+        FieldGrid(x_bins=16, t_bins=16),
+    )
+    opt = _build_optimizer(model, reloaded)
+    lr_scales = {float(g.get("lr_scale", 1.0)) for g in opt.param_groups}
+    assert lr_scales == {0.25, 1.0}
+    # 高锚定组 weight_decay 应置零（由 L2-SP 负责拉向 W_0）
+    assert all(
+        float(g["weight_decay"]) == 0.0
+        for g in opt.param_groups
+        if float(g.get("lr_scale", 1.0)) == 0.25
+    )
+
+    w0 = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    anchor = _L2SPAnchor(
+        model,
+        anchor_state=w0,
+        base_weight=1.0,
+        high_prefixes=("layers.1.",),
+        high_weight=10.0,
+        high_lr_scale=0.25,
+    )
+    assert anchor.active
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    dist_before_hi = sum(
+        float((p.detach() - w0[n]).norm())
+        for n, p in model.named_parameters()
+        if n.startswith("layers.1.")
+    )
+    dist_before_lo = sum(
+        float((p.detach() - w0[n]).norm())
+        for n, p in model.named_parameters()
+        if n.startswith("head.")
+    )
+    anchor.step(current_lr=0.1)
+    dist_after_hi = sum(
+        float((p.detach() - w0[n]).norm())
+        for n, p in model.named_parameters()
+        if n.startswith("layers.1.")
+    )
+    dist_after_lo = sum(
+        float((p.detach() - w0[n]).norm())
+        for n, p in model.named_parameters()
+        if n.startswith("head.")
+    )
+    # high 组 alpha = 0.1 * 0.25 * 10 = 0.25 → 距离精确缩为 0.75×；base 组 alpha = 0.1 → 0.90×
+    assert dist_after_hi == pytest.approx(dist_before_hi * 0.75, rel=1e-4)
+    assert dist_after_lo == pytest.approx(dist_before_lo * 0.90, rel=1e-4)
+    assert tmp_path.is_dir()

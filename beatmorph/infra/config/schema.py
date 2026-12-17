@@ -405,6 +405,15 @@ class OptimConfig:
     #: `val_ratio` **0.8867 → 0.7351**（只摊平 x 轴 → **0.6697**）⇒ 它的空间分布比均匀还差，
     #: 代价 0.19-0.28 nats/line，比音频/LR/对齐等任何已测效应大两个数量级。
     cell_entropy_weight: float = 0.0
+    #: RFC-0057 Tier 1 训推一致性训练超参（三项概率全 0 即关闭，零额外开销）。
+    consistency_rollout_prob: float = 0.0
+    consistency_noisy_vis_prob: float = 0.0
+    consistency_df_prefix_prob: float = 0.0
+    consistency_vis_x_jitter_std: float = 1.5
+    consistency_vis_drop_prob: float = 0.12
+    consistency_vis_chan_flip_prob: float = 0.04
+    consistency_rollout_rate_scale: float = 1.05
+    consistency_rollout_temp: float = 0.65
     precision: str = "bf16-mixed"
     seed: int = 0
 
@@ -667,6 +676,21 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         problems.append(
             f"optim.cell_entropy_weight 必须 >= 0（0 = 关闭），得到 {optim.cell_entropy_weight}"
         )
+    try:
+        from beatmorph.generation.rollout_train import ConsistencyTrainConfig
+
+        ConsistencyTrainConfig(
+            rollout_prob=float(optim.consistency_rollout_prob),
+            noisy_vis_prob=float(optim.consistency_noisy_vis_prob),
+            df_prefix_prob=float(optim.consistency_df_prefix_prob),
+            vis_x_jitter_std=float(optim.consistency_vis_x_jitter_std),
+            vis_drop_prob=float(optim.consistency_vis_drop_prob),
+            vis_chan_flip_prob=float(optim.consistency_vis_chan_flip_prob),
+            rollout_rate_scale=float(optim.consistency_rollout_rate_scale),
+            rollout_temp=float(optim.consistency_rollout_temp),
+        )
+    except ValueError as exc:
+        problems.append(f"optim.consistency_* 不合法：{exc}")
     if optim.max_vram_fraction is not None and (
         not math.isfinite(float(optim.max_vram_fraction))
         or float(optim.max_vram_fraction) <= 0.0

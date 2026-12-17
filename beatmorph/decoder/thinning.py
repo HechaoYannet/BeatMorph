@@ -74,6 +74,12 @@ DEFAULT_FLANK_MIN_SHARE: Final[float] = 0.15
 DEFAULT_PHYSICAL_MIN_TOKEN_ONSET_MASS: Final[float] = 0.20
 DEFAULT_PHYSICAL_MIN_HALFBEAT_ONSET_MASS: Final[float] = 0.28
 _SILENCE_HALFBEAT_RADIUS_BEATS: Final[float] = 0.25
+#: RFC-0057 舞台级多押离散 Copula 解码默认阈值（仅在提供 chord_probs 时激活）。
+DEFAULT_CHORD_P_GE2_THRESHOLD: Final[float] = 0.40
+DEFAULT_CHORD_MIN_STAGE_MASS: Final[float] = 0.35
+DEFAULT_CHORD_COPULA_ALPHA: Final[float] = 0.70
+_CHORD_BUCKET_GE3_MEAN: Final[float] = 3.15
+_CHORD_MAX_STAGE_CONCURRENCY: Final[float] = 4.0
 
 
 class ThinningBoundError(RuntimeError):
@@ -124,6 +130,10 @@ class ThinningConfig:
     max_hold_beats: float = DEFAULT_MAX_HOLD_BEATS
     min_token_onset_mass: float = 0.0
     min_halfbeat_onset_mass: float = 0.0
+    chord_copula: bool = False
+    chord_p_ge2_threshold: float = DEFAULT_CHORD_P_GE2_THRESHOLD
+    chord_min_stage_mass: float = DEFAULT_CHORD_MIN_STAGE_MASS
+    chord_copula_alpha: float = DEFAULT_CHORD_COPULA_ALPHA
 
     def __post_init__(self) -> None:
         if self.safety < 1.0:
@@ -151,10 +161,22 @@ class ThinningConfig:
             raise ValueError(
                 f"min_halfbeat_onset_mass 必须 >= 0，得到 {self.min_halfbeat_onset_mass!r}",
             )
+        if not 0.0 <= self.chord_p_ge2_threshold <= 1.0:
+            raise ValueError(
+                f"chord_p_ge2_threshold 必须落在 [0, 1]，得到 {self.chord_p_ge2_threshold!r}",
+            )
+        if self.chord_min_stage_mass < 0.0:
+            raise ValueError(
+                f"chord_min_stage_mass 必须 >= 0，得到 {self.chord_min_stage_mass!r}",
+            )
+        if not 0.0 <= self.chord_copula_alpha <= 1.0:
+            raise ValueError(
+                f"chord_copula_alpha 必须落在 [0, 1]，得到 {self.chord_copula_alpha!r}",
+            )
 
     @classmethod
-    def phigros_physical(cls, *, seed: int = 0) -> ThinningConfig:
-        """Phigros 物理可玩解码配置：亚泊松无偏计数 + 静默尾抑 + 贴图硬核排斥 + 纤维耦合 Hold。"""
+    def phigros_physical(cls, *, seed: int = 0, chord_copula: bool = True) -> ThinningConfig:
+        """Phigros 物理可玩解码配置：亚泊松无偏计数 + 静默尾抑 + 硬核排斥 + 纤维耦合 Hold + 多押 Copula。"""
         return cls(
             seed=seed,
             count_mode="sub_poisson",
@@ -162,6 +184,7 @@ class ThinningConfig:
             coupled_holds=True,
             min_token_onset_mass=DEFAULT_PHYSICAL_MIN_TOKEN_ONSET_MASS,
             min_halfbeat_onset_mass=DEFAULT_PHYSICAL_MIN_HALFBEAT_ONSET_MASS,
+            chord_copula=chord_copula,
         )
 
 
@@ -460,7 +483,9 @@ def _suppress_diffuse_silence_noise(
         return 0.0
     onset_tok = active_lam[..., onset_sub].sum(axis=(1, 2, 3)) * vols
     radius = max(1, round(_SILENCE_HALFBEAT_RADIUS_BEATS / d_tau))
-    nb_mass = np.convolve(onset_tok, np.ones(2 * radius + 1, dtype=np.float64), mode="same")
+    # 当窗口长度短于半拍卷积核时，截取居中切片使 nb_mass 与 onset_tok 严格等长
+    full_conv = np.convolve(onset_tok, np.ones(2 * radius + 1, dtype=np.float64), mode="full")
+    nb_mass = full_conv[radius : radius + onset_tok.size]
     quiet = (onset_tok < settings.min_token_onset_mass) & (
         nb_mass < settings.min_halfbeat_onset_mass
     )
@@ -618,12 +643,213 @@ def _decode_thinning_physical(  # noqa: PLR0912, PLR0915
     return events, stats
 
 
+def _decode_thinning_chord_copula(  # noqa: PLR0912, PLR0915
+    values: FloatArray,
+    chord_probs: FloatArray,
+    grid: FieldGrid,
+    spec: ChartFieldSpec,
+    settings: ThinningConfig,
+) -> tuple[list[FieldEvent], dict[str, float]]:
+    """RFC-0057 舞台级多押离散 Copula 解码：在高多押置信时间片上破除单线独立亚泊松多押天花板。"""
+    cells = block_cells(settings, grid)
+    d_tau = grid.d_tau
+    vols = cell_volumes(grid)
+    rng = np.random.default_rng(settings.seed)
+    refrac_bins = (
+        max(0, math.ceil(settings.refrac_width / spec.dx) - 1) if settings.refrac_width > 0.0 else 0
+    )
+    hold_fiber_tol_bins = max(1, round(RPE_NOTE_HALF_WIDTH / spec.dx))
+    max_hold_bins = min(grid.t_bins, max(1, round(settings.max_hold_beats / d_tau)))
+
+    k_lines, t_bins, x_bins, _sides, n_channels = values.shape
+    active_channels = tuple(
+        ch for ch in range(n_channels) if not (settings.coupled_holds and ch == HOLD_END_CHANNEL)
+    )
+    sub_of_channel = {ch: idx for idx, ch in enumerate(active_channels)}
+    active_all = np.array(values[..., list(active_channels)], dtype=np.float64, copy=True)
+
+    suppressed_noise_mass = 0.0
+    n_empty_lines = 0
+    for k_i in range(k_lines):
+        suppressed_noise_mass += _suppress_diffuse_silence_noise(
+            active_all[k_i],
+            vols,
+            active_channels=active_channels,
+            settings=settings,
+            d_tau=d_tau,
+        )
+        if float(active_all[k_i].sum()) <= 0.0:
+            n_empty_lines += 1
+
+    stage_mu = active_all.sum(axis=(0, 2, 3, 4)) * vols
+    p_ge2 = chord_probs[:, 2] + chord_probs[:, 3]
+    is_copula_t = (stage_mu >= float(settings.chord_min_stage_mass)) & (
+        p_ge2 >= float(settings.chord_p_ge2_threshold)
+    )
+
+    per_line_sampled: dict[int, list[tuple[int, FieldEvent]]] = defaultdict(list)
+    n_candidates = 0
+    n_flank_rejected = 0
+    n_copula_slices = 0
+
+    for t_idx in range(t_bins):
+        tau_val = (float(t_idx) + 0.5) * d_tau
+        if bool(is_copula_t[t_idx]):
+            n_copula_slices += 1
+            pc = chord_probs[t_idx]
+            p_pos = np.array([pc[1], pc[2], pc[3]], dtype=np.float64)
+            p_pos_sum = float(p_pos.sum())
+            if p_pos_sum > 1e-9:
+                p_pos = p_pos / p_pos_sum
+                e_chord = float(
+                    p_pos[0] + 2.0 * p_pos[1] + _CHORD_BUCKET_GE3_MEAN * p_pos[2],
+                )
+            else:
+                e_chord = float(stage_mu[t_idx])
+            mu_blend = float(stage_mu[t_idx]) + float(settings.chord_copula_alpha) * max(
+                0.0,
+                e_chord - float(stage_mu[t_idx]),
+            )
+            mu_blend = min(mu_blend, _CHORD_MAX_STAGE_CONCURRENCY)
+            base_n = math.floor(mu_blend)
+            n_draw = base_n + (1 if rng.random() < (mu_blend - base_n) else 0)
+            n_candidates += n_draw
+            if n_draw <= 0:
+                continue
+            work = active_all[:, t_idx, :, :, :].copy()
+            conf = float(stage_mu[t_idx] / d_tau)
+            for _ in range(n_draw):
+                flat = work.reshape(-1)
+                tot = float(flat.sum())
+                if tot <= 1e-12:
+                    break
+                pick = int(rng.choice(flat.size, p=flat / tot))
+                k_u, x_u, s_u, c_u = np.unravel_index(pick, work.shape)
+                k_int, x_int, s_int, c_sub_int = int(k_u), int(x_u), int(s_u), int(c_u)
+                ch_orig = active_channels[c_sub_int]
+                ev = FieldEvent(
+                    line_id=k_int,
+                    tau=tau_val,
+                    x_bin=x_int,
+                    side=side_from_index(s_int),
+                    channel=ch_orig,
+                    confidence=conf,
+                )
+                per_line_sampled[k_int].append((t_idx, ev))
+                if refrac_bins > 0:
+                    _apply_hardcore_inhibition(
+                        work[k_int],
+                        x_bin=x_int,
+                        side_ch=s_int,
+                        orig_channel=ch_orig,
+                        active_channels=active_channels,
+                        sub_of_channel=sub_of_channel,
+                        refrac_bins=refrac_bins,
+                        x_bins=x_bins,
+                    )
+                else:
+                    work[k_int, x_int, s_int, c_sub_int] = 0.0
+            continue
+
+        for k_i in range(k_lines):
+            lam_tok = float(active_all[k_i, t_idx].sum() * vols[t_idx])
+            if lam_tok <= 0.0:
+                continue
+            base_n = math.floor(lam_tok)
+            n_draw = base_n + (1 if rng.random() < (lam_tok - base_n) else 0)
+            n_candidates += n_draw
+            if n_draw <= 0:
+                continue
+            slab_cur = active_all[k_i, t_idx].copy()
+            m0 = float(slab_cur.sum())
+            if m0 <= 0.0:
+                continue
+            conf = float(lam_tok / d_tau)
+            for draw_i in range(n_draw):
+                m_rem = float(slab_cur.sum())
+                if m_rem <= 0.0:
+                    break
+                if (
+                    refrac_bins > 0
+                    and draw_i >= 1
+                    and (m_rem / m0) < settings.flank_min_share
+                    and rng.random() >= (m_rem / m0)
+                ):
+                    n_flank_rejected += 1
+                    break
+                xb, sb, c_sub = sample_mark(slab_cur, rng, mode=settings.mark_mode)
+                cb = active_channels[c_sub]
+                ev = FieldEvent(
+                    line_id=k_i,
+                    tau=tau_val,
+                    x_bin=xb,
+                    side=side_from_index(sb),
+                    channel=cb,
+                    confidence=conf,
+                )
+                per_line_sampled[k_i].append((t_idx, ev))
+                if refrac_bins > 0:
+                    _apply_hardcore_inhibition(
+                        slab_cur,
+                        x_bin=xb,
+                        side_ch=sb,
+                        orig_channel=cb,
+                        active_channels=active_channels,
+                        sub_of_channel=sub_of_channel,
+                        refrac_bins=refrac_bins,
+                        x_bins=x_bins,
+                    )
+
+    events: list[FieldEvent] = []
+    for k_i in range(k_lines):
+        ls = sorted(per_line_sampled.get(k_i, []), key=lambda item: item[0])
+        if not ls:
+            continue
+        events.extend(ev for _t, ev in ls)
+        if settings.coupled_holds:
+            events.extend(
+                _resolve_coupled_hold_ends(
+                    line_id=k_i,
+                    line_sampled=ls,
+                    values=values,
+                    vols=vols,
+                    grid=grid,
+                    spec=spec,
+                    hold_fiber_tol_bins=hold_fiber_tol_bins,
+                    max_hold_bins=max_hold_bins,
+                    rng=rng,
+                ),
+            )
+
+    events.sort(
+        key=lambda event: (event.line_id, event.tau, event.x_bin, int(event.side), event.channel),
+    )
+    stats = {
+        "d2_seed": float(settings.seed),
+        "d2_safety": float(settings.safety),
+        "d2_block_cells": float(cells),
+        "d2_mark_mode_joint": 1.0 if settings.mark_mode == "joint" else 0.0,
+        "d2_sub_poisson": 1.0,
+        "d2_refrac_bins": float(refrac_bins),
+        "d2_coupled_holds": 1.0 if settings.coupled_holds else 0.0,
+        "d2_n_flank_rejected": float(n_flank_rejected),
+        "d2_suppressed_noise_mass": float(suppressed_noise_mass),
+        "d2_copula_slices": float(n_copula_slices),
+        "d2_n_candidates": float(n_candidates),
+        "d2_n_events": float(len(events)),
+        "d2_n_restarts": 0.0,
+        "d2_n_empty_lines": float(n_empty_lines),
+    }
+    return events, stats
+
+
 def decode_thinning(
     lam: object,
     grid: FieldGrid,
     spec: ChartFieldSpec,
     *,
     config: ThinningConfig | None = None,
+    chord_probs: object | None = None,
 ) -> tuple[list[FieldEvent], dict[str, float]]:
     """D2：从强度场用 thinning 解出标记点 + 诊断统计（`(events, stats)`）。"""
     settings = ThinningConfig() if config is None else config
@@ -633,6 +859,14 @@ def decode_thinning(
         raise ValueError("decode_thinning 需要已绑定时间轴的网格（t_bins > 0）")
     grid.assert_grid()
     spec.assert_grid()
+
+    if settings.chord_copula and chord_probs is not None:
+        cp = np.asarray(to_numpy(chord_probs), dtype=np.float64)
+        if cp.shape != (grid.t_bins, 4):
+            raise ValueError(
+                f"chord_probs 必须是 (T={grid.t_bins}, 4)，得到 {cp.shape}",
+            )
+        return _decode_thinning_chord_copula(values, cp, grid, spec, settings)
 
     if (
         settings.count_mode == "sub_poisson"

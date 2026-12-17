@@ -38,7 +38,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import time
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,12 +49,16 @@ import numpy as np
 import torch
 
 from beatmorph.core.contracts.phigros import (
+    RPE_STAGE_HALF_HEIGHT,
+    RPE_STAGE_HALF_WIDTH,
+    RPE_TRACK_FIELDS,
     SUBDIVISIONS_PER_BEAT,
     TAU_GRID_DT,
     BpmPoint,
     ChartMeta,
     ChartSource,
     JudgeLine,
+    NoteType,
     PhigrosChart,
     side_index,
 )
@@ -76,7 +82,8 @@ from beatmorph.decoder import (
     subchart_line_order,
     to_numpy,
 )
-from beatmorph.field.grid import FieldGrid, tau_bin_index, tau_to_seconds
+from beatmorph.field.grid import FieldGrid, seconds_to_tau, tau_bin_index, tau_to_seconds
+from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
 from beatmorph.generation.model import MaskedFieldModel
 
 if TYPE_CHECKING:
@@ -544,6 +551,7 @@ _STAT_SUM_KEYS: tuple[str, ...] = (
     "d2_n_empty_lines",
     "d2_n_flank_rejected",
     "d2_suppressed_noise_mass",
+    "d2_copula_slices",
     "line_filter_kept_events",
     "line_filter_dropped_empty_line",
     "line_filter_dropped_invisible",
@@ -663,6 +671,129 @@ class _WindowRun:
     aborted: str | None
 
 
+#: 整曲 `valid_domain_mask` 预计算中判定线横向可玩探测点（由舞台半宽派生）与速度跃变回溯窗口（秒）。
+_VALID_DOM_PROBE_FRACS: tuple[float, float, float] = (-2.0 / 3.0, 0.0, 2.0 / 3.0)
+_VALID_DOM_SPEED_HAZARD_WINDOW_S: float = 5.0
+_VALID_DOM_START_CHECK_S: float = 0.35
+_HOLD_START_CHANNEL: int = int(CHANNEL_INDEX[NoteType.HOLD])
+
+
+def build_song_valid_domain_mask(  # noqa: PLR0912, PLR0915
+    line_filter: LineFilter,
+    full_grid: FieldGrid,
+    n_lines: int,
+) -> np.ndarray:
+    """RFC-0057：整曲一次性向量化预计算 `(K, T_full)` 物理合法域掩码（与 `LineFilter` 逐条同口径）。
+
+    在迭代解码每步前即对不可见/表演/飞出舞台/静止死区掩蔽强度场，将后处理丢弃率压缩 >99% 并消除
+    不可见线幻觉对后续采样步的上下文污染。利用 `line_tracks_at(..., world_space=True)` 一次求值
+    全曲世界系位姿与自线 alpha/speed，仅在速度过零/变号风险窗口内调用精确 `pre_hit_approach_horizon`。
+    """
+    from beatmorph.data.tracks import _track_values_many, line_tracks_at
+    from beatmorph.decoder.events import (
+        _KINEMATIC_MAX_TELEPORT_SPEED,
+        _KINEMATIC_MIN_SPEED,
+        _PRE_HIT_WALK_DT_S,
+        _has_alpha_track,
+        _line_has_speed_track,
+        pre_hit_approach_horizon,
+    )
+
+    chart = line_filter.chart
+    t_full = int(full_grid.t_bins)
+    mask = np.ones((n_lines, t_full), dtype=np.bool_)
+    if t_full <= 0 or n_lines <= 0:
+        return mask
+
+    allowed = line_filter.allowed_lines
+    strict_pos = bool(line_filter.strict_positive_alpha)
+    kin = bool(line_filter.kinematic_filter)
+    speed_req = line_filter.speed_required_lines
+
+    taus = (np.arange(t_full, dtype=np.float64) + 0.5) * float(full_grid.d_tau)
+    abs_times = np.asarray(tau_to_seconds(taus, full_grid.bpm_points), dtype=np.float64)
+    abs_beats = np.asarray(seconds_to_tau(abs_times, chart.bpm_points), dtype=np.float64)
+
+    tracks = line_tracks_at(chart, abs_beats, world_space=True).numpy()
+    f_idx = {name: i for i, name in enumerate(RPE_TRACK_FIELDS)}
+    mx_all = tracks[:, :, f_idx["move_x"]].astype(np.float64)
+    my_all = tracks[:, :, f_idx["move_y"]].astype(np.float64)
+    rot_all = tracks[:, :, f_idx["rotate"]].astype(np.float64)
+    alp_all = tracks[:, :, f_idx["alpha"]].astype(np.float64)
+    spd_all = tracks[:, :, f_idx["speed"]].astype(np.float64)
+
+    half_w = float(RPE_STAGE_HALF_WIDTH)
+    half_h = float(RPE_STAGE_HALF_HEIGHT)
+    probe_xs = np.array([frac * half_w for frac in _VALID_DOM_PROBE_FRACS], dtype=np.float64)
+
+    max_t_s = float(abs_times[-1])
+    t_walk = np.arange(
+        0.0, max_t_s + float(_PRE_HIT_WALK_DT_S), float(_PRE_HIT_WALK_DT_S), dtype=np.float64
+    )
+    b_walk = np.asarray(seconds_to_tau(t_walk, chart.bpm_points), dtype=np.float64)
+    haz_win = max(1, math.ceil(_VALID_DOM_SPEED_HAZARD_WINDOW_S / float(_PRE_HIT_WALK_DT_S)))
+
+    for k in range(n_lines):
+        if allowed is not None and k not in allowed:
+            mask[k, :] = False
+            continue
+        if k >= len(chart.lines) or chart.lines[k].attach_ui is not None:
+            mask[k, :] = False
+            continue
+        line = chart.lines[k]
+        if _has_alpha_track(chart, k):
+            mask[k] &= (alp_all[k] > 0.0) if strict_pos else (alp_all[k] >= 0.0)
+        if not kin:
+            continue
+        rad = np.deg2rad(rot_all[k])
+        wx = mx_all[k, :, None] + probe_xs[None, :] * np.cos(rad)[:, None]
+        wy = my_all[k, :, None] + probe_xs[None, :] * np.sin(rad)[:, None]
+        mask[k] &= np.any((np.abs(wx) <= half_w) & (np.abs(wy) <= half_h), axis=1)
+
+        if not _line_has_speed_track(line):
+            continue
+        mask[k] &= np.abs(spd_all[k]) <= float(_KINEMATIC_MAX_TELEPORT_SPEED)
+        need_speed = speed_req is None or k in speed_req
+        if not need_speed:
+            continue
+        mask[k] &= np.abs(spd_all[k]) >= float(_KINEMATIC_MIN_SPEED)
+
+        v_walk = np.zeros(b_walk.shape, dtype=np.float64)
+        for layer in line.event_layers:
+            if layer.speed:
+                v_walk += _track_values_many(layer.speed, b_walk)
+        bad_w = np.abs(v_walk) < float(_KINEMATIC_MIN_SPEED)
+        flip_w = np.zeros_like(bad_w)
+        if v_walk.size > 1:
+            flip_w[1:] = (v_walk[1:] * v_walk[:-1]) < 0.0
+        hazard_w = bad_w | flip_w
+        if bool(hazard_w.any()):
+            haz_cs = np.cumsum(hazard_w.astype(np.int32))
+            idx_arr = np.arange(hazard_w.size, dtype=np.int64)
+            lo_arr = np.maximum(0, idx_arr - haz_win)
+            prev_cs = np.where(lo_arr > 0, haz_cs[np.maximum(0, lo_arr - 1)], 0)
+            haz_recent = (haz_cs - prev_cs) > 0
+            w_idx = np.clip(
+                np.rint(abs_times / float(_PRE_HIT_WALK_DT_S)).astype(np.int64),
+                0,
+                hazard_w.size - 1,
+            )
+            need_check = mask[k] & (haz_recent[w_idx] | (abs_times < _VALID_DOM_START_CHECK_S))
+        else:
+            need_check = mask[k] & (abs_times < _VALID_DOM_START_CHECK_S)
+        for ti in np.flatnonzero(need_check).tolist():
+            ok, _vis = pre_hit_approach_horizon(
+                chart,
+                line_id=k,
+                t_s=float(abs_times[ti]),
+                note_speed=1.0,
+                speed_required_lines=speed_req,
+            )
+            if not ok:
+                mask[k, ti] = False
+    return mask
+
+
 def _build_prefix_tensors(
     prev_global_events: Sequence[tuple[int, FieldEvent]],
     *,
@@ -671,25 +802,49 @@ def _build_prefix_tensors(
     overlap_bins: int,
     device: torch.device,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    """把已解码前缀区 `[actual_start, actual_start + overlap_bins)` 填入可见初始态。"""
+    """把已解码前缀区 `[actual_start, actual_start + overlap_bins)` 填入可见初始态（Hold 安全过滤）。"""
     if overlap_bins <= 0:
         return None, None
     _b, k, _t_win, x_bins, _sides, _channels = shape
     initial_state = torch.zeros(shape, dtype=torch.float32, device=device)
     initial_occlusion = torch.ones(shape, dtype=torch.bool, device=device)
     initial_occlusion[:, :, :overlap_bins, :, :, :] = False
-    for g_bin, prev_ev in prev_global_events:
-        if actual_start <= g_bin < actual_start + overlap_bins:
-            local_t = g_bin - actual_start
-            if 0 <= prev_ev.line_id < k and 0 <= prev_ev.x_bin < x_bins:
-                initial_state[
-                    0,
-                    prev_ev.line_id,
-                    local_t,
-                    prev_ev.x_bin,
-                    side_index(prev_ev.side),
-                    prev_ev.channel,
-                ] += 1.0
+    in_pref = [
+        (g_bin, prev_ev)
+        for g_bin, prev_ev in prev_global_events
+        if actual_start <= g_bin < actual_start + overlap_bins
+    ]
+    hs_by_line: dict[tuple[int, int], list[tuple[int, FieldEvent]]] = defaultdict(list)
+    he_by_line: dict[tuple[int, int], list[tuple[int, FieldEvent]]] = defaultdict(list)
+    kept_events: list[tuple[int, FieldEvent]] = []
+    for g_bin, prev_ev in in_pref:
+        if prev_ev.channel == _HOLD_START_CHANNEL:
+            hs_by_line[(prev_ev.line_id, side_index(prev_ev.side))].append((g_bin, prev_ev))
+        elif prev_ev.channel == HOLD_END_CHANNEL:
+            he_by_line[(prev_ev.line_id, side_index(prev_ev.side))].append((g_bin, prev_ev))
+        else:
+            kept_events.append((g_bin, prev_ev))
+    for key, starts in hs_by_line.items():
+        ends = sorted(he_by_line.get(key, []), key=lambda item: item[0])
+        used_end = [False] * len(ends)
+        for gs, ev_s in sorted(starts, key=lambda item: item[0]):
+            for idx_e, (ge, ev_e) in enumerate(ends):
+                if not used_end[idx_e] and ge > gs and abs(ev_e.x_bin - ev_s.x_bin) <= 2:
+                    used_end[idx_e] = True
+                    kept_events.append((gs, ev_s))
+                    kept_events.append((ge, ev_e))
+                    break
+    for g_bin, prev_ev in kept_events:
+        local_t = g_bin - actual_start
+        if 0 <= prev_ev.line_id < k and 0 <= prev_ev.x_bin < x_bins:
+            initial_state[
+                0,
+                prev_ev.line_id,
+                local_t,
+                prev_ev.x_bin,
+                side_index(prev_ev.side),
+                prev_ev.channel,
+            ] += 1.0
     return initial_state, initial_occlusion
 
 
@@ -705,6 +860,7 @@ def _decode_window_suffix(
     method: str,
     line_filter: LineFilter | None,
     decode_stats: dict[str, float],
+    chord_probs_np: Dynamic = None,
 ) -> tuple[list[FieldEvent], FieldGrid, Any, float, dict[str, float], float]:
     """裁剪并解码当前窗的非重叠后缀场 `[actual_start + overlap_bins, actual_start + t_win)`。"""
     from beatmorph.decoder import decode_thinning
@@ -715,6 +871,11 @@ def _decode_window_suffix(
     suffix_start_bin = actual_start + overlap_bins
     suffix_len = t_win - overlap_bins
     lam_suffix = lam_np if overlap_bins == 0 else lam_np[:, overlap_bins:, ...]
+    chord_suffix = (
+        None
+        if chord_probs_np is None
+        else (chord_probs_np if overlap_bins == 0 else chord_probs_np[overlap_bins:, :])
+    )
     suffix_grid = (
         windows.window_grid(index)
         if overlap_bins == 0
@@ -731,7 +892,13 @@ def _decode_window_suffix(
     field_events, stats = (
         decode_peaks(lam_suffix, suffix_grid, suffix_spec, config=peak)
         if method == "peaks"
-        else decode_thinning(lam_suffix, suffix_grid, suffix_spec, config=thinning_cfg)
+        else decode_thinning(
+            lam_suffix,
+            suffix_grid,
+            suffix_spec,
+            config=thinning_cfg,
+            chord_probs=chord_suffix,
+        )
     )
     _accumulate_decode_stats(decode_stats, stats)
     if line_filter is not None:
@@ -788,6 +955,11 @@ def _run_windows(
     windows_done = 0
     total_windows = windows.n_windows()
     t_win = int(windows.t_window)
+    song_valid_dom = (
+        build_song_valid_domain_mask(line_filter, windows.grid, windows.n_lines())
+        if line_filter is not None
+        else None
+    )
     emitted_until_bin = 0
     prev_global_events: list[tuple[int, FieldEvent]] = []
     was_training = bool(getattr(model, "training", False))
@@ -797,11 +969,18 @@ def _run_windows(
             batch = windows.batch(index).to(device)
             win_sampling = (
                 replace(sampling, seed=int(inputs.seed) + index)
-                if sampling.state_fill == "marginal_counts"
+                if sampling.state_fill in ("marginal_counts", "holdsafe_counts")
                 else sampling
             )
             actual_start = windows.actual_start_bin(index)
             actual_end = actual_start + t_win
+            if song_valid_dom is not None:
+                win_vdom = (
+                    torch.from_numpy(song_valid_dom[:, actual_start:actual_end])
+                    .unsqueeze(0)
+                    .to(device=device)
+                )
+                batch = replace(batch, valid_domain_mask=win_vdom)
             overlap_bins = (
                 0 if index == 0 else max(0, min(t_win - 1, emitted_until_bin - actual_start))
             )
@@ -820,6 +999,11 @@ def _run_windows(
                     initial_state=initial_state,
                     initial_occlusion=initial_occlusion,
                 )
+            chord_probs_np = (
+                torch.softmax(output.chord_logits[0].float(), dim=-1).detach().cpu().numpy()
+                if output.chord_logits is not None
+                else None
+            )
             field_events, suffix_grid, suffix_spec, suffix_origin_s, stats, max_hold_beats = (
                 _decode_window_suffix(
                     to_numpy(output.lam[0]),
@@ -832,6 +1016,7 @@ def _run_windows(
                     method=method,
                     line_filter=line_filter,
                     decode_stats=decode_stats,
+                    chord_probs_np=chord_probs_np,
                 )
             )
             if len(field_events) > max_events - len(events):
@@ -1187,6 +1372,8 @@ def write_artifact(result: E2EResult, *, step: int, root: Path) -> Path:
             "confidence": sampling_defaults.confidence,
             "state_fill": sampling_defaults.state_fill,
             "reveal_granularity": sampling_defaults.reveal_granularity,
+            "x_temperature": sampling_defaults.x_temperature,
+            "state_fill_rate_scale": sampling_defaults.state_fill_rate_scale,
             "seed": sampling_defaults.seed,
         },
         "decode": {
@@ -1270,6 +1457,7 @@ __all__ = [
     "LineFilter",
     "axis_end_seconds",
     "build_e2e_windows",
+    "build_song_valid_domain_mask",
     "estimate_audio_phase_offsets",
     "find_corpus_row",
     "generate_chart",

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -27,7 +28,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from beatmorph.core.contracts.phigros import RPE_NOTE_WIDTH_RATIO_BASE, NoteType
+from beatmorph.core.contracts.phigros import (
+    RPE_NOTE_HALF_WIDTH,
+    RPE_NOTE_WIDTH_RATIO_BASE,
+    NoteType,
+)
 from beatmorph.field.target import CHANNEL_INDEX, HOLD_END_CHANNEL
 from beatmorph.generation.batch import FieldBatch, FieldOutput
 from beatmorph.generation.losses import cumulative_lambda_batched
@@ -37,8 +42,8 @@ from beatmorph.generation.model import MaskedFieldModel
 Confidence = Literal["event_count", "peak_salience", "variance", "stratified"]
 #: 保留比例 schedule
 Schedule = Literal["linear", "cosine"]
-#: 被保留位置的写入方式：离散确定计数 / 边缘比例空间峰值计数 / 二值「已确证」 / 直接写入 lambda
-StateFill = Literal["counts", "marginal_counts", "binary", "lambda"]
+#: 被保留位置的写入方式：离散确定计数 / 边缘比例空间峰值计数 / Hold安全随机回填 / 二值 / 直接写入 lambda
+StateFill = Literal["counts", "marginal_counts", "holdsafe_counts", "binary", "lambda"]
 #: 迭代揭示粒度：整 token `(b, k, t)` / 单格 / 整舞台时间片 `(b, :, t)`（RFC-0050 R3）
 RevealGranularity = Literal["token", "cell", "stage"]
 
@@ -50,6 +55,11 @@ MIN_STEPS: int = 2
 DEFAULT_STRATIFIED_ACTIVE_THRESHOLD: float = 0.05
 #: 分层锚点选择时舞台期望截断上限（允许 3/4 押高密度拍参与锚点排序）
 _STRATIFIED_MAX_STAGE_MU: float = 4.0
+#: RFC-0057 Hold 安全随机回填默认参数（空间锐化温度 / 轻微速率补偿 / 最大纤维跨度拍数）
+DEFAULT_HOLDSAFE_X_TEMPERATURE: float = 0.35
+DEFAULT_HOLDSAFE_RATE_SCALE: float = 1.05
+DEFAULT_HOLDSAFE_MAX_HOLD_BEATS: float = 4.0
+_HOLDSAFE_FALLBACK_HOLD_BEATS: float = 1.0 / 12.0
 #: 经验贝叶斯风格边缘校准的默认伪计数先验与边界限制
 _DEFAULT_STYLE_PRIOR_EVENTS: float = 8.0
 _STYLE_CALIBRATION_MIN_ETA: float = 1.25
@@ -104,6 +114,9 @@ class SamplingConfig:
     style_cfg_scale: float = 1.0
     style_marginal_calibration: bool = False
     style_calibration_prior_events: float = _DEFAULT_STYLE_PRIOR_EVENTS
+    x_temperature: float = 1.0
+    state_fill_rate_scale: float = 1.0
+    max_hold_beats: float = DEFAULT_HOLDSAFE_MAX_HOLD_BEATS
 
     @classmethod
     def phigros_stage(
@@ -114,18 +127,23 @@ class SamplingConfig:
         onset_logit_bias: tuple[float, float, float, float] | None = None,
         style_cfg_scale: float = 1.0,
         style_marginal_calibration: bool = True,
+        state_fill: StateFill = "holdsafe_counts",
+        x_temperature: float = DEFAULT_HOLDSAFE_X_TEMPERATURE,
+        state_fill_rate_scale: float = DEFAULT_HOLDSAFE_RATE_SCALE,
     ) -> SamplingConfig:
-        """RFC-0050 R3 升级预设：舞台时间片同步分层揭示 + 边缘比例空间峰值 NMS 状态回填。"""
+        """RFC-0050 R3 / RFC-0057 生产预设：整舞台同步分层揭示 + 无孤儿 Hold 安全随机状态回填。"""
         return cls(
             steps=steps,
             schedule="cosine",
             confidence="stratified",
-            state_fill="marginal_counts",
+            state_fill=state_fill,
             reveal_granularity="stage",
             seed=seed,
             onset_logit_bias=onset_logit_bias,
             style_cfg_scale=style_cfg_scale,
             style_marginal_calibration=style_marginal_calibration,
+            x_temperature=x_temperature,
+            state_fill_rate_scale=state_fill_rate_scale,
         )
 
     def __post_init__(self) -> None:
@@ -148,6 +166,17 @@ class SamplingConfig:
                 "style_calibration_prior_events 必须为有限正数，"
                 f"得到 {self.style_calibration_prior_events!r}",
             )
+        if not math.isfinite(float(self.x_temperature)) or float(self.x_temperature) < 0.0:
+            raise ValueError(f"x_temperature 必须非负且有限，得到 {self.x_temperature!r}")
+        if (
+            not math.isfinite(float(self.state_fill_rate_scale))
+            or float(self.state_fill_rate_scale) <= 0.0
+        ):
+            raise ValueError(
+                f"state_fill_rate_scale 必须为有限正数，得到 {self.state_fill_rate_scale!r}"
+            )
+        if not math.isfinite(float(self.max_hold_beats)) or float(self.max_hold_beats) <= 0.0:
+            raise ValueError(f"max_hold_beats 必须为有限正数，得到 {self.max_hold_beats!r}")
         if self.onset_logit_bias is not None:
             if len(self.onset_logit_bias) != len(_ONSET_CHANNELS):
                 raise ValueError(
@@ -640,8 +669,8 @@ def _make_fill_generator(
     *,
     device: torch.device,
 ) -> torch.Generator | None:
-    """为 `marginal_counts` 构造隔离的确定性局部随机数发生器（不触碰全局 RNG）。"""
-    if settings.state_fill != "marginal_counts":
+    """为随机计数回填构造隔离的确定性局部随机数发生器（不触碰全局 RNG）。"""
+    if settings.state_fill not in ("marginal_counts", "holdsafe_counts"):
         return None
     gen = torch.Generator(device=device)
     mixed_seed = (
@@ -649,6 +678,125 @@ def _make_fill_generator(
     ) & _TORCH_GEN_MASK
     gen.manual_seed(mixed_seed)
     return gen
+
+
+def _fill_chosen_slices_holdsafe(  # noqa: PLR0912, PLR0915
+    *,
+    state: Tensor,
+    occlusion: Tensor,
+    chosen_bt: Tensor,
+    ec: Tensor,
+    batch: FieldBatch,
+    settings: SamplingConfig,
+    generator: torch.Generator,
+    pending_hold_ends: dict[int, list[tuple[int, int, int, int]]],
+) -> None:
+    """RFC-0057 无孤儿 Hold 安全随机回填：仅在 `chosen_bt & slice_occ` 抽 4 起手并延迟配对 `HOLD_END`。
+
+    三条不变量：
+    1. 绝不向仍处于遮盖态的位置写入非零值（严守 `(state != 0) & occlusion == 0`）；
+    2. 绝不从未选中切片泄漏孤儿 `HOLD_END` 到 `state`；
+    3. 抽中 `HOLD` 起点后沿 `(k, x ± tol, s)` 纤维抽 `HOLD_END` 时刻：若终点切片已揭开（或本步揭开）
+       立即写入，否则入队 `pending_hold_ends` 等待终点切片揭开瞬间写入。
+    """
+    b_sz, k_l, t_b, x_b, sides, ch = ec.shape
+    refrac_bins = _refrac_x_bins(x_b)
+    hold_tol_bins = max(1, round(float(RPE_NOTE_HALF_WIDTH) / float(batch.grid.dx)))
+    sub_per_beat = max(1, int(batch.grid.subdivisions_per_beat))
+    max_hold_bins = min(t_b, max(1, round(float(settings.max_hold_beats) * float(sub_per_beat))))
+    fallback_bins = max(1, round(_HOLDSAFE_FALLBACK_HOLD_BEATS * float(sub_per_beat)))
+    line_mask = batch.line_mask_bool()
+    masked_ec = ec * line_mask.reshape(b_sz, k_l, 1, 1, 1, 1).to(dtype=ec.dtype)
+    onset_chs = [c for c in range(ch) if c != _HOLD_END_CHANNEL]
+    has_hold_end = ch > _HOLD_END_CHANNEL and ch > _HOLD_CHANNEL
+    tau_x = float(settings.x_temperature)
+    rate_scale = float(settings.state_fill_rate_scale)
+
+    slice_occ = occlusion.reshape(b_sz, k_l, t_b, -1).any(dim=(1, 3))
+    upd_bt = chosen_bt & slice_occ
+
+    for b in range(b_sz):
+        new_ts = [int(t) for t in torch.nonzero(upd_bt[b], as_tuple=False).squeeze(-1).tolist()]
+        if not new_ts:
+            continue
+        new_t_set = set(new_ts)
+        still_pending: list[tuple[int, int, int, int]] = []
+        for k_h, te_h, x_h, s_h in pending_hold_ends.get(b, []):
+            if te_h in new_t_set:
+                if has_hold_end:
+                    state[b, k_h, te_h, x_h, s_h, _HOLD_END_CHANNEL] = 1.0
+            else:
+                still_pending.append((k_h, te_h, x_h, s_h))
+        pending_hold_ends[b] = still_pending
+
+        if not onset_chs:
+            continue
+        new_ts_idx = torch.tensor(new_ts, dtype=torch.long, device=ec.device)
+        ec_sel = masked_ec[b][:, new_ts_idx][..., onset_chs] * rate_scale
+        slice_mu = ec_sel.sum(dim=(0, 2, 3, 4))
+        base_n = torch.floor(slice_mu)
+        frac = slice_mu - base_n
+        rand_u = torch.rand(slice_mu.shape, generator=generator, device=ec.device, dtype=ec.dtype)
+        max_cells = k_l * x_b * sides * len(onset_chs)
+        n_draws = (
+            (base_n + (rand_u < frac).to(dtype=ec.dtype))
+            .to(dtype=torch.int64)
+            .clamp(min=0, max=max_cells)
+        )
+
+        for idx_m, t_i in enumerate(new_ts):
+            nd = int(n_draws[idx_m].item())
+            if nd <= 0:
+                continue
+            work = masked_ec[b, :, t_i, :, :, :].clone()
+            if has_hold_end:
+                work[..., _HOLD_END_CHANNEL] = 0.0
+            for _ in range(nd):
+                marg_ksc = work.sum(dim=1).reshape(-1)
+                tot_m = float(marg_ksc.sum().item())
+                if tot_m <= 1e-12:
+                    break
+                pick = int(torch.multinomial(marg_ksc / tot_m, 1, generator=generator).item())
+                c_i = pick % ch
+                rem = pick // ch
+                s_i = rem % sides
+                k_i = rem // sides
+                px = work[k_i, :, s_i, c_i].clamp_min(0.0)
+                if float(px.sum().item()) <= 1e-12:
+                    break
+                if tau_x <= 0.05:
+                    x_i = int(px.argmax().item())
+                else:
+                    logits_x = torch.log(px.clamp_min(1e-12)) / tau_x
+                    probs_x = torch.softmax(logits_x, dim=0)
+                    x_i = int(torch.multinomial(probs_x, 1, generator=generator).item())
+                state[b, k_i, t_i, x_i, s_i, c_i] = 1.0
+                if has_hold_end and c_i == _HOLD_CHANNEL and t_i + 1 < t_b:
+                    t_hi = min(t_b, t_i + max_hold_bins)
+                    lo_x = max(0, x_i - hold_tol_bins)
+                    hi_x = min(x_b, x_i + hold_tol_bins + 1)
+                    he_w = masked_ec[b, k_i, t_i + 1 : t_hi, lo_x:hi_x, s_i, _HOLD_END_CHANNEL].sum(
+                        dim=1
+                    )
+                    w_sum = float(he_w.sum().item())
+                    if w_sum > 1e-12:
+                        dt = int(torch.multinomial(he_w / w_sum, 1, generator=generator).item()) + 1
+                    else:
+                        dt = min(fallback_bins, t_b - 1 - t_i)
+                    t_end = t_i + dt
+                    if (not bool(slice_occ[b, t_end].item())) or (t_end in new_t_set):
+                        state[b, k_i, t_end, x_i, s_i, _HOLD_END_CHANNEL] = 1.0
+                    else:
+                        pending_hold_ends[b].append((k_i, t_end, x_i, s_i))
+                _apply_nms_inhibition_inplace(
+                    work,
+                    k_i=k_i,
+                    x_i=x_i,
+                    s_i=s_i,
+                    c_i=c_i,
+                    refrac_bins=refrac_bins,
+                    x_bins=x_b,
+                )
 
 
 def _fill_counts_values(
@@ -660,9 +808,9 @@ def _fill_counts_values(
     generator: torch.Generator | None,
 ) -> Tensor:
     """按揭示粒度生成 `"counts"` 或 `"marginal_counts"` 的离散计数回填张量。"""
-    if state_fill == "marginal_counts":
+    if state_fill in ("marginal_counts", "holdsafe_counts"):
         if generator is None:
-            raise ValueError("marginal_counts 回填需要提供确定性 torch.Generator")
+            raise ValueError(f"{state_fill} 回填需要提供确定性 torch.Generator")
         if reveal_granularity == "stage":
             return _marginal_stage_counts_fill(ec, generator=generator, line_mask=line_mask)
         if reveal_granularity == "token":
@@ -686,7 +834,7 @@ def _fill_values(
     generator: torch.Generator | None = None,
 ) -> Tensor:
     """构造与 `output.lam` 同形的回填张量（边缘计数 / 确定计数 / 全 1 / lambda）。"""
-    if state_fill in ("counts", "marginal_counts"):
+    if state_fill in ("counts", "marginal_counts", "holdsafe_counts"):
         ec = expected_counts(output, batch) if ec_cached is None else ec_cached
         return _fill_counts_values(
             ec,
@@ -755,16 +903,20 @@ def _reveal_stage_slices(
     occlusion: Tensor,
     ec: Tensor,
     confidence: Tensor,
-    fill_tensor: Tensor,
+    fill_tensor: Tensor | None,
+    batch: FieldBatch,
     settings: SamplingConfig,
     target: float,
     revealed_slices: int,
     output: FieldOutput | None = None,
     committed_lam: Tensor | None = None,
     committed_prob: Tensor | None = None,
+    committed_chord_logits: Tensor | None = None,
     total_budget_slices: int | None = None,
+    generator: torch.Generator | None = None,
+    pending_hold_ends: dict[int, list[tuple[int, int, int, int]]] | None = None,
 ) -> int:
-    """RFC-0050 R3：整舞台时间片 `(b, :, t)` 同步揭示与提交，保舞台路由归一并重。"""
+    """RFC-0050 R3 / RFC-0057：整舞台时间片 `(b, :, t)` 同步揭示、无孤儿回填与提交。"""
     shape = state.shape
     batch_size, n_lines, t_bins, _x_bins, _sides, _channels = shape
     total_slices = batch_size * t_bins
@@ -790,9 +942,25 @@ def _reveal_stage_slices(
     )
     chosen_mask = torch.zeros(total_slices, dtype=torch.bool, device=state.device)
     chosen_mask[chosen] = True
-    chosen_exp = chosen_mask.reshape(batch_size, 1, t_bins, 1, 1, 1).expand(shape)
+    chosen_bt = chosen_mask.reshape(batch_size, t_bins)
+    chosen_exp = chosen_bt.reshape(batch_size, 1, t_bins, 1, 1, 1).expand(shape)
     upd = chosen_exp & occlusion
-    state.copy_(torch.where(upd, fill_tensor.to(dtype=state.dtype), state))
+    if settings.state_fill == "holdsafe_counts":
+        if generator is None or pending_hold_ends is None:
+            raise ValueError("holdsafe_counts 回填需要确定性 generator 与 pending_hold_ends 队列")
+        _fill_chosen_slices_holdsafe(
+            state=state,
+            occlusion=occlusion,
+            chosen_bt=chosen_bt,
+            ec=ec,
+            batch=batch,
+            settings=settings,
+            generator=generator,
+            pending_hold_ends=pending_hold_ends,
+        )
+    else:
+        assert fill_tensor is not None
+        state.copy_(torch.where(upd, fill_tensor.to(dtype=state.dtype), state))
     if output is not None and committed_lam is not None:
         committed_lam.copy_(
             torch.where(upd, output.lam.to(dtype=committed_lam.dtype), committed_lam)
@@ -800,6 +968,19 @@ def _reveal_stage_slices(
     if output is not None and output.cell_prob is not None and committed_prob is not None:
         committed_prob.copy_(
             torch.where(upd, output.cell_prob.to(dtype=committed_prob.dtype), committed_prob)
+        )
+    if (
+        output is not None
+        and output.chord_logits is not None
+        and committed_chord_logits is not None
+    ):
+        upd_bt = (chosen_bt & slice_occ.reshape(batch_size, t_bins)).unsqueeze(-1)
+        committed_chord_logits.copy_(
+            torch.where(
+                upd_bt,
+                output.chord_logits.to(dtype=committed_chord_logits.dtype),
+                committed_chord_logits,
+            )
         )
     occlusion.masked_fill_(chosen_exp, False)
     return revealed_slices + int(chosen.numel())
@@ -1007,7 +1188,7 @@ def _init_sample_buffers(
     )
 
 
-def sample(
+def sample(  # noqa: PLR0915
     model: MaskedFieldModel,
     batch: FieldBatch,
     *,
@@ -1052,6 +1233,22 @@ def sample(
             initial_lam=initial_lam,
         )
         commit_on_reveal = committed_lam is not None
+        committed_chord_logits: Tensor | None = (
+            torch.zeros((batch_size, t_bins, 4), dtype=torch.float32, device=device)
+            if (
+                commit_on_reveal
+                and settings.reveal_granularity == "stage"
+                and model.head.chord_head is not None
+            )
+            else None
+        )
+        valid_dom_6d: Tensor | None = (
+            batch.valid_domain_mask_bool()
+            .to(device=device)
+            .reshape(batch_size, n_lines, t_bins, 1, 1, 1)
+            if batch.valid_domain_mask is not None
+            else None
+        )
         newly_revealed_cells = 0
         revealed_tokens = 0
         revealed_slices = 0
@@ -1060,8 +1257,12 @@ def sample(
             "sum" if settings.confidence in ("event_count", "stratified") else "amax"
         )
         fill_gen = _make_fill_generator(settings, device=device)
+        pending_hold_ends: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
         for target in schedule:
             output = _forward_sampling_step(model, batch, state, occlusion, settings)
+            if valid_dom_6d is not None:
+                masked_lam = torch.where(valid_dom_6d, output.lam, torch.zeros_like(output.lam))
+                output = replace(output, lam=masked_lam)
             variance = (
                 _variance_confidence(
                     model,
@@ -1076,21 +1277,28 @@ def sample(
             ec_step = (
                 expected_counts(output, batch)
                 if (
-                    settings.state_fill in ("counts", "marginal_counts")
+                    settings.state_fill in ("counts", "marginal_counts", "holdsafe_counts")
                     or settings.reveal_granularity == "stage"
                     or settings.confidence == "stratified"
                 )
                 else None
             )
             confidence = confidence_map(output, batch, settings, variance=variance)
-            fill_tensor = _fill_values(
-                output,
-                batch,
-                state_fill=settings.state_fill,
-                reveal_granularity=settings.reveal_granularity,
-                dtype=state.dtype,
-                ec_cached=ec_step,
-                generator=fill_gen,
+            use_stage_holdsafe = (
+                settings.reveal_granularity == "stage" and settings.state_fill == "holdsafe_counts"
+            )
+            fill_tensor = (
+                None
+                if use_stage_holdsafe
+                else _fill_values(
+                    output,
+                    batch,
+                    state_fill=settings.state_fill,
+                    reveal_granularity=settings.reveal_granularity,
+                    dtype=state.dtype,
+                    ec_cached=ec_step,
+                    generator=fill_gen,
+                )
             )
             if settings.reveal_granularity == "stage":
                 assert ec_step is not None
@@ -1100,15 +1308,20 @@ def sample(
                     ec=ec_step,
                     confidence=confidence,
                     fill_tensor=fill_tensor,
+                    batch=batch,
                     settings=settings,
                     target=target,
                     revealed_slices=revealed_slices,
                     output=output if commit_on_reveal else None,
                     committed_lam=committed_lam,
                     committed_prob=committed_prob,
+                    committed_chord_logits=committed_chord_logits,
                     total_budget_slices=init_occ_slices,
+                    generator=fill_gen,
+                    pending_hold_ends=pending_hold_ends,
                 )
             elif settings.reveal_granularity == "token":
+                assert fill_tensor is not None
                 revealed_tokens = _reveal_tokens(
                     state=state,
                     occlusion=occlusion,
@@ -1125,6 +1338,7 @@ def sample(
                     budget_tokens=init_occ_tokens,
                 )
             else:
+                assert fill_tensor is not None
                 newly_revealed_cells = _reveal_cells(
                     state=state,
                     occlusion=occlusion,
@@ -1153,9 +1367,21 @@ def sample(
                     "occlusion_ratio": torch.as_tensor(0.0, dtype=torch.float32),
                     "lam_max": committed_lam.amax(),
                 },
+                chord_logits=committed_chord_logits,
             )
         else:
             final = model.forward_state(batch, state, occlusion)
+            if valid_dom_6d is not None:
+                masked_final_lam = torch.where(valid_dom_6d, final.lam, torch.zeros_like(final.lam))
+                final = replace(
+                    final,
+                    lam=masked_final_lam,
+                    cum=(
+                        cumulative_lambda_batched(masked_final_lam, batch.grid)
+                        if final.cum is not None
+                        else None
+                    ),
+                )
     diagnostics = dict(final.diagnostics)
     diagnostics["steps"] = torch.as_tensor(settings.steps, dtype=torch.int64)
     diagnostics["revealed_fraction"] = torch.as_tensor(revealed_per_step, dtype=torch.float32)
@@ -1173,6 +1399,7 @@ def sample(
         cell_prob=final.cell_prob,
         loss=None,
         diagnostics=diagnostics,
+        chord_logits=final.chord_logits,
     )
 
 

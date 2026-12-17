@@ -1906,6 +1906,35 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             prev_sigterm = signal.getsignal(signal.SIGTERM)
             signal.signal(signal.SIGTERM, _on_stop_signal)
         installed_signals = True
+    from beatmorph.generation.rollout_train import (
+        ConsistencyTrainConfig,
+        transform_train_batch_for_consistency,
+    )
+
+    consistency_cfg = ConsistencyTrainConfig(
+        rollout_prob=float(cfg.optim.consistency_rollout_prob),
+        noisy_vis_prob=float(cfg.optim.consistency_noisy_vis_prob),
+        df_prefix_prob=float(cfg.optim.consistency_df_prefix_prob),
+        vis_x_jitter_std=float(cfg.optim.consistency_vis_x_jitter_std),
+        vis_drop_prob=float(cfg.optim.consistency_vis_drop_prob),
+        vis_chan_flip_prob=float(cfg.optim.consistency_vis_chan_flip_prob),
+        rollout_rate_scale=float(cfg.optim.consistency_rollout_rate_scale),
+        rollout_temp=float(cfg.optim.consistency_rollout_temp),
+    )
+    if consistency_cfg.enabled:
+        logger.info(
+            "已启用 RFC-0057 训推一致性训练：rollout=%.2f noisy_vis=%.2f df_prefix=%.2f "
+            "(jitter=%.2f drop=%.2f flip=%.2f rate=%.2f temp=%.2f)",
+            consistency_cfg.rollout_prob,
+            consistency_cfg.noisy_vis_prob,
+            consistency_cfg.df_prefix_prob,
+            consistency_cfg.vis_x_jitter_std,
+            consistency_cfg.vis_drop_prob,
+            consistency_cfg.vis_chan_flip_prob,
+            consistency_cfg.rollout_rate_scale,
+            consistency_cfg.rollout_temp,
+        )
+    amp_dtype = autocast_dtype(cfg.optim.precision, target_device)
     writer = open_scalar_writer(artifacts.logs)
     pending: list[dict[str, float]] = []
     try:
@@ -1932,7 +1961,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             per_win_losses: list[torch.Tensor] = []
             per_win_events: list[torch.Tensor] = []
             fast_outs: list[FastTrainStepOut] = []
-            for _ in range(accum_steps):
+            for micro_idx in range(accum_steps):
                 t_draw0 = time.perf_counter()
                 raw = next(stream)
                 data_time += time.perf_counter() - t_draw0
@@ -1941,6 +1970,17 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     continue
                 batch = raw.to(target_device)
                 if isinstance(model, MaskedFieldModel) and model.can_use_fast_train(batch):
+                    if consistency_cfg.enabled:
+                        step_rng = np.random.default_rng(
+                            (int(cfg.optim.seed) * 1_000_003 + step * 31 + micro_idx) & 0x7FFF_FFFF
+                        )
+                        batch, _branch = transform_train_batch_for_consistency(
+                            model,
+                            batch,
+                            consistency_cfg,
+                            rng_py=step_rng,
+                            autocast_dtype=amp_dtype,
+                        )
                     with autocast_context(cfg.optim.precision, target_device):
                         fast_out = model.forward_train_fast(batch)
                     scaled_loss = (

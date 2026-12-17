@@ -712,6 +712,8 @@ class FieldOutput:
     #: 对数域强度（`log λ`）。None = 未提供 ⇒ 事件项退回 `log(lam)`（旧口径）。
     log_lam: Tensor | None = None
     diagnostics: Mapping[str, Tensor] = field(default_factory=dict)
+    #: 可选舞台级多押并发桶 logits `(B, T, 4)`（对应 `{0, 1, 2, >=3}`；RFC-0055/0057）。
+    chord_logits: Tensor | None = None
 
     def n_lines(self) -> int:
         """K。"""
@@ -730,6 +732,12 @@ class FieldOutput:
             raise AssertionError(f"cum 形状错误：{tuple(self.cum.shape)}")
         if self.log_lam is not None and tuple(self.log_lam.shape) != expected:
             raise AssertionError(f"log_lam 必须是 {expected}，得到 {tuple(self.log_lam.shape)}")
+        if self.chord_logits is not None and tuple(self.chord_logits.shape) != (
+            batch.batch_size(),
+            batch.grid.t_bins,
+            4,
+        ):
+            raise AssertionError(f"chord_logits 形状错误：{tuple(self.chord_logits.shape)}")
         if self.cell_prob is not None:
             if tuple(self.cell_prob.shape) != expected:
                 raise AssertionError(

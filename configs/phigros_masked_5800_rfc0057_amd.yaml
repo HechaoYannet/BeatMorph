@@ -1,0 +1,147 @@
+# AMD W7900D 48G + BeatMorph-Phira-5.8K-v2（5,400 train / 200 val / 200 test）RFC-0057 训推一致性正式长训配置（C6）
+#
+# 依据前沿文献对齐研究 + Phase 0 零重训九臂隔离验证 + Phase 1 云端六臂消融（R0-R5，W7900D，4k 步/臂 @ B=32）
+# 最终裁决胜出配方 R5_r4_plus_df（平衡干净 GT + 噪声可见上下文 + 2步无孤儿自生成展开 + Diffusion-Forcing 噪声前缀）：
+# - 曝光偏差 dExp 削减 40–50%，occ=0.85 自生成展开 NLL 降至 0.43881（全 7 模型最优），step1 x@4 升至 0.200、pot 稳至 0.920；
+# - 适度放宽音频正则（noise=0.04 / fdrop=0.12 / tmask=0.25 / tdrop=0.10）+ x_smooth_blind=0.90 彻底根治 C5 盲生低 pot 稀疏坍缩螺旋；
+# - 完整保留 35% 干净 GT 批保护 occ50 锐度与 tAcc，25% 噪声可见上下文 + 25% 无孤儿 2 步自生成展开 + 15% Diffusion-Forcing 噪声因果前缀；
+# - 从 C5_best_47k（runs/phigros_masked_5800_rfc0056/20261217-044021/checkpoints/best.pt，EMA val/ratio=0.24913）直接全量权重热启动；
+# - 30,000 步 ≈ 1.5 Epoch（@ B=32，~0.181 s/step + val 26 s/1k 步 ≈ 1.65 GPU-hours），开启 fp32 GPU EMA=0.999 与双优快照。
+run:
+  experiment: phigros_masked_5800_rfc0057
+  purpose: train
+  backend: torch
+  runs_dir: runs
+  save_every: 2000
+  log_every: 50
+  keep_last: 3
+  keep_best: 1
+  e2e_every: 0
+  e2e_dir: tests/e2e-val
+  max_wall_hours: 6.0
+  init_from: runs/phigros_masked_5800_rfc0056/20261217-044021/checkpoints/best.pt
+  init_warmstart_surgical: false
+  init_reset_cross_audio_qk: false
+  init_reset_audio_gate: null
+
+data:
+  source: manifest
+  manifest_path: data/processed/pairs_5800_v2.json
+  chart_dir: data/processed/charts
+  feature_dir: data/processed/features
+  window_cache_dir: data/processed/window_cache
+  window_cache_standalone: true
+  window_cache_audio_encoding: uint8_chan
+  split_train: train
+  split_val: val
+  provenance:
+    source: "https://api.phira.cn/chart（Phira 官方 API，见 docs/knowledges/phira-dataset-survey.md）"
+    query: "type=3（any）全量分页 pageNum=30（322 页，实测 9651 张）；BeatMorph-Phira-5.8K-v2 (Train 5400 / Val 200 / Test 200, CLEANING_VERSION=3, RFC-0054/0055/0056/0057)"
+    fetched_at: "2026-09-26T15:22:18.020816+00:00"
+    purpose: train
+    script: "scripts/fetch_phira.py"
+    script_version: "1.0.0"
+  t_window: 192
+  x_bins: 128
+  k_max: 128
+  occlusion_ratio: 0.5
+  occlusion_schedule: cosine
+  occlusion_granularity: event
+  clean_chart: true
+  world_space_tracks: true
+  permute_lines: true
+  epoch_remask: true
+  mixed_occlusion: true
+  full_mask_prob: 0.25
+  stage_slice_prob: 0.80
+  multi_bpm_batch: true
+  fast_sparse_targets: true
+  scorable_target: false
+  index_jobs: 12
+  tau_end_policy: audio
+  chart_cache_size: 8
+  feature_cache_size: 2
+  workers: 8
+  plan_window_shuffle: true
+  max_samples: null
+
+model:
+  mask_lambda: true
+  d_model: 256
+  n_heads: 4
+  n_layers: 6
+  window: 48
+  global_period: 4
+  k_max: 128
+  dropout: 0.1
+  attn_dropout: 0.0
+  head: factorized
+  global_mode: axial
+  track_dropout: 0.4
+  audio_dim: 1024
+  head_skip: false
+  audio_align: true
+  head_tau_bias: true
+  periodic_tau_bias: true
+  head_cell_tau_bias: false
+  stage_routing: true
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
+  audio_time_mask_prob: 0.25
+  audio_time_mask_max_s: 0.4
+  audio_feat_dropout: 0.12
+  audio_noise_std: 0.04
+  audio_trans_regularize: true
+  audio_trans_dropout: 0.10
+  x_smooth_sigma_bins: 0.40
+  x_smooth_blind_sigma_bins: 0.90
+  audio_rope: false
+  audio_alibi: true
+  occ_cond: true
+  cum_audio_trans: true
+  chord_aux_weight: 0.15
+  blind_line_gate_suppression: false
+
+optim:
+  lr: 0.00008
+  weight_decay: 0.01
+  audio_weight_decay: 0.03
+  ema_decay: 0.999
+  warmup_steps: 500
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
+  batch_size: 32
+  grad_accum_steps: 1
+  grad_clip_norm: 10.0
+  train_head_only: false
+  max_steps: 30000
+  val_every: 1000
+  val_windows: 512
+  val_batch: 16
+  cell_entropy_weight: 0.0
+  consistency_rollout_prob: 0.25
+  consistency_noisy_vis_prob: 0.25
+  consistency_df_prefix_prob: 0.15
+  consistency_vis_x_jitter_std: 1.5
+  consistency_vis_drop_prob: 0.12
+  consistency_vis_chan_flip_prob: 0.04
+  consistency_rollout_rate_scale: 1.05
+  consistency_rollout_temp: 0.65
+  vram_hygiene_gib: 38.0
+  max_vram_fraction: null
+  precision: bf16-mixed
+  seed: 0
+
+gates:
+  required: true
+  smoke_max_samples: 8
+  gate_samples: 200
+  overfit_steps: 300
+  overfit_target_ratio: 0.1
+  baseline_steps: 100
+  baseline_samples: 16
+  baseline_chunks: 16

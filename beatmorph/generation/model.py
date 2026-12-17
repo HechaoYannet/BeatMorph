@@ -1769,7 +1769,7 @@ class FieldHead(nn.Module):
         )
         return delta, log_delta
 
-    def forward(
+    def forward_with_chord(
         self,
         tokens: Tensor,
         grid: FieldGrid,
@@ -1782,15 +1782,16 @@ class FieldHead(nn.Module):
         style_log_odds: Tensor | None = None,
         tau_start_bins: Tensor | None = None,
         sample_cell_seconds: Tensor | None = None,
-    ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
-        """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam)。"""
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor, Tensor | None]:
+        """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam, chord_logits)（零额外开销复用 h_pool）。"""
         batch_size, n_lines, t_bins, _ = tokens.shape
         device_type = tokens.device.type
         with torch.amp.autocast(device_type=device_type, enabled=False):
             h = tokens.float()
             feats_f = None if input_features is None else input_features.float()
+            h_pool: Tensor | None = None
             if self.mode == "factorized":
-                delta, log_delta = self._compute_rate_delta(
+                delta, log_delta, h_pool = self._compute_rate_delta_and_pool(
                     h,
                     line_mask,
                     feats_f,
@@ -1871,10 +1872,47 @@ class FieldHead(nn.Module):
                 )
                 probability = None
                 cum = None
+            chord_logits: Tensor | None = None
+            if self.chord_head is not None:
+                pool_c = (
+                    self._stage_pool(h, line_mask, audio_trans=audio_trans)
+                    if h_pool is None
+                    else h_pool
+                )
+                chord_logits = _softcap(self.chord_head(pool_c), _HEAD_LOGIT_SOFTCAP)
             lam = lam * range_mask.reshape(1, 1, 1, -1, 1, 1).to(dtype=lam.dtype)
             lam = apply_line_mask_batched(lam, line_mask)
             log_lam = _mask_log_values(log_lam, range_mask.reshape(1, 1, 1, -1, 1, 1))
             log_lam = _mask_log_values(log_lam, line_mask)
+        return lam, cum, probability, log_lam, chord_logits
+
+    def forward(
+        self,
+        tokens: Tensor,
+        grid: FieldGrid,
+        *,
+        line_mask: Tensor,
+        range_mask: Tensor,
+        input_features: Tensor | None = None,
+        audio_trans: Tensor | None = None,
+        style_emb: Tensor | None = None,
+        style_log_odds: Tensor | None = None,
+        tau_start_bins: Tensor | None = None,
+        sample_cell_seconds: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor | None, Tensor | None, Tensor]:
+        """tokens (B, K, T, d) -> fp32 (lam, cum, cell_prob, log_lam)。"""
+        lam, cum, probability, log_lam, _ = self.forward_with_chord(
+            tokens,
+            grid,
+            line_mask=line_mask,
+            range_mask=range_mask,
+            input_features=input_features,
+            audio_trans=audio_trans,
+            style_emb=style_emb,
+            style_log_odds=style_log_odds,
+            tau_start_bins=tau_start_bins,
+            sample_cell_seconds=sample_cell_seconds,
+        )
         return lam, cum, probability, log_lam
 
 
@@ -2635,7 +2673,7 @@ class MaskedFieldModel(nn.Module):
             occ_cond_feats=occ_cond_feats,
             occ_frac=occ_frac_b,
         )
-        lam, cum, probability, log_lam = self.head(
+        lam, cum, probability, log_lam, chord_logits = self.head.forward_with_chord(
             tokens,
             batch.grid,
             line_mask=batch.line_mask_bool(),
@@ -2666,6 +2704,7 @@ class MaskedFieldModel(nn.Module):
             loss=None,
             diagnostics=diagnostics,
             log_lam=log_lam,
+            chord_logits=chord_logits,
         )
         if compute_loss and batch.counts is not None:
             loss = (

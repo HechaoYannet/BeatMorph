@@ -515,3 +515,159 @@ def test_optim_l2sp_anchor_and_v2_yaml(tmp_path: Path) -> None:
     assert dist_after_hi == pytest.approx(dist_before_hi * 0.75, rel=1e-4)
     assert dist_after_lo == pytest.approx(dist_before_lo * 0.90, rel=1e-4)
     assert tmp_path.is_dir()
+
+
+def test_exact_z2_mirror_contracts() -> None:
+    """精确 Phigros Z2 水平镜像的几何对合与稠密/稀疏一致性契约测试。"""
+    from beatmorph.core.contracts.phigros import RPE_TRACK_FIELDS, RPE_X_GRID_BINS, NoteType
+    from beatmorph.field.target import CHANNEL_INDEX
+    from beatmorph.generation.rollout_train import (
+        build_exact_z2_x_lut,
+        mirror_batch_exact_z2,
+    )
+
+    x_bins = RPE_X_GRID_BINS
+    lut = build_exact_z2_x_lut(x_bins, torch.device("cpu"))
+    stride = x_bins // 8
+    # 1. 精确 8 等分边界格（含中心格 x_bins // 2）满足 x_bins - ex 且构成精确对合
+    for k in range(1, 8):
+        ex = k * stride
+        assert int(lut[ex]) == x_bins - ex
+        assert int(lut[int(lut[ex])]) == ex
+    assert int(lut[x_bins // 2]) == x_bins // 2
+    # 2. 非边界格内坐标满足 (x_bins - 1) - ex
+    interior_sample = stride + 3
+    assert int(lut[interior_sample]) == (x_bins - 1) - interior_sample
+    assert int(lut[int(lut[interior_sample])]) == interior_sample
+
+    # 3. 批量镜像：仅翻转 flip_mask_b=True 样本；move_x / rotate 反号，其余 3 轨不变；稠密/稀疏逐位一致
+    grid = FieldGrid(x_bins=x_bins, t_bins=16)
+    sc_stride = int(grid.sides) * int(grid.channels)
+    b_sz, k_l, t_b = 2, 2, 16
+    tracks = torch.randn((b_sz, k_l, t_b, len(RPE_TRACK_FIELDS)), dtype=torch.float32)
+    counts = torch.zeros((b_sz, k_l, t_b, x_bins, grid.sides, grid.channels), dtype=torch.int16)
+    counts[0, 0, 2, x_bins // 2, 0, int(CHANNEL_INDEX[NoteType.TAP])] = 1  # center spike
+    counts[0, 1, 5, interior_sample, 1, int(CHANNEL_INDEX[NoteType.FLICK])] = 2  # interior
+    counts[1, 0, 3, interior_sample, 0, int(CHANNEL_INDEX[NoteType.DRAG])] = 1  # unflipped sample
+    tok_occ = torch.zeros((b_sz, k_l, t_b), dtype=torch.bool)
+    tok_occ[:, :, 4:] = True
+
+    nz = torch.nonzero(counts, as_tuple=False)
+    ev_bkt = nz[:, :3].to(dtype=torch.int32)
+    ev_cell = (nz[:, 3] * sc_stride + nz[:, 4] * grid.channels + nz[:, 5]).to(dtype=torch.int32)
+    ev_val = counts[nz[:, 0], nz[:, 1], nz[:, 2], nz[:, 3], nz[:, 4], nz[:, 5]].float()
+    valid_dom = torch.ones((b_sz, k_l, t_b), dtype=torch.bool)
+    st = SparseFieldTargets(
+        counts_tok=counts.sum(dim=(3, 4, 5)),
+        event_bkt=ev_bkt,
+        event_cell=ev_cell,
+        event_val=ev_val,
+    ).with_precomputed_split_coo(token_occlusion=tok_occ, valid_domain_mask=valid_dom)
+
+    batch = FieldBatch(
+        audio_emb=torch.zeros((b_sz, 16, 8), dtype=torch.float32),
+        frame_rate=16.0,
+        line_tracks=tracks,
+        line_mask=torch.ones((b_sz, k_l), dtype=torch.bool),
+        difficulty=torch.full((b_sz,), 14.0, dtype=torch.float32),
+        grid=grid,
+        counts=counts,
+        token_occlusion=tok_occ,
+        sparse_targets=st,
+    )
+    mir = mirror_batch_exact_z2(batch, flip_mask_b=torch.tensor([True, False]))
+    mx_i = RPE_TRACK_FIELDS.index("move_x")
+    my_i = RPE_TRACK_FIELDS.index("move_y")
+    rot_i = RPE_TRACK_FIELDS.index("rotate")
+    assert torch.allclose(mir.line_tracks[0, ..., mx_i], -tracks[0, ..., mx_i])
+    assert torch.allclose(mir.line_tracks[0, ..., rot_i], -tracks[0, ..., rot_i])
+    assert torch.allclose(mir.line_tracks[0, ..., my_i], tracks[0, ..., my_i])
+    assert torch.equal(mir.line_tracks[1], tracks[1])
+    assert mir.counts is not None
+    assert mir.sparse_targets is not None
+    assert int(mir.counts.sum()) == int(counts.sum())
+    assert int(mir.counts[0, 0, 2, x_bins // 2, 0, int(CHANNEL_INDEX[NoteType.TAP])]) == 1
+    assert (
+        int(mir.counts[0, 1, 5, int(lut[interior_sample]), 1, int(CHANNEL_INDEX[NoteType.FLICK])])
+        == 2
+    )
+    assert torch.equal(mir.counts[1], counts[1])
+    # 稀疏 vis/sup 目标同步完成精确镜像
+    assert mir.sparse_targets.vis_coo_cell is not None
+    assert mir.sparse_targets.sup_coo_cell is not None
+    assert int(mir.sparse_targets.vis_coo_cell[0] // sc_stride) == x_bins // 2
+    assert int(mir.sparse_targets.sup_coo_cell[0] // sc_stride) == int(lut[interior_sample])
+
+
+def test_blind_uniform_and_chan_smoothing_contracts() -> None:
+    """盲态 X 均匀兜底 + 起手通道平滑：严格质量守恒、非盲态零扰动、保护 HOLD_END 与配置校验。"""
+    from beatmorph.core.contracts.phigros import NoteType
+    from beatmorph.field.target import CHANNEL_INDEX
+
+    grid = FieldGrid(x_bins=16, t_bins=16)
+    sc_stride = int(grid.sides) * int(grid.channels)
+    m_cfg = ModelConfig(
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        window=8,
+        k_max=4,
+        x_smooth_sigma_bins=0.0,
+        x_smooth_blind_sigma_bins=0.55,
+        x_uniform_blind_eps=0.05,
+        chan_smooth_blind_eps=0.05,
+    )
+    model = MaskedFieldModel(m_cfg, grid).train()
+    c_in = torch.zeros((2, model.head.cells), dtype=torch.float32)
+    # sample 0: non-blind (occ_frac=0.50); sample 1: blind (occ_frac=1.00)
+    tap_c = int(CHANNEL_INDEX[NoteType.TAP])
+    hold_end_c = HOLD_END_CHANNEL
+    c_in[0, 8 * sc_stride + tap_c] = 1.0
+    c_in[1, 8 * sc_stride + tap_c] = 1.0
+    c_in[1, 4 * sc_stride + hold_end_c] = 1.0
+    occ_frac = torch.tensor([0.50, 1.00], dtype=torch.float32)
+    b_i = torch.tensor([0, 1], dtype=torch.long)
+    c_out = model._apply_x_smoothing(c_in, b_i, occ_frac)
+    # 质量严格守恒
+    assert torch.allclose(c_out.sum(dim=-1), c_in.sum(dim=-1), atol=1e-5)
+    # 非盲态样本（occ_frac <= 0.85）零平滑扰动
+    assert torch.allclose(c_out[0], c_in[0], atol=1e-6)
+    # 盲态样本：起手通道总质量仍为 1.0 且不向 HOLD_END 泄漏，HOLD_END 总质量仍为 1.0
+    c4_b = c_out[1].reshape(16, int(grid.sides), int(grid.channels))
+    assert float(c4_b[..., hold_end_c].sum()) == pytest.approx(1.0, abs=1e-5)
+    assert float(c4_b[:, 0, tap_c].sum()) == pytest.approx(1.0 - 0.05 * 3.0 / 4.0, abs=1e-4)
+    # 非法范围校验
+    with pytest.raises(ValueError, match="x_uniform_blind_eps"):
+        ModelConfig(x_uniform_blind_eps=1.0)
+    with pytest.raises(ValueError, match="chan_smooth_blind_eps"):
+        ModelConfig(chan_smooth_blind_eps=-0.01)
+    bad_mir = TrainConfig(
+        model=ModelSchema(k_max=8),
+        data=DataConfig(
+            source="synthetic",
+            k_max=8,
+            max_samples=4,
+            horizontal_mirror_prob=1.5,
+            provenance=DataProvenanceConfig(
+                source="test",
+                query="test",
+                fetched_at="2026-12-17T00:00:00Z",
+                purpose="train",
+                script="test",
+                script_version="1",
+            ),
+        ),
+    )
+    assert any("horizontal_mirror_prob" in msg for msg in validate_config(bad_mir))
+
+    # 验证生产 C6-v3 YAML 完整通过结构与取值校验
+    from beatmorph.infra.config.loading import load_config
+
+    v3_cfg = load_config(
+        config_name="phigros_masked_5800_rfc0057_v3_amd",
+        directory=Path(__file__).resolve().parents[3] / "configs",
+    )
+    assert v3_cfg.data.horizontal_mirror_prob == pytest.approx(0.50)
+    assert v3_cfg.model.dropout == pytest.approx(0.0)
+    assert v3_cfg.model.x_uniform_blind_eps == pytest.approx(0.045)
+    assert v3_cfg.model.chan_smooth_blind_eps == pytest.approx(0.05)

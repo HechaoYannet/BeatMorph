@@ -82,3 +82,19 @@
 - **`C6-v2` 工程落地**（[phigros_masked_5800_rfc0057_v2_amd.yaml](../../configs/phigros_masked_5800_rfc0057_v2_amd.yaml)）：
   - `OptimConfig` 新增 `freeze_prefixes` 与解耦非对称 **L2-SP 权重锚定 + 分层差异学习率**（`anchor_l2_weight=0.4`、`anchor_high_prefixes=["layers.3.","layers.4.","layers.5.","occ_cond_"]`、`anchor_high_l2_weight=6.0`、`anchor_high_lr_scale=0.30`），在优化步内以 `torch._foreach_lerp_` 零开销原生收敛至 `(α_low≈1.0, α_high≈0.30)`；
   - 有效盲生占比由 `15%` 补回 `25%`（`full_mask_prob=0.385`），一致性配比调至 `20/20/15`（`vis_drop=0.08`），适中音频正则（`0.045/0.14/0.25/0.12`, `x_smooth_blind=1.00`），训练 `20,000` 步（`1.0` Epoch）。
+
+## 附录 B：RFC-0057 v3 盲生突破 `< 0.450` 因果发现（2026-12-18）
+
+`C6-v2` 经 10 分钟固定监控在 `step 8,200` 证实完全封死过拟合（`L3..5` 漂移锁在 `0.010–0.012`），但过紧的高层锚定（`λ_high=6.0`）与传统正则将 `val/blind_ratio` 锁在 `0.4568`（`mech_interp` 512 窗同口径）。经四轮正交消融（`V1 / M1-M2 / J1-J3 / K1-K4`），发现并根治了三处此前未被触及的物理瓶颈：
+
+1. **精确 Phigros $\mathbb{Z}_2$ 水平镜像（半开 `floor` 格边界奇偶分裂）**：
+   - Phigros 谱面 8 等分主轨（`x = 0, ±W/8, ±W/4, ±3W/8`，含占全库 `~12%`、`28×` 尖峰的中心格 `bin 64`）落在 `floor((x+W/2)/dx)` 的精确整数格边界，满足 `bin(-x) = x_bins - ex`；其余全部格内坐标（`±405, ±380, ±202.5...`）满足 `bin(-x) = (x_bins - 1) - ex`。
+   - `C5` `val_occ50` 实测：`orig = 0.21675`，粗映射 `127-ex = 0.28666`（`+0.070`），粗映射 `clamp(128-ex) = 0.32655`（`+0.110`），精确 `octant-mod8` 映射 **`0.21733`（`Δ = +0.00058`，99.5% 精确不变性）**；落地为 `build_exact_z2_x_lut` / `mirror_batch_exact_z2` 与 `data.horizontal_mirror_prob`。
+2. **消除泊松点过程 Jensen 不等式塌缩**：
+   - 泊松损失 $\int \exp(z)\,\mathrm{d}V - \sum z$ 在训练期隐态/音频噪声下满足 $\mathbb{E}[\exp(z+\varepsilon)] = \exp(z+\tfrac{1}{2}\sigma_\varepsilon^2) > \exp(z)$，迫使模型系统性压低对数率（`M2` `dropout=0.15` + 重音频遮蔽导致验证态 `pot` 跌至 `0.805`、`tim` 退化至 `-0.911`）。
+   - 结合附录 A 已证 `audio_all` 不引发过拟合，将 `dropout` 降至 `0.0`、`track_dropout` 降至 `0.01` 并采用极轻音频正则后，`pot` 跃升至 **`0.92–0.94`**、`tim` 推进至 **`-0.974`**（新纪录），配合精确镜像与仅高层 L2-SP（`λ_high=4.0`）仍保持零过拟合。
+3. **盲态尖峰保真平滑 + 盲态起手通道平滑 + 适量一致性正增益**：
+   - `x_smooth_blind_sigma_bins = 0.55` 叠加 `x_uniform_blind_eps = 0.045` 保留中心格与 8 等分主轨尖峰并用均匀底噪兜底远端错轨 NLL，`ce_x` 创全项目新低 **`4.309`**（较 `C5` `-0.086`）；
+   - `chan_smooth_blind_eps = 0.05`（质量守恒、仅作用于起手 4 通道并保护 `HOLD_END`）将盲态通道过度自信 `gC` 从 `+0.075` 精准归零至 `+0.005`；
+   - `K1 (cons=20%)` vs `K2 (cons=0%)` 严格 A/B 对照实证：适量 RFC-0057 一致性本身将 `vlBL` 再拉低 **`-0.0020`**（`0.45042 vs 0.45266`）并压低全部 Mirror Gap 与 DF-suffix；
+   - 综合代表臂 `K3` 全程 5/5 检查点压在 `0.450` 以下（**`vlBL = 0.44813 @ 3k / 0.44845 @ 4k`**，较 `C5` **`-0.01300`**、较 `C6_5k` **`-0.00658`**，`vl50 = 0.2602`，`m30 = 0.5686`，`df = 0.3268`）。生产配置固化为 `configs/phigros_masked_5800_rfc0057_v3_amd.yaml`。

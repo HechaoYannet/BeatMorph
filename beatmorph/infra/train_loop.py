@@ -2038,8 +2038,13 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
         installed_signals = True
     from beatmorph.generation.rollout_train import (
         ConsistencyTrainConfig,
+        mirror_batch_exact_z2,
         transform_train_batch_for_consistency,
     )
+
+    mirror_prob = float(cfg.data.horizontal_mirror_prob)
+    if mirror_prob > 0.0:
+        logger.info("已启用精确 Phigros Z2 水平镜像增强：horizontal_mirror_prob=%.2f", mirror_prob)
 
     consistency_cfg = ConsistencyTrainConfig(
         rollout_prob=float(cfg.optim.consistency_rollout_prob),
@@ -2099,6 +2104,16 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 if step_nonfinite:
                     continue
                 batch = raw.to(target_device)
+                if mirror_prob > 0.0:
+                    mirror_rng = np.random.default_rng(
+                        (int(cfg.optim.seed) * 1_000_033 + step * 37 + micro_idx) & 0x7FFF_FFFF
+                    )
+                    flip_mask = torch.as_tensor(
+                        mirror_rng.random(batch.batch_size()) < mirror_prob,
+                        dtype=torch.bool,
+                        device=target_device,
+                    )
+                    batch = mirror_batch_exact_z2(batch, flip_mask_b=flip_mask)
                 if isinstance(model, MaskedFieldModel) and model.can_use_fast_train(batch):
                     if consistency_cfg.enabled:
                         step_rng = np.random.default_rng(

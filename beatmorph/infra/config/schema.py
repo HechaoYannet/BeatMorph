@@ -128,6 +128,8 @@ class ModelSchema:
     audio_feat_dropout: float = _DEFAULT_MODEL.audio_feat_dropout
     x_smooth_sigma_bins: float = _DEFAULT_MODEL.x_smooth_sigma_bins
     x_smooth_blind_sigma_bins: float = _DEFAULT_MODEL.x_smooth_blind_sigma_bins
+    x_uniform_blind_eps: float = _DEFAULT_MODEL.x_uniform_blind_eps
+    chan_smooth_blind_eps: float = _DEFAULT_MODEL.chan_smooth_blind_eps
     audio_noise_std: float = _DEFAULT_MODEL.audio_noise_std
     audio_trans_regularize: bool = _DEFAULT_MODEL.audio_trans_regularize
     audio_trans_dropout: float = _DEFAULT_MODEL.audio_trans_dropout
@@ -282,6 +284,8 @@ class DataConfig:
     mixed_occlusion: bool = False
     #: 训练期独立全遮盖概率覆写（None = 沿用 DEFAULT_FULL_MASK_PROB=0.15；RFC-0055 M4）。
     full_mask_prob: float | None = None
+    #: 训练期精确 Phigros Z2 水平镜像增强概率 [0, 1]（0 = 关闭；仅作用于 train 流，RFC-0057 v3）。
+    horizontal_mirror_prob: float = 0.0
     #: 训练期部分遮盖采用整舞台时间片同步遮盖的比例（默认 0.5；RFC-0055 M4）。
     stage_slice_prob: float = 0.5
     #: 训练期启用同构 `(K_bucket, BPM_bucket)` 跨曲混批（RFC-0054 P1）。
@@ -618,6 +622,10 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if data.max_samples is not None and data.max_samples < 1:
         problems.append(f"data.max_samples 必须 >= 1 或为 null，得到 {data.max_samples}")
+    if not 0.0 <= float(data.horizontal_mirror_prob) <= 1.0:
+        problems.append(
+            f"data.horizontal_mirror_prob 必须落在 [0, 1]，得到 {data.horizontal_mirror_prob}"
+        )
     if data.window_cache_audio_encoding not in {"uint8_chan", "float16", "float32"}:
         problems.append(
             f"data.window_cache_audio_encoding={data.window_cache_audio_encoding!r} "

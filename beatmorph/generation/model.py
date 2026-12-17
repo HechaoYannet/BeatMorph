@@ -32,6 +32,7 @@ from beatmorph.core.contracts.phigros import (
     RPE_ALPHA_MAX,
     RPE_STAGE_HALF_HEIGHT,
     RPE_STAGE_HALF_WIDTH,
+    NoteType,
 )
 from beatmorph.core.contracts.tensors import MERT_DEFAULT_FEAT_DIM
 from beatmorph.field.grid import FieldGrid
@@ -42,6 +43,7 @@ from beatmorph.field.integrate import (
     log_softplus_lambda,
 )
 from beatmorph.field.loss import assert_lambda_valid
+from beatmorph.field.target import CHANNEL_INDEX
 from beatmorph.generation.batch import (
     N_ORDINARY_TRACKS,
     FieldBatch,
@@ -76,6 +78,13 @@ GlobalMode = Literal["axial", "joint"]
 #: 默认 K 容量：覆盖实测长尾（中位 30 / p75 52 / 极值 82），留出余量
 DEFAULT_K_MAX: int = 128
 
+#: 起手 4 通道索引（Tap/Drag/Hold/Flick；排除 HOLD_END，供盲态通道平滑复用）
+_ONSET_CHANNEL_INDICES: tuple[int, ...] = (
+    int(CHANNEL_INDEX[NoteType.TAP]),
+    int(CHANNEL_INDEX[NoteType.DRAG]),
+    int(CHANNEL_INDEX[NoteType.HOLD]),
+    int(CHANNEL_INDEX[NoteType.FLICK]),
+)
 #: 空间结构化头分支软封顶阈值（fp32 域内防止 softmax 前 logits 极端尖峰）
 _HEAD_LOGIT_SOFTCAP: float = 15.0
 #: cum_head 软钳位界（严格高于 G1 门禁 initial_head_bias=40.0，避免截断合法高偏置）
@@ -315,6 +324,8 @@ class ModelConfig:
     audio_feat_dropout: float = 0.0
     x_smooth_sigma_bins: float = 0.0
     x_smooth_blind_sigma_bins: float = 0.0
+    x_uniform_blind_eps: float = 0.0
+    chan_smooth_blind_eps: float = 0.0
     audio_noise_std: float = 0.0
     audio_trans_regularize: bool = False
     audio_trans_dropout: float = 0.0
@@ -356,6 +367,14 @@ class ModelConfig:
         if float(self.x_smooth_blind_sigma_bins) < 0.0:
             raise ValueError(
                 f"x_smooth_blind_sigma_bins 必须 >= 0，得到 {self.x_smooth_blind_sigma_bins}"
+            )
+        if not 0.0 <= float(self.x_uniform_blind_eps) < 1.0:
+            raise ValueError(
+                f"x_uniform_blind_eps 必须落在 [0, 1)，得到 {self.x_uniform_blind_eps}"
+            )
+        if not 0.0 <= float(self.chan_smooth_blind_eps) < 1.0:
+            raise ValueError(
+                f"chan_smooth_blind_eps 必须落在 [0, 1)，得到 {self.chan_smooth_blind_eps}"
             )
         if float(self.audio_noise_std) < 0.0:
             raise ValueError(f"audio_noise_std 必须 >= 0，得到 {self.audio_noise_std}")
@@ -2808,7 +2827,7 @@ class MaskedFieldModel(nn.Module):
         b_i: Tensor,
         occ_frac: Tensor | None,
     ) -> Tensor:
-        """按窗口遮盖率对活性事件目标施加质量守恒 1D 高斯 X 轴平滑（RFC-0056 N1）。"""
+        """按窗口遮盖率对活性事件目标施加质量守恒 X 轴高斯/均匀兜底与盲态起手通道平滑（RFC-0056/0057）。"""
         smooth_mat = self._x_smooth_matrix(counts_act.device)
         blind_sigma = float(self.config.x_smooth_blind_sigma_bins)
         smooth_blind = (
@@ -2816,23 +2835,52 @@ class MaskedFieldModel(nn.Module):
             if (blind_sigma > 0.0 and occ_frac is not None)
             else None
         )
-        if smooth_mat is None and smooth_blind is None:
+        eps_x_unif = float(self.config.x_uniform_blind_eps) if self.training else 0.0
+        eps_ch = float(self.config.chan_smooth_blind_eps) if self.training else 0.0
+        if (
+            smooth_mat is None
+            and smooth_blind is None
+            and (occ_frac is None or (eps_x_unif <= 0.0 and eps_ch <= 0.0))
+        ):
             return counts_act
         n_active = int(counts_act.shape[0])
-        sc_dim = self.head.sides * self.head.channels
-        counts_3d = counts_act.reshape(n_active, self.head.x_bins, sc_dim)
+        x_bins = int(self.head.x_bins)
+        sides = int(self.head.sides)
+        channels = int(self.head.channels)
+        sc_dim = sides * channels
+        counts_3d = counts_act.reshape(n_active, x_bins, sc_dim)
         c_low = (
             torch.einsum("nxs,xy->nys", counts_3d, smooth_mat)
             if smooth_mat is not None
             else counts_3d
         )
-        if smooth_blind is not None and occ_frac is not None:
+        w_bl: Tensor | None = None
+        if occ_frac is not None and (smooth_blind is not None or eps_x_unif > 0.0 or eps_ch > 0.0):
+            # 仅在近盲态（occ_frac > 0.85）线性切入盲态平滑，避免污染 occ=0.5..0.85 部分遮盖锐度
+            w_bl = ((occ_frac[b_i].float() - 0.85) / 0.15).clamp(0.0, 1.0)
+        if smooth_blind is not None and w_bl is not None:
             c_high = torch.einsum("nxs,xy->nys", counts_3d, smooth_blind)
-            # 仅在近盲态（occ_frac > 0.85）线性切入宽平滑，避免污染 occ=0.5..0.85 部分遮盖锐度
-            w_bl = ((occ_frac[b_i].float() - 0.85) / 0.15).clamp(0.0, 1.0).reshape(n_active, 1, 1)
-            counts_3d = c_low + w_bl * (c_high - c_low)
+            counts_3d = c_low + w_bl.reshape(n_active, 1, 1) * (c_high - c_low)
         else:
             counts_3d = c_low
+        if w_bl is not None and (eps_x_unif > 0.0 or eps_ch > 0.0):
+            c4 = counts_3d.reshape(n_active, x_bins, sides, channels)
+            w4 = w_bl.reshape(n_active, 1, 1, 1)
+            if eps_x_unif > 0.0:
+                eff_x = w4 * eps_x_unif
+                x_sum = c4.sum(dim=1, keepdim=True)
+                c4 = (1.0 - eff_x) * c4 + eff_x * (x_sum / float(x_bins))
+            if eps_ch > 0.0:
+                onset_idx = [c for c in _ONSET_CHANNEL_INDICES if c < channels]
+                if len(onset_idx) > 1:
+                    eff_c = w4 * eps_ch
+                    c4 = c4.clone()
+                    onset = c4[..., onset_idx]
+                    onset_sum = onset.sum(dim=-1, keepdim=True)
+                    c4[..., onset_idx] = (1.0 - eff_c) * onset + eff_c * (
+                        onset_sum / float(len(onset_idx))
+                    )
+            return c4.reshape(n_active, self.head.cells)
         return counts_3d.reshape(n_active, self.head.cells)
 
     def _compute_fast_cell_event_nll(
@@ -2962,6 +3010,8 @@ class MaskedFieldModel(nn.Module):
             self.occ_cond_proj is not None
             or bool(self.config.blind_line_gate_suppression)
             or float(self.config.x_smooth_blind_sigma_bins) > 0.0
+            or float(self.config.x_uniform_blind_eps) > 0.0
+            or float(self.config.chan_smooth_blind_eps) > 0.0
         )
         if need_occ_frac:
             occ_feats_tmp = self._compute_occ_cond_feats(

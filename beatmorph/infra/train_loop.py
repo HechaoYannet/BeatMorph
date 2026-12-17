@@ -29,7 +29,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence, Sized
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -63,6 +63,7 @@ from beatmorph.generation.losses import (
 from beatmorph.generation.model import FastTrainStepOut, MaskedFieldModel
 from beatmorph.infra.artifacts import RunArtifacts, git_rev
 from beatmorph.infra.checkpoint import (
+    BEST_BLIND_CHECKPOINT_NAME,
     BEST_CHECKPOINT_NAME,
     load_checkpoint,
     rotate_checkpoints,
@@ -925,6 +926,8 @@ class TrainReport:
     resumed_step: int = 0
     resumed_best_ratio: float | None = None
     resumed_best_ratio_step: int = 0
+    resumed_best_blind_ratio: float | None = None
+    resumed_best_blind_ratio_step: int = 0
 
     def to_metrics(self) -> dict[str, Any]:
         """metrics.json 的载荷（**不含**权重；plan 07 §3.2）。"""
@@ -1187,6 +1190,7 @@ def _apply_resume(
     data_rev: str,
     resume_from: Path,
     report: TrainReport,
+    ema: _ModelEMA | None = None,
 ) -> tuple[int, bool]:
     """把 checkpoint 的状态装回模型与优化器，返回 `(下一步步号, 是否含优化器状态)`。
 
@@ -1212,6 +1216,14 @@ def _apply_resume(
             resume_from,
             _WEIGHTS_ONLY_REWARMUP_STEPS,
         )
+    if ema is not None:
+        raw_ema = loaded.extra.get("ema_state")
+        if isinstance(raw_ema, Mapping):
+            ema.load_state_dict(raw_ema)
+            logger.info("续训已恢复 EMA 状态（num_updates=%d，decay=%.5f）", ema.num_updates, ema.decay)
+        else:
+            ema.reset_from_model()
+            logger.info("续训起点不含 ema_state：已以当前恢复权重重置 EMA 影子副本")
     report.resumed_from = str(resume_from)
     report.resumed_step = loaded.meta.step
     raw_best_ratio = loaded.extra.get("best_ratio")
@@ -1220,6 +1232,13 @@ def _apply_resume(
         raw_best_step = loaded.extra.get("best_ratio_step", 0)
         report.resumed_best_ratio_step = (
             int(raw_best_step) if isinstance(raw_best_step, int | float) else 0
+        )
+    raw_best_blind = loaded.extra.get("best_blind_ratio")
+    if isinstance(raw_best_blind, int | float) and math.isfinite(float(raw_best_blind)):
+        report.resumed_best_blind_ratio = float(raw_best_blind)
+        raw_best_blind_step = loaded.extra.get("best_blind_ratio_step", 0)
+        report.resumed_best_blind_ratio_step = (
+            int(raw_best_blind_step) if isinstance(raw_best_blind_step, int | float) else 0
         )
     start_step = loaded.meta.step + 1
     logger.info(
@@ -1242,22 +1261,23 @@ def _save_best(
     gates_green: bool,
     reason: str,
     extra: Mapping[str, Any] | None = None,
+    filename: str = BEST_CHECKPOINT_NAME,
 ) -> Path:
-    """刷新最优快照 `best.pt`（**判据由调用方给出**，本函数只负责写盘与留痕）。
+    """刷新最优快照（默认 `best.pt`，也可为 `best_blind.pt`；判据由调用方给出）。
 
     判据的两种口径（plan 07 §9-47 A8，这是本轮的**核心修复**）：
 
-    - **有 val**：按 `val/ratio` 选（`reason="val_ratio=..."`）。旧的「按训练损失选」
-      在本项目里等于「按谁抽到最空的窗来选模型」——实测选中的是 step 6234 那个
+    - **有 val**：按 `val/ratio` 选 `best.pt`，按 `val/blind_ratio` 选 `best_blind.pt`（RFC-0056）。
+      旧的「按训练损失选」在本项目里等于「按谁抽到最空的窗来选模型」——实测选中的是 step 6234 那个
       `events=0, K=1` 的空窗（§9-46）。
     - **无 val**（val_every=0 / 合成来源）：沿用训练损失口径（向后兼容的旧行为，
       并在日志里**明说**它不作为模型选择依据）。
 
-    `best.pt` 的写盘时刻是**测出更优判据的那一步**（不随 `run.save_every`）：
+    最优快照的写盘时刻是**测出更优判据的那一步**（不随 `run.save_every`）：
     否则「最优」会落在两个存盘点的中间，而权重只存在于其中一个点上。
     """
     path = save_checkpoint(
-        artifacts.checkpoints / BEST_CHECKPOINT_NAME,
+        artifacts.checkpoints / filename,
         model=model,
         cfg=cfg,
         step=step,
@@ -1266,7 +1286,7 @@ def _save_best(
         gates_green=gates_green,
         extra=extra,
     )
-    logger.info("最优快照 best.pt @step %d（%s）", step, reason)
+    logger.info("最优快照 %s @step %d（%s）", filename, step, reason)
     return path
 
 
@@ -1284,9 +1304,8 @@ def _save_step(
 ) -> Path:
     """存一个步级 checkpoint（**先写后删**），然后旋转旧文件。
 
-    最优快照 `best.pt` 不在这里写：它的判据是 `val/ratio`（`_save_best`），
-    而 val 的周期与 `run.save_every` 无关 ⇒ 把它挂在存盘步上会让「最优」落到
-    两个 val 点之间。旋转仍然把它列为 `keep_paths`（**永不删**）。
+    最优快照 `best.pt` / `best_blind.pt` 不在这里写：它们的判据在 val 步上（`_save_best`），
+    旋转仍将二者列为 `keep_paths`（**永不删**）。
     """
     path = save_checkpoint(
         artifacts.checkpoints / f"step-{step:07d}.pt",
@@ -1301,7 +1320,12 @@ def _save_step(
     )
     report.checkpoints.append(path.name)
     best_path = artifacts.checkpoints / BEST_CHECKPOINT_NAME
-    rotate_checkpoints(artifacts.root, keep_last=cfg.run.keep_last, keep_paths=[best_path])
+    best_blind_path = artifacts.checkpoints / BEST_BLIND_CHECKPOINT_NAME
+    rotate_checkpoints(
+        artifacts.root,
+        keep_last=cfg.run.keep_last,
+        keep_paths=[best_path, best_blind_path],
+    )
     logger.info("checkpoint @step %d -> %s", step, path.name)
     return path
 
@@ -1352,60 +1376,176 @@ def _scheduled_lr(step: int, optim: OptimConfig) -> float:
     return base_lr
 
 
+#: RFC-0056 音频投影独立权衰参数名片段（阻断高维 MERT 瞬态/帧特征记忆化）。
+_AUDIO_WEIGHT_DECAY_TOKENS: tuple[str, ...] = (
+    "audio_proj",
+    "audio_trans_proj",
+    "audio_trans_head_proj",
+    "head.cum_audio_proj",
+)
+
+
+class _ModelEMA:
+    """fp32 权重指数移动平均（RFC-0056）：低开销 GPU 影子副本，支持无损 swap 评估与断点续训。"""
+
+    def __init__(self, model: nn.Module, *, decay: float) -> None:
+        self.decay = float(decay)
+        self.num_updates = 0
+        self._named_params: list[tuple[str, nn.Parameter]] = [
+            (name, param)
+            for name, param in model.named_parameters()
+            if param.requires_grad and param.is_floating_point()
+        ]
+        self._shadow_list: list[torch.Tensor] = [
+            param.detach().float().clone() for _, param in self._named_params
+        ]
+        self._param_list: list[nn.Parameter] = [param for _, param in self._named_params]
+        self._shadow_by_name: dict[str, torch.Tensor] = {
+            name: shadow
+            for (name, _), shadow in zip(self._named_params, self._shadow_list, strict=True)
+        }
+        self._same_fp32: bool = bool(self._param_list) and all(
+            p.dtype == torch.float32 and p.device == self._shadow_list[0].device
+            for p in self._param_list
+        )
+
+    def reset_from_model(self) -> None:
+        """用当前模型权重重置影子副本（续训起点无 ema_state 时使用）。"""
+        self.num_updates = 0
+        with torch.no_grad():
+            for param, shadow in zip(self._param_list, self._shadow_list, strict=True):
+                shadow.copy_(param.detach().float())
+
+    def update(self) -> None:
+        """每步优化更新后推进一次 EMA（带早期 warmup 阻尼）。"""
+        self.num_updates += 1
+        eff_d = min(self.decay, (1.0 + float(self.num_updates)) / (10.0 + float(self.num_updates)))
+        with torch.no_grad():
+            if self._same_fp32 and self._shadow_list:
+                try:
+                    torch._foreach_mul_(self._shadow_list, eff_d)
+                    torch._foreach_add_(
+                        self._shadow_list,
+                        [p.detach() for p in self._param_list],
+                        alpha=1.0 - eff_d,
+                    )
+                    return
+                except (RuntimeError, AttributeError):
+                    pass
+            for param, shadow in zip(self._param_list, self._shadow_list, strict=True):
+                shadow.mul_(eff_d).add_(param.detach().float(), alpha=1.0 - eff_d)
+
+    @contextmanager
+    def apply_to(self) -> Iterator[None]:
+        """临时将 EMA 影子权重原地载入模型用于 val / e2e / 保存 best，退出时精确恢复原权重。"""
+        backups = [param.detach().clone() for param in self._param_list]
+        try:
+            with torch.no_grad():
+                for param, shadow in zip(self._param_list, self._shadow_list, strict=True):
+                    param.data.copy_(shadow.to(device=param.device, dtype=param.dtype))
+            yield
+        finally:
+            with torch.no_grad():
+                for param, backup in zip(self._param_list, backups, strict=True):
+                    param.data.copy_(backup)
+
+    def state_dict(self) -> dict[str, Any]:
+        """序列化为 `weights_only=True` 安全的 CPU 字典。"""
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "shadow": {
+                name: tensor.detach().cpu() for name, tensor in self._shadow_by_name.items()
+            },
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """从 checkpoint 恢复影子权重与更新计数。"""
+        raw_updates = state.get("num_updates", 0)
+        self.num_updates = int(raw_updates) if isinstance(raw_updates, int | float) else 0
+        raw_shadow = state.get("shadow")
+        if not isinstance(raw_shadow, Mapping):
+            self.reset_from_model()
+            return
+        with torch.no_grad():
+            for name, shadow in self._shadow_by_name.items():
+                saved = raw_shadow.get(name)
+                if isinstance(saved, torch.Tensor) and saved.shape == shadow.shape:
+                    shadow.copy_(saved.to(device=shadow.device, dtype=torch.float32))
+
+
 def _no_weight_decay_param(name: str, param: nn.Parameter) -> bool:
     if param.ndim <= 1 or name.endswith(".bias"):
         return True
     lowered = name.lower()
     return any(
         tok in lowered
-        for tok in ("norm", "embedding", "tau_bias", "cell_tau_bias", "null_track_token", "_gate")
+        for tok in (
+            "norm",
+            "embedding",
+            "tau_bias",
+            "cell_tau_bias",
+            "null_track_token",
+            "_gate",
+            "alibi",
+            "line_blind_suppress",
+        )
     )
 
 
+def _is_audio_weight_decay_param(name: str) -> bool:
+    return any(tok in name for tok in _AUDIO_WEIGHT_DECAY_TOKENS)
+
+
+def _make_adamw(
+    params: Sequence[nn.Parameter] | Sequence[dict[str, Any]],
+    cfg: TrainConfig,
+    *,
+    weight_decay: float | None = None,
+    use_fused: bool,
+) -> torch.optim.AdamW:
+    kwargs: dict[str, Any] = {"lr": cfg.optim.lr, "betas": betas_of(cfg)}
+    if weight_decay is not None:
+        kwargs["weight_decay"] = weight_decay
+    if use_fused:
+        try:
+            return torch.optim.AdamW(params, fused=True, **kwargs)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return torch.optim.AdamW(params, **kwargs)
+
+
 def _build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.AdamW:
-    """构造 AdamW；开启 `decouple_norm_wd` 时将 norm / bias / embedding / gate 权衰置零。"""
+    """构造 AdamW；支持 `decouple_norm_wd`（norm/bias/embedding/gate/alibi 置零）与 `audio_weight_decay`（RFC-0056）。"""
     wd = float(cfg.optim.weight_decay)
+    audio_wd_raw = cfg.optim.audio_weight_decay
+    audio_wd = None if audio_wd_raw is None else float(audio_wd_raw)
     trainable = [p for p in model.parameters() if p.requires_grad]
     use_fused = bool(trainable) and all(p.is_cuda for p in trainable)
-    extra: dict[str, Any] = {"fused": True} if use_fused else {}
-    if not cfg.optim.decouple_norm_wd or wd <= 0.0:
-        if extra:
-            try:
-                return torch.optim.AdamW(
-                    trainable,
-                    lr=cfg.optim.lr,
-                    weight_decay=wd,
-                    betas=betas_of(cfg),
-                    **extra,
-                )
-            except (RuntimeError, TypeError, ValueError):
-                pass
-        return torch.optim.AdamW(
-            trainable,
-            lr=cfg.optim.lr,
-            weight_decay=wd,
-            betas=betas_of(cfg),
-        )
+    if (not cfg.optim.decouple_norm_wd and audio_wd is None) or (
+        wd <= 0.0 and (audio_wd is None or audio_wd <= 0.0)
+    ):
+        return _make_adamw(trainable, cfg, weight_decay=wd, use_fused=use_fused)
     decay_params: list[nn.Parameter] = []
+    audio_decay_params: list[nn.Parameter] = []
     no_decay_params: list[nn.Parameter] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if _no_weight_decay_param(name, param):
+        if cfg.optim.decouple_norm_wd and _no_weight_decay_param(name, param):
             no_decay_params.append(param)
+        elif audio_wd is not None and _is_audio_weight_decay_param(name):
+            audio_decay_params.append(param)
         else:
             decay_params.append(param)
     groups: list[dict[str, Any]] = []
     if decay_params:
         groups.append({"params": decay_params, "weight_decay": wd})
+    if audio_decay_params and audio_wd is not None:
+        groups.append({"params": audio_decay_params, "weight_decay": audio_wd})
     if no_decay_params:
         groups.append({"params": no_decay_params, "weight_decay": 0.0})
-    if extra:
-        try:
-            return torch.optim.AdamW(groups, lr=cfg.optim.lr, betas=betas_of(cfg), **extra)
-        except (RuntimeError, TypeError, ValueError):
-            pass
-    return torch.optim.AdamW(groups, lr=cfg.optim.lr, betas=betas_of(cfg))
+    return _make_adamw(groups, cfg, use_fused=use_fused)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1639,12 +1779,28 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             frozen,
         )
     optimizer = _build_optimizer(model, cfg)
+    ema: _ModelEMA | None = (
+        _ModelEMA(model, decay=float(cfg.optim.ema_decay))
+        if float(cfg.optim.ema_decay) > 0.0
+        else None
+    )
+    if ema is not None:
+        logger.info(
+            "EMA 权重平均已开启（RFC-0056）：decay=%.5f（val / e2e / best.pt / best_blind.pt 均使用 EMA 权重）",
+            ema.decay,
+        )
     grad_norm_masks = _build_grad_norm_masks(model)
     start_step = 1
     resumed_has_opt_state = True
     if resume_from is not None:
         start_step, resumed_has_opt_state = _apply_resume(
-            model, optimizer, cfg, data_rev=data_rev, resume_from=resume_from, report=report
+            model,
+            optimizer,
+            cfg,
+            data_rev=data_rev,
+            resume_from=resume_from,
+            report=report,
+            ema=ema,
         )
     model.loss_reduction = cast(Reduction, cfg.optim.loss_reduction)
     model.train()
@@ -1721,6 +1877,9 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
     #: `val/ratio` 的最优（**模型选择判据**，A8）；None = 尚未测过或没有 val。
     best_ratio: float | None = report.resumed_best_ratio
     best_ratio_step = report.resumed_best_ratio_step
+    #: `val/blind_ratio` 的最优（RFC-0056 盲生最优快照）；None = 尚未测过或无盲生指标。
+    best_blind_ratio: float | None = report.resumed_best_blind_ratio
+    best_blind_ratio_step = report.resumed_best_blind_ratio_step
     #: 因非有限损失/梯度被**跳过**的步数（plan 07 §9-83；不改 lr、不改配置，故不进续训指纹）。
     skipped_nonfinite = 0
     log_every = max(1, int(cfg.run.log_every))
@@ -1893,6 +2052,8 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 )
                 continue
             optimizer.step()
+            if ema is not None:
+                ema.update()
             # 显存卫生（plan 07 §9-57）：backward 之后本步激活已释放回缓存，若保留量远超
             # 真实需求就还给驱动，避免「峰值保留量长期占位 ⇒ 下一次大分配滑进共享显存」。
             maintain_vram_hygiene(cfg.optim.vram_hygiene_gib)
@@ -1948,52 +2109,97 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
             if val_due:
                 assert val is not None  # val_due 蕴含 val 非 None（mypy 收窄）
                 val_started = time.perf_counter()
-                val_scalars, ratio = evaluate_val(
-                    model,
-                    val,
-                    device=target_device,
-                    precision=cfg.optim.precision,
-                    seed=cfg.optim.seed,
-                    subdomain=use_sub,
-                )
-                # val 的墙钟**单独记账**：它不落在任何 step_time_s 里（计时终点在它之前），
-                # 不报出来就等于「开销看不见」——那正是 §9-47 E 的算式要防的事。
-                row["val_time_s"] = time.perf_counter() - val_started
-                row.update(val_scalars)
-                if selection is not None:
-                    write_val_composition(
-                        artifacts,
-                        selection,
-                        val_scalars,
-                        step=step,
-                        split=cfg.data.split_val,
-                    )
-                logger.info(
-                    "val @step %d：nll=%.6g（常数基线 %.6g，ratio=%.4f）空窗占比 %.3f，耗时 %.2f s",
-                    step,
-                    float(val_scalars.get("val_nll", float("nan"))),
-                    float(val_scalars.get("val_nll_constant", float("nan"))),
-                    float(val_scalars.get("val_ratio", float("nan"))),
-                    float(val_scalars.get("val_empty_share", float("nan"))),
-                    row["val_time_s"],
-                )
-                if ratio is not None and (best_ratio is None or ratio < best_ratio):
-                    previous = "首次" if best_ratio is None else f"上一次在 step {best_ratio_step}"
-                    best_ratio = ratio
-                    best_ratio_step = step
-                    _save_best(
-                        artifacts,
-                        cfg,
+                with ema.apply_to() if ema is not None else nullcontext():
+                    val_scalars, ratio = evaluate_val(
                         model,
-                        step=step,
-                        data_rev=data_rev,
-                        gates_green=gates_green,
-                        reason=f"val/ratio={ratio:.6f}（{previous}）",
-                        extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
+                        val,
+                        device=target_device,
+                        precision=cfg.optim.precision,
+                        seed=cfg.optim.seed,
+                        subdomain=use_sub,
                     )
+                    # val 的墙钟**单独记账**：它不落在任何 step_time_s 里（计时终点在它之前），
+                    # 不报出来就等于「开销看不见」——那正是 §9-47 E 的算式要防的事。
+                    row["val_time_s"] = time.perf_counter() - val_started
+                    row.update(val_scalars)
+                    if selection is not None:
+                        write_val_composition(
+                            artifacts,
+                            selection,
+                            val_scalars,
+                            step=step,
+                            split=cfg.data.split_val,
+                        )
+                    raw_blind = val_scalars.get("val_blind_ratio")
+                    blind_val = (
+                        float(raw_blind)
+                        if raw_blind is not None and math.isfinite(float(raw_blind))
+                        else None
+                    )
+                    blind_msg = (
+                        f"，blind_ratio={blind_val:.4f}" if blind_val is not None else ""
+                    )
+                    ema_tag = "[EMA] " if ema is not None else ""
+                    logger.info(
+                        "%sval @step %d：nll=%.6g（常数基线 %.6g，ratio=%.4f%s）空窗占比 %.3f，耗时 %.2f s",
+                        ema_tag,
+                        step,
+                        float(val_scalars.get("val_nll", float("nan"))),
+                        float(val_scalars.get("val_nll_constant", float("nan"))),
+                        float(val_scalars.get("val_ratio", float("nan"))),
+                        blind_msg,
+                        float(val_scalars.get("val_empty_share", float("nan"))),
+                        row["val_time_s"],
+                    )
+                    if ratio is not None and (best_ratio is None or ratio < best_ratio):
+                        previous = "首次" if best_ratio is None else f"上一次在 step {best_ratio_step}"
+                        best_ratio = ratio
+                        best_ratio_step = step
+                        _save_best(
+                            artifacts,
+                            cfg,
+                            model,
+                            step=step,
+                            data_rev=data_rev,
+                            gates_green=gates_green,
+                            reason=f"val/ratio={ratio:.6f}（{previous}）",
+                            extra={
+                                "best_ratio": best_ratio,
+                                "best_ratio_step": best_ratio_step,
+                                "val_blind_ratio": blind_val,
+                                "ema": ema is not None,
+                            },
+                        )
+                    if blind_val is not None and (
+                        best_blind_ratio is None or blind_val < best_blind_ratio
+                    ):
+                        prev_bl = (
+                            "首次"
+                            if best_blind_ratio is None
+                            else f"上一次在 step {best_blind_ratio_step}"
+                        )
+                        best_blind_ratio = blind_val
+                        best_blind_ratio_step = step
+                        _save_best(
+                            artifacts,
+                            cfg,
+                            model,
+                            step=step,
+                            data_rev=data_rev,
+                            gates_green=gates_green,
+                            reason=f"val/blind_ratio={blind_val:.6f}（{prev_bl}）",
+                            extra={
+                                "best_blind_ratio": best_blind_ratio,
+                                "best_blind_ratio_step": best_blind_ratio_step,
+                                "val_ratio": ratio,
+                                "ema": ema is not None,
+                            },
+                            filename=BEST_BLIND_CHECKPOINT_NAME,
+                        )
             e2e_due = e2e_every > 0 and step % e2e_every == 0
             if e2e_due:
-                row.update(run_e2e_step(model, cfg, step=step, device=target_device))
+                with ema.apply_to() if ema is not None else nullcontext():
+                    row.update(run_e2e_step(model, cfg, step=step, device=target_device))
             pending.append(row)
             if step % log_every == 0 or step == cfg.optim.max_steps or val_due or e2e_due:
                 # val 步强制刷盘：val 读数必须与它在同一步的训练标量落在同一行里，
@@ -2001,6 +2207,14 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                 _flush_scalars(writer, artifacts.logs / HISTORY_FILENAME, pending)
                 pending.clear()
             if cfg.run.save_every > 0 and step % cfg.run.save_every == 0:
+                step_extra: dict[str, Any] = {
+                    "best_ratio": best_ratio,
+                    "best_ratio_step": best_ratio_step,
+                    "best_blind_ratio": best_blind_ratio,
+                    "best_blind_ratio_step": best_blind_ratio_step,
+                }
+                if ema is not None:
+                    step_extra["ema_state"] = ema.state_dict()
                 _save_step(
                     artifacts,
                     cfg,
@@ -2010,20 +2224,22 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     data_rev=data_rev,
                     gates_green=gates_green,
                     report=report,
-                    extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
+                    extra=step_extra,
                 )
                 if val is None and value <= best:
                     # 无 val（val_every=0 / 合成来源）：沿用训练损失口径的旧行为。
                     # **它不是模型选择依据**（§9-46）；训练开始的日志行已明说这一点。
-                    _save_best(
-                        artifacts,
-                        cfg,
-                        model,
-                        step=step,
-                        data_rev=data_rev,
-                        gates_green=gates_green,
-                        reason=f"训练损失={value:.6f}（无 val：仅兼容口径）",
-                    )
+                    with ema.apply_to() if ema is not None else nullcontext():
+                        _save_best(
+                            artifacts,
+                            cfg,
+                            model,
+                            step=step,
+                            data_rev=data_rev,
+                            gates_green=gates_green,
+                            reason=f"训练损失={value:.6f}（无 val：仅兼容口径）",
+                            extra={"ema": ema is not None},
+                        )
             elapsed_hours = (time.perf_counter() - wall_started) / 3600.0
             if (
                 not stop_reasons
@@ -2039,6 +2255,14 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                     _flush_scalars(writer, artifacts.logs / HISTORY_FILENAME, pending)
                     pending.clear()
                 if cfg.run.save_every <= 0 or step % cfg.run.save_every != 0:
+                    stop_extra: dict[str, Any] = {
+                        "best_ratio": best_ratio,
+                        "best_ratio_step": best_ratio_step,
+                        "best_blind_ratio": best_blind_ratio,
+                        "best_blind_ratio_step": best_blind_ratio_step,
+                    }
+                    if ema is not None:
+                        stop_extra["ema_state"] = ema.state_dict()
                     _save_step(
                         artifacts,
                         cfg,
@@ -2048,7 +2272,7 @@ def train(  # noqa: PLR0912, PLR0915 - 循环的分支/语句数靠注释说明�
                         data_rev=data_rev,
                         gates_green=gates_green,
                         report=report,
-                        extra={"best_ratio": best_ratio, "best_ratio_step": best_ratio_step},
+                        extra=stop_extra,
                     )
                 logger.warning(
                     "优雅停机（%s）：已在 step %d 完成参数更新并落盘完整断点，安全退出。",

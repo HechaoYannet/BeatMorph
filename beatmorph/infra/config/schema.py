@@ -127,10 +127,15 @@ class ModelSchema:
     audio_time_mask_max_s: float = _DEFAULT_MODEL.audio_time_mask_max_s
     audio_feat_dropout: float = _DEFAULT_MODEL.audio_feat_dropout
     x_smooth_sigma_bins: float = _DEFAULT_MODEL.x_smooth_sigma_bins
+    x_smooth_blind_sigma_bins: float = _DEFAULT_MODEL.x_smooth_blind_sigma_bins
+    audio_noise_std: float = _DEFAULT_MODEL.audio_noise_std
+    audio_trans_regularize: bool = _DEFAULT_MODEL.audio_trans_regularize
+    audio_trans_dropout: float = _DEFAULT_MODEL.audio_trans_dropout
     audio_rope: bool = _DEFAULT_MODEL.audio_rope
     audio_rope_max_period: float = _DEFAULT_MODEL.audio_rope_max_period
     audio_alibi: bool = _DEFAULT_MODEL.audio_alibi
     occ_cond: bool = _DEFAULT_MODEL.occ_cond
+    blind_line_gate_suppression: bool = _DEFAULT_MODEL.blind_line_gate_suppression
     cum_audio_trans: bool = _DEFAULT_MODEL.cum_audio_trans
     chord_aux_weight: float = _DEFAULT_MODEL.chord_aux_weight
 
@@ -322,6 +327,12 @@ class OptimConfig:
 
     lr: float = 3e-4
     weight_decay: float = 0.01
+    #: 音频侧高维线性投影（audio_proj / audio_trans_proj / audio_trans_head_proj /
+    #: head.cum_audio_proj）的独立权重衰减（RFC-0056；None = 沿用 weight_decay）。
+    audio_weight_decay: float | None = None
+    #: 权重指数移动平均衰减系数（RFC-0056；0.0 = 关闭，推荐 0.999）。开启时在 GPU 维护 fp32
+    #: shadow 副本，val / e2e / best.pt / best_blind.pt 均评估并保存 EMA 权重。
+    ema_decay: float = 0.0
     warmup_steps: int = 0
     lr_schedule: str = "constant"
     min_lr_ratio: float = 0.1
@@ -615,6 +626,19 @@ def validate_config(cfg: TrainConfig) -> list[str]:  # noqa: PLR0912, PLR0915 - 
         )
     if optim.lr <= 0.0:
         problems.append(f"optim.lr 必须为正，得到 {optim.lr}")
+    if optim.audio_weight_decay is not None and (
+        not math.isfinite(float(optim.audio_weight_decay))
+        or float(optim.audio_weight_decay) < 0.0
+    ):
+        problems.append(
+            f"optim.audio_weight_decay 必须为非负有限数或 null，得到 {optim.audio_weight_decay}"
+        )
+    if (
+        not math.isfinite(float(optim.ema_decay))
+        or float(optim.ema_decay) < 0.0
+        or float(optim.ema_decay) >= 1.0
+    ):
+        problems.append(f"optim.ema_decay 必须落在 [0, 1)，得到 {optim.ema_decay}")
     if optim.warmup_steps < 0:
         problems.append(f"optim.warmup_steps 必须 >= 0，得到 {optim.warmup_steps}")
     if optim.lr_schedule not in {"constant", "cosine"}:

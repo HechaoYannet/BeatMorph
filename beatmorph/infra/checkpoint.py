@@ -26,6 +26,8 @@ from beatmorph.core.logging import get_logger
 from beatmorph.infra.config.schema import TrainConfig, config_to_dict
 
 __all__ = [
+    "BEST_BLIND_CHECKPOINT_NAME",
+    "BEST_CHECKPOINT_NAME",
     "CHECKPOINT_PREFIX",
     "CheckpointMeta",
     "LoadedCheckpoint",
@@ -42,8 +44,10 @@ __all__ = [
 
 #: 步级 checkpoint 的文件名前缀（step-0000123.pt；旋转与恢复都只认它）。
 CHECKPOINT_PREFIX: str = "step-"
-#: 旋转时**永不删除**的最优快照文件名（训练损失最低的那一次存盘）。
+#: 旋转时**永不删除**的最优快照文件名（`val/ratio` 最低的那一次存盘）。
 BEST_CHECKPOINT_NAME: str = "best.pt"
+#: 旋转时**永不删除**的盲生最优快照文件名（`val/blind_ratio` 最低的那一次存盘；RFC-0056）。
+BEST_BLIND_CHECKPOINT_NAME: str = "best_blind.pt"
 
 logger = get_logger("infra.checkpoint")
 

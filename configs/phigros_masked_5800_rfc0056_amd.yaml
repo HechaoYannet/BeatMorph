@@ -1,0 +1,142 @@
+# AMD W7900D 48G + BeatMorph-Phira-5.8K-v2（5,400 train / 200 val / 200 test）RFC-0056 正式长训配置（C5）
+#
+# 八臂云端受控消融（F0-F4 + G1-G3，W7900D，每臂 3,000 步 @ B=32）胜出配方 G2_v2_from_c3：
+# - N1-v2 仅高遮盖自适应空间平滑（occ_frac <= 0.85 锁定 x_smooth=0.40 保 occ50 锐度，occ_frac > 0.85
+#   线性升至 blind=1.25 消除盲生 x 过自信；较 F1/F2 occ50 直降 0.010+，blind gap_x 收敛至 -0.018）；
+# - N2-v2 封堵 `_compute_audio_transients` 未正则化 4096-d MERT 瞬态旁路（Gaussian noise=0.08 +
+#   帧特征 Dropout=0.22 + 时间掩码 0.35 + 瞬态 Dropout=0.20 + 音频投影独立权衰 audio_weight_decay=0.03），
+#   盲生 Train-Val 泛化差砍半（+0.123 → +0.044）；
+# - N3 证伪关闭（blind_line_gate_suppression=false）；
+# - 干净外科热启动自 C3 best.pt（避开 C4 已固化的 MERT 瞬态记忆化；reset_cross_audio_qk=true, reset_audio_gate=0.20）；
+# - 开启 fp32 GPU EMA（ema_decay=0.999，8/8 消融臂全面胜出 RAW）与双优快照保存（best.pt + best_blind.pt）；
+# - 5.8K-v2 双卷 536,295 活跃训练窗在 B=32 实测 20,031 批/epoch；max_steps=70,100 对应 3.5 Epoch（~4.0 h）。
+run:
+  experiment: phigros_masked_5800_rfc0056
+  purpose: train
+  backend: torch
+  runs_dir: runs
+  save_every: 2000
+  log_every: 50
+  keep_last: 3
+  keep_best: 1
+  e2e_every: 0
+  e2e_dir: tests/e2e-val
+  max_wall_hours: 12.0
+  init_from: runs/phigros_masked_5800_warmstart/20261215-151854/checkpoints/best.pt
+  init_warmstart_surgical: true
+  init_reset_cross_audio_qk: true
+  init_reset_audio_gate: 0.20
+
+data:
+  source: manifest
+  manifest_path: data/processed/pairs_5800_v2.json
+  chart_dir: data/processed/charts
+  feature_dir: data/processed/features
+  window_cache_dir: data/processed/window_cache
+  window_cache_standalone: true
+  window_cache_audio_encoding: uint8_chan
+  split_train: train
+  split_val: val
+  provenance:
+    source: "https://api.phira.cn/chart（Phira 官方 API，见 docs/knowledges/phira-dataset-survey.md）"
+    query: "type=3（any）全量分页 pageNum=30（322 页，实测 9651 张）；BeatMorph-Phira-5.8K-v2 (Train 5400 / Val 200 / Test 200, CLEANING_VERSION=3, RFC-0054/0055/0056)"
+    fetched_at: "2026-09-26T15:22:18.020816+00:00"
+    purpose: train
+    script: "scripts/fetch_phira.py"
+    script_version: "1.0.0"
+  t_window: 192
+  x_bins: 128
+  k_max: 128
+  occlusion_ratio: 0.5
+  occlusion_schedule: cosine
+  occlusion_granularity: event
+  clean_chart: true
+  world_space_tracks: true
+  permute_lines: true
+  epoch_remask: true
+  mixed_occlusion: true
+  full_mask_prob: 0.25
+  stage_slice_prob: 0.80
+  multi_bpm_batch: true
+  fast_sparse_targets: true
+  scorable_target: false
+  index_jobs: 12
+  tau_end_policy: audio
+  chart_cache_size: 8
+  feature_cache_size: 2
+  workers: 8
+  plan_window_shuffle: true
+  max_samples: null
+
+model:
+  mask_lambda: true
+  d_model: 256
+  n_heads: 4
+  n_layers: 6
+  window: 48
+  global_period: 4
+  k_max: 128
+  dropout: 0.1
+  attn_dropout: 0.0
+  head: factorized
+  global_mode: axial
+  track_dropout: 0.4
+  audio_dim: 1024
+  head_skip: false
+  audio_align: true
+  head_tau_bias: true
+  periodic_tau_bias: true
+  head_cell_tau_bias: false
+  stage_routing: true
+  spatial_channel_head: true
+  audio_transients: true
+  style_conditioning: true
+  style_dropout: 0.5
+  audio_time_mask_prob: 0.35
+  audio_time_mask_max_s: 0.4
+  audio_feat_dropout: 0.22
+  audio_noise_std: 0.08
+  audio_trans_regularize: true
+  audio_trans_dropout: 0.20
+  x_smooth_sigma_bins: 0.40
+  x_smooth_blind_sigma_bins: 1.25
+  audio_rope: false
+  audio_alibi: true
+  occ_cond: true
+  cum_audio_trans: true
+  chord_aux_weight: 0.15
+  blind_line_gate_suppression: false
+
+optim:
+  lr: 0.00016
+  weight_decay: 0.01
+  audio_weight_decay: 0.03
+  ema_decay: 0.999
+  warmup_steps: 1000
+  lr_schedule: cosine
+  min_lr_ratio: 0.1
+  loss_reduction: measure
+  decouple_norm_wd: true
+  batch_size: 32
+  grad_accum_steps: 1
+  grad_clip_norm: 10.0
+  train_head_only: false
+  max_steps: 70100
+  val_every: 1000
+  val_windows: 512
+  val_batch: 16
+  cell_entropy_weight: 0.0
+  vram_hygiene_gib: 38.0
+  max_vram_fraction: null
+  precision: bf16-mixed
+  seed: 0
+
+gates:
+  required: true
+  smoke_max_samples: 8
+  gate_samples: 200
+  overfit_steps: 300
+  overfit_target_ratio: 0.1
+  baseline_steps: 100
+  baseline_samples: 16
+  baseline_chunks: 16

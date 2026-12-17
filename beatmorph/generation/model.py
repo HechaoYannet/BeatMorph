@@ -314,10 +314,15 @@ class ModelConfig:
     audio_time_mask_max_s: float = 0.16
     audio_feat_dropout: float = 0.0
     x_smooth_sigma_bins: float = 0.0
+    x_smooth_blind_sigma_bins: float = 0.0
+    audio_noise_std: float = 0.0
+    audio_trans_regularize: bool = False
+    audio_trans_dropout: float = 0.0
     audio_rope: bool = False
     audio_rope_max_period: float = 1000.0
     audio_alibi: bool = False
     occ_cond: bool = False
+    blind_line_gate_suppression: bool = False
     cum_audio_trans: bool = False
     chord_aux_weight: float = 0.0
 
@@ -348,6 +353,16 @@ class ModelConfig:
             raise ValueError(f"audio_feat_dropout 必须落在 [0, 1)，得到 {self.audio_feat_dropout}")
         if float(self.x_smooth_sigma_bins) < 0.0:
             raise ValueError(f"x_smooth_sigma_bins 必须 >= 0，得到 {self.x_smooth_sigma_bins}")
+        if float(self.x_smooth_blind_sigma_bins) < 0.0:
+            raise ValueError(
+                f"x_smooth_blind_sigma_bins 必须 >= 0，得到 {self.x_smooth_blind_sigma_bins}"
+            )
+        if float(self.audio_noise_std) < 0.0:
+            raise ValueError(f"audio_noise_std 必须 >= 0，得到 {self.audio_noise_std}")
+        if not 0.0 <= float(self.audio_trans_dropout) < 1.0:
+            raise ValueError(
+                f"audio_trans_dropout 必须落在 [0, 1)，得到 {self.audio_trans_dropout}"
+            )
         if float(self.audio_rope_max_period) <= 1.0:
             raise ValueError(
                 f"audio_rope_max_period 必须 > 1，得到 {self.audio_rope_max_period}"
@@ -662,10 +677,11 @@ class DecoderLayer(nn.Module):
         )
         self.norm_self = _RMSNorm(d_model)
 
-        # 全局轴向分解下的同刻跨线自注意力（RFC-0042 §2.A）
+        # 全局轴向分解下的同刻跨线自注意力（RFC-0042 §2.A；RFC-0056 N3 可选盲态显式门控抑制）
         self.ada_line: AdaNorm | None = None
         self.cross_line_attn: _QKNormAttention | None = None
         self.norm_line: _RMSNorm | None = None
+        self.line_blind_suppress: nn.Parameter | None = None
         if kind == "global" and config.global_mode == "axial":
             self.ada_line = AdaNorm(d_model, d_model)
             self.cross_line_attn = _QKNormAttention(
@@ -676,6 +692,9 @@ class DecoderLayer(nn.Module):
                 max_period=config.position_max_period,
             )
             self.norm_line = _RMSNorm(d_model)
+            if bool(config.blind_line_gate_suppression):
+                # sigmoid(0.85) ≈ 0.70：盲态 occ=1.0 时抑制 70% 跨线幻觉，occ=0.5 仅微调 17.5%
+                self.line_blind_suppress = nn.Parameter(torch.tensor(0.85, dtype=torch.float32))
 
         # 音频交叉注意力（RFC-0055 M1/M1-v2：可选连续帧秒 1D-RoPE / 多尺度非对称连续 Audio-ALiBi）
         self.pre_audio = _RMSNorm(d_model)
@@ -959,6 +978,7 @@ class DecoderLayer(nn.Module):
         tracks_q_lens: Tensor | None = None,
         prefix_line_mask: bool = False,
         no_line_padding: bool = False,
+        occ_frac: Tensor | None = None,
     ) -> Tensor:
         """全局层轴向分解前向：tokens (B, K, T, d) -> (B, K, T, d)（支持零重复 AdaNorm 与无补齐跨线快路径）。"""
         batch_size, n_lines, t_bins, d_model = tokens.shape
@@ -991,6 +1011,10 @@ class DecoderLayer(nn.Module):
         ):
             tok_tk = tokens.permute(0, 2, 1, 3)  # (B, T, K, d)
             pre_k_4d, gate_k_4d = self.ada_line(tok_tk, cond)
+            if self.line_blind_suppress is not None and occ_frac is not None:
+                occ_sq = occ_frac.to(dtype=gate_k_4d.dtype).clamp(0.0, 1.0).pow(2)
+                suppress = torch.sigmoid(self.line_blind_suppress).to(dtype=gate_k_4d.dtype)
+                gate_k_4d = gate_k_4d * (1.0 - suppress * occ_sq).reshape(batch_size, 1, 1, 1)
             pre_k = pre_k_4d.reshape(batch_size * t_bins, n_lines, d_model)
             if no_line_padding:
                 att_k, _ = self.cross_line_attn(
@@ -1948,10 +1972,13 @@ class MaskedFieldModel(nn.Module):
         return embedded
 
     def _semantic_audio_normed(self, batch: FieldBatch) -> Tensor:
-        """语义音频归一化（训练期仅对 MERT 语义施加时间条带遮挡与特征 Dropout，瞬态路不遮挡）。"""
+        """语义音频归一化（训练期施加高斯噪声、时间条带遮挡与特征 Dropout）。"""
         normed: Tensor = self.audio_norm(batch.audio_emb)
         if not self.training:
             return normed
+        noise_std = float(self.config.audio_noise_std)
+        if noise_std > 0.0:
+            normed = normed + torch.randn_like(normed) * noise_std
         batch_size, n_frames, _ = normed.shape
         t_prob = float(self.config.audio_time_mask_prob)
         if t_prob > 0.0 and n_frames > 1:
@@ -2046,13 +2073,50 @@ class MaskedFieldModel(nn.Module):
             projected = torch.tanh(self.audio_align_gate).to(dtype=projected.dtype) * projected
         return projected.to(dtype=current.dtype).unsqueeze(1)
 
+    def _regularize_transient_input(self, audio: Tensor) -> Tensor:
+        """训练期对瞬态支路原始 MERT 施加高斯噪声与跨时间帧一致通道丢弃（防差分人工尖峰）。"""
+        if not (self.training and bool(self.config.audio_trans_regularize)):
+            return audio
+        noise_std = float(self.config.audio_noise_std)
+        if noise_std > 0.0:
+            audio = audio + torch.randn_like(audio) * noise_std
+        f_drop = float(self.config.audio_feat_dropout)
+        if f_drop > 0.0:
+            keep_p = 1.0 - f_drop
+            chan_mask = (
+                torch.rand((int(audio.shape[0]), 1, int(audio.shape[-1])), device=audio.device)
+                < keep_p
+            ).to(dtype=audio.dtype) / keep_p
+            audio = audio * chan_mask
+        return audio
+
+    def _apply_transient_time_mask(self, feats: Tensor, grid: FieldGrid) -> Tensor:
+        """差分计算后对瞬态特征施加整格时间条带置零（零边界差分伪峰）。"""
+        if not (self.training and bool(self.config.audio_trans_regularize)):
+            return feats
+        t_prob = float(self.config.audio_time_mask_prob)
+        batch_size, t_bins = int(feats.shape[0]), int(feats.shape[1])
+        if t_prob <= 0.0 or t_bins <= 1:
+            return feats
+        step_s = max(float(grid.tau_seconds()[-1]) / max(1, t_bins - 1), 1e-4)
+        max_w = max(1, min(t_bins // 2, round(float(self.config.audio_time_mask_max_s) / step_s)))
+        apply_row = torch.rand((batch_size, 1), device=feats.device) < t_prob
+        spans_w = torch.randint(1, max_w + 1, (batch_size, 2), device=feats.device)
+        max_starts = (t_bins - spans_w).clamp_min(1).float()
+        t_start = (torch.rand((batch_size, 2), device=feats.device) * max_starts).long()
+        t_idx = torch.arange(t_bins, device=feats.device).reshape(1, 1, t_bins)
+        masked = (
+            (t_idx >= t_start.unsqueeze(-1)) & (t_idx < (t_start + spans_w).unsqueeze(-1))
+        ).any(dim=1)
+        return feats.masked_fill((masked & apply_row).unsqueeze(-1), 0.0)
+
     def _compute_audio_transients(
         self, batch: FieldBatch, grid: FieldGrid, device: torch.device
     ) -> tuple[Tensor, Tensor]:
         """构造衍生帧距多尺度音频瞬态特征 -> `(主干门控注入 (B,1,T,d), 通道头直连 (B,1,T,d))`。"""
         if batch.frame_rate <= 0.0:
             raise ValueError(f"frame_rate 必须为正（派生量），得到 {batch.frame_rate!r}")
-        audio = self.audio_norm(batch.audio_emb)
+        audio = self._regularize_transient_input(self.audio_norm(batch.audio_emb))
         n_frames = int(audio.shape[1])
         frame = self._aligned_frame_index(batch, grid, device)
         d_short = max(1, round(_AUDIO_TRANSIENT_SHORT_S * float(batch.frame_rate)))
@@ -2075,7 +2139,9 @@ class MaskedFieldModel(nn.Module):
         delta_s = cur - prev_s
         accel_s = cur - 0.5 * (prev_s + next_s)
         flux_m = F.relu(cur - 0.5 * (prev_s + prev_m))
-        feats = torch.cat([cur, delta_s, accel_s, flux_m], dim=-1)
+        feats = self._apply_transient_time_mask(
+            torch.cat([cur, delta_s, accel_s, flux_m], dim=-1), grid
+        )
         if self.audio_trans_norm is not None:
             feats = self.audio_trans_norm(feats)
         assert self.audio_trans_proj is not None
@@ -2084,6 +2150,10 @@ class MaskedFieldModel(nn.Module):
         if self.audio_align_gate is not None:
             trunk_inj = torch.tanh(self.audio_align_gate).to(dtype=trunk_inj.dtype) * trunk_inj
         head_byp: Tensor = self.audio_trans_head_proj(feats)
+        byp_drop = float(self.config.audio_trans_dropout)
+        if self.training and byp_drop > 0.0:
+            trunk_inj = F.dropout(trunk_inj, p=byp_drop, training=True)
+            head_byp = F.dropout(head_byp, p=byp_drop, training=True)
         return trunk_inj.to(dtype=cur.dtype).unsqueeze(1), head_byp.to(dtype=cur.dtype).unsqueeze(1)
 
     def encode_style(self, batch: FieldBatch, *, device: torch.device) -> tuple[Tensor, Tensor]:
@@ -2284,6 +2354,7 @@ class MaskedFieldModel(nn.Module):
         *,
         semantic_normed: Tensor | None = None,
         occ_cond_feats: Tensor | None = None,
+        occ_frac: Tensor | None = None,
     ) -> Tensor:
         """把 (B, K, T, d) 过完整解码器栈（局部 / 全局层交替）与终层 norm。"""
         batch_size, n_lines, t_bins, d_model = tokens.shape
@@ -2396,6 +2467,7 @@ class MaskedFieldModel(nn.Module):
                         tracks_q_lens=tracks_q_lens,
                         prefix_line_mask=prefix_lm,
                         no_line_padding=no_line_padding,
+                        occ_frac=occ_frac,
                     )
 
                 tokens = (
@@ -2544,16 +2616,24 @@ class MaskedFieldModel(nn.Module):
         if self.config.style_conditioning:
             style_emb, style_log_odds = self.encode_style(batch, device=state.device)
         occ_cond_feats: Tensor | None = None
-        if self.occ_cond_proj is not None:
+        occ_frac_b: Tensor | None = None
+        if self.occ_cond_proj is not None or bool(self.config.blind_line_gate_suppression):
             tok_occ_state = occlusion.reshape(
                 batch.batch_size(), n_lines, t_bins, -1
             ).any(dim=-1)
             vis_counts_tok = state.sum(dim=(3, 4, 5))
-            occ_cond_feats = self._compute_occ_cond_feats(
+            occ_feats_tmp = self._compute_occ_cond_feats(
                 tok_occ_state, vis_counts_tok, batch.line_mask_bool(), batch.grid
             )
+            occ_frac_b = occ_feats_tmp[:, 0]
+            if self.occ_cond_proj is not None:
+                occ_cond_feats = occ_feats_tmp
         tokens = self.decode(
-            batch, tokens, semantic_normed=sem_normed, occ_cond_feats=occ_cond_feats
+            batch,
+            tokens,
+            semantic_normed=sem_normed,
+            occ_cond_feats=occ_cond_feats,
+            occ_frac=occ_frac_b,
         )
         lam, cum, probability, log_lam = self.head(
             tokens,
@@ -2661,17 +2741,16 @@ class MaskedFieldModel(nn.Module):
             and bool(np.all(batch.grid.range_mask()))
         )
 
-    def _x_smooth_matrix(self, device: torch.device) -> Tensor | None:
-        """构造列归一化的截断 1D 高斯 X 轴平滑矩阵 `(X, X)`（严格质量守恒）。"""
-        sigma = float(self.config.x_smooth_sigma_bins)
+    def _x_smooth_matrix_for_sigma(self, device: torch.device, sigma: float) -> Tensor | None:
+        """构造指定带宽 `sigma` 的列归一化截断 1D 高斯 X 轴平滑矩阵 `(X, X)`（严格质量守恒）。"""
         if not self.training or sigma <= 0.0:
             return None
         x_bins = self.head.x_bins
-        key = (x_bins, sigma, device)
+        key = (x_bins, float(sigma), device)
         cached = self._x_smooth_cache.get(key)
         if cached is not None:
             return cached
-        radius = min(4, max(1, math.ceil(3.0 * sigma)))
+        radius = min(6, max(1, math.ceil(3.0 * sigma)))
         idx = torch.arange(x_bins, dtype=torch.float32, device=device)
         dist = (idx.unsqueeze(1) - idx.unsqueeze(0)).abs()
         weights = torch.exp(-(dist * dist) / (2.0 * sigma * sigma))
@@ -2679,6 +2758,43 @@ class MaskedFieldModel(nn.Module):
         weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-12)
         self._x_smooth_cache[key] = weights
         return weights
+
+    def _x_smooth_matrix(self, device: torch.device) -> Tensor | None:
+        """构造默认带宽 `x_smooth_sigma_bins` 的列归一化截断 1D 高斯平滑矩阵 `(X, X)`。"""
+        return self._x_smooth_matrix_for_sigma(device, float(self.config.x_smooth_sigma_bins))
+
+    def _apply_x_smoothing(
+        self,
+        counts_act: Tensor,
+        b_i: Tensor,
+        occ_frac: Tensor | None,
+    ) -> Tensor:
+        """按窗口遮盖率对活性事件目标施加质量守恒 1D 高斯 X 轴平滑（RFC-0056 N1）。"""
+        smooth_mat = self._x_smooth_matrix(counts_act.device)
+        blind_sigma = float(self.config.x_smooth_blind_sigma_bins)
+        smooth_blind = (
+            self._x_smooth_matrix_for_sigma(counts_act.device, blind_sigma)
+            if (blind_sigma > 0.0 and occ_frac is not None)
+            else None
+        )
+        if smooth_mat is None and smooth_blind is None:
+            return counts_act
+        n_active = int(counts_act.shape[0])
+        sc_dim = self.head.sides * self.head.channels
+        counts_3d = counts_act.reshape(n_active, self.head.x_bins, sc_dim)
+        c_low = (
+            torch.einsum("nxs,xy->nys", counts_3d, smooth_mat)
+            if smooth_mat is not None
+            else counts_3d
+        )
+        if smooth_blind is not None and occ_frac is not None:
+            c_high = torch.einsum("nxs,xy->nys", counts_3d, smooth_blind)
+            # 仅在近盲态（occ_frac > 0.85）线性切入宽平滑，避免污染 occ=0.5..0.85 部分遮盖锐度
+            w_bl = ((occ_frac[b_i].float() - 0.85) / 0.15).clamp(0.0, 1.0).reshape(n_active, 1, 1)
+            counts_3d = c_low + w_bl * (c_high - c_low)
+        else:
+            counts_3d = c_low
+        return counts_3d.reshape(n_active, self.head.cells)
 
     def _compute_fast_cell_event_nll(
         self,
@@ -2690,6 +2806,7 @@ class MaskedFieldModel(nn.Module):
         style_emb: Tensor | None,
         style_log_odds: Tensor | None,
         sparse_targets: SparseFieldTargets | None = None,
+        occ_frac: Tensor | None = None,
     ) -> Tensor:
         """仅对含监督事件的 `(b, k, t)` 活性 token 计算空间头 `-sum n log p(x,s,c|h)`。"""
         batch_size, n_lines, t_bins = int(h.shape[0]), int(h.shape[1]), int(h.shape[2])
@@ -2754,13 +2871,7 @@ class MaskedFieldModel(nn.Module):
             counts_act = (
                 counts[b_i, k_i, t_i].reshape(n_active, self.head.cells).to(dtype=torch.float32)
             )
-        smooth_mat = self._x_smooth_matrix(h.device)
-        if smooth_mat is not None:
-            sc_dim = self.head.sides * self.head.channels
-            counts_3d = counts_act.reshape(n_active, self.head.x_bins, sc_dim)
-            counts_act = torch.einsum("nxs,xy->nys", counts_3d, smooth_mat).reshape(
-                n_active, self.head.cells
-            )
+        counts_act = self._apply_x_smoothing(counts_act, b_i, occ_frac)
         tok_nll = -(counts_act * log_p_act).sum(dim=-1)
         cell_event_per_line.view(-1).scatter_add_(0, b_i * n_lines + k_i, tok_nll)
         return cell_event_per_line
@@ -2807,12 +2918,25 @@ class MaskedFieldModel(nn.Module):
         if self.config.style_conditioning:
             style_emb, style_log_odds = self.encode_style(batch, device=device)
         occ_cond_feats: Tensor | None = None
-        if self.occ_cond_proj is not None:
-            occ_cond_feats = self._compute_occ_cond_feats(
+        occ_frac_b: Tensor | None = None
+        need_occ_frac = (
+            self.occ_cond_proj is not None
+            or bool(self.config.blind_line_gate_suppression)
+            or float(self.config.x_smooth_blind_sigma_bins) > 0.0
+        )
+        if need_occ_frac:
+            occ_feats_tmp = self._compute_occ_cond_feats(
                 tok_occ, counts_tok, batch.line_mask_bool(), batch.grid
             )
+            occ_frac_b = occ_feats_tmp[:, 0]
+            if self.occ_cond_proj is not None:
+                occ_cond_feats = occ_feats_tmp
         tokens = self.decode(
-            batch, tokens, semantic_normed=sem_normed, occ_cond_feats=occ_cond_feats
+            batch,
+            tokens,
+            semantic_normed=sem_normed,
+            occ_cond_feats=occ_cond_feats,
+            occ_frac=occ_frac_b,
         )
 
         with torch.amp.autocast(device_type=device.type, enabled=False):
@@ -2851,6 +2975,7 @@ class MaskedFieldModel(nn.Module):
                 style_emb=style_emb,
                 style_log_odds=style_log_odds,
                 sparse_targets=sparse_tgt,
+                occ_frac=occ_frac_b,
             )
 
             total_per_line = (
@@ -2952,7 +3077,11 @@ def _classify_warmstart_missing(
                     new_keys.append(key)
                     new_line_attn_ids.add(li)
                     continue
-                if parts[2] in ("audio_alibi_log_slope_pos", "audio_alibi_log_slope_neg"):
+                if parts[2] in (
+                    "audio_alibi_log_slope_pos",
+                    "audio_alibi_log_slope_neg",
+                    "line_blind_suppress",
+                ):
                     new_keys.append(key)
                     continue
         unallowed.append(key)

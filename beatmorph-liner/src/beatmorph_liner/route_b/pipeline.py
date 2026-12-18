@@ -39,6 +39,7 @@ from beatmorph.core.logging import get_logger
 from beatmorph.data.phira.export import PhiraExportReport, PhiraExportSpec, export_phira_package
 from beatmorph.data.tracks import sample_world_tracks
 from beatmorph.decoder import (
+    LegalityConfig,
     PeakConfig,
     chart_from_events,
     keep_scorable_notes,
@@ -70,6 +71,7 @@ from beatmorph_liner.route_b.compiler import (
     plan_stage_windows,
     rig_stats_to_dict,
 )
+from beatmorph_liner.route_b.decor_engine import build_default_v3_cues
 from beatmorph_liner.route_b.model import RouteBChoreographer, RouteBModelConfig
 from beatmorph_liner.route_b.omni_director import (
     OmniDirectorConfig,
@@ -77,6 +79,8 @@ from beatmorph_liner.route_b.omni_director import (
     analyze_audio_structure,
     direct_from_mert_ssm,
 )
+from beatmorph_liner.route_b.rag_library import HumanMotifRagIndex
+from beatmorph_liner.route_b.scene_ir import ChoreographyDirectorPlan
 from beatmorph_liner.route_b.schema import (
     MAX_SEQ_STEPS,
     NUM_WORK_LINES,
@@ -116,11 +120,15 @@ class RouteBConfig:
     charter: str = "BeatMorph-RouteB-v2"
     max_duration_s: float | None = None
     director_config: OmniDirectorConfig | None = None
+    use_v3_decor: bool = False
+    enable_extended: bool = True
+    user_prompt: str = ""
+    rag_index_dir: Path | str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class RouteBGenerationResult:
-    """Route B v2 端到端生成全链路产物与物理遥测。"""
+    """Route B v2/v3 端到端生成全链路产物与物理遥测。"""
 
     control_sheet: GlobalControlSheet
     prediction: RouteBPrediction
@@ -139,6 +147,10 @@ class RouteBGenerationResult:
     elapsed_s: float
     decode_stats: dict[str, float]
     telemetry: dict[str, Any]
+    structure: AudioStructure | None = None
+    bpm_points: tuple[BpmPoint, ...] = ()
+    director_plan: ChoreographyDirectorPlan | None = None
+    decor_recompile_s: float | None = None
 
 
 def load_route_b_checkpoint(
@@ -451,11 +463,55 @@ def compute_multiline_playability_metrics(
     }
 
 
+def _check_rpe_track_invariants(chart: PhigrosChart) -> tuple[bool, bool]:
+    track_names = ("move_x", "move_y", "rotate", "alpha", "speed")
+    ext_track_names = ("scale_x", "scale_y", "color", "text", "gif", "incline")
+    normal_ok = all(
+        kfs[0].start_time.to_beats() == 0.0
+        for line in chart.lines
+        for layer in line.event_layers
+        for name in track_names
+        if (kfs := getattr(layer, name))
+    )
+    ext_ok = all(
+        kfs[0].start_time.to_beats() == 0.0
+        for line in chart.lines
+        for name in ext_track_names
+        if (kfs := getattr(line.extended, name))
+    )
+    l1_ok = all(
+        not layer.alpha and not layer.speed
+        for line in chart.lines
+        for layer in line.event_layers
+        if layer.layer_index >= 1
+    )
+    return normal_ok and ext_ok, l1_ok
+
+
+def _v3_telemetry_fields(
+    rig_stats: CompiledRigStats, decor_recompile_s: float | None
+) -> dict[str, Any]:
+    ds = rig_stats.decor_stats
+    return {
+        "n_classic_cues": ds.n_classic_cues if ds is not None else 0,
+        "n_extended_cues": ds.n_extended_cues if ds is not None else 0,
+        "extended_enabled": ds.extended_enabled if ds is not None else False,
+        "n_rag_clips_used": ds.n_rag_clips_used if ds is not None else 0,
+        "n_parametric_cues": ds.n_parametric_cues if ds is not None else 0,
+        "n_extended_lines": ds.n_extended_lines if ds is not None else 0,
+        "extended_peripheral_ok": ds.extended_peripheral_ok if ds is not None else True,
+        "extended_max_pulse_s": ds.extended_max_pulse_s if ds is not None else 0.0,
+        "decor_recompile_s": None if decor_recompile_s is None else round(decor_recompile_s, 4),
+    }
+
+
 def _compute_chart_physical_telemetry(
     chart: PhigrosChart,
     control_sheet: GlobalControlSheet,
     rig_stats: CompiledRigStats,
     report: LegalityReport,
+    *,
+    decor_recompile_s: float | None = None,
 ) -> dict[str, Any]:
     """基于契约世界系轨迹采样计算导出谱面的纯物理遥测（零评测依赖）。"""
     dur_s = max(float(chart.meta.chart_time_s), STEP_DT_S)
@@ -509,21 +565,7 @@ def _compute_chart_physical_telemetry(
     w1_rot_vals = (
         np.abs(((world[1, :, 2] + 180.0) % 360.0) - 180.0) if len(chart.lines) > 1 else np.zeros(1)
     )
-    track_names = ("move_x", "move_y", "rotate", "alpha", "speed")
-    all_tracks_start_at_zero = all(
-        kfs[0].start_time.to_beats() == 0.0
-        for line in chart.lines
-        for layer in line.event_layers
-        for name in track_names
-        if (kfs := getattr(layer, name))
-    )
-    l1_no_alpha_speed = all(
-        not layer.alpha and not layer.speed
-        for line in chart.lines
-        for layer in line.event_layers
-        if layer.layer_index >= 1
-    )
-
+    all_tracks_start_at_zero, l1_no_alpha_speed = _check_rpe_track_invariants(chart)
     notes_per_line: dict[str, int] = {}
     notes_on_non_work = 0
     for note in chart.notes:
@@ -561,9 +603,39 @@ def _compute_chart_physical_telemetry(
         "p99_simultaneous_parallel_bright": round(float(np.percentile(parallel_bright, 99.0)), 2),
         "frac_parallel_bright_gt2": round(float(np.mean(parallel_bright > 2)), 4),
         **ml_metrics,
+        **_v3_telemetry_fields(rig_stats, decor_recompile_s),
         "rig": rig_stats_to_dict(rig_stats),
         "control_sheet": control_sheet.summary_stats(),
     }
+
+
+def _resolve_plan_and_rag(
+    cfg: RouteBConfig,
+    control_sheet: GlobalControlSheet,
+    structure: AudioStructure,
+    prediction: RouteBPrediction,
+    *,
+    director_plan_override: ChoreographyDirectorPlan | None,
+    rag_index: HumanMotifRagIndex | None,
+) -> tuple[ChoreographyDirectorPlan | None, HumanMotifRagIndex | None]:
+    if director_plan_override is not None:
+        return director_plan_override, rag_index
+    if not cfg.use_v3_decor:
+        return None, rag_index
+    resolved_rag = (
+        rag_index
+        if rag_index is not None
+        else HumanMotifRagIndex.load_or_builtin(cfg.rag_index_dir)
+    )
+    plan = build_default_v3_cues(
+        control_sheet,
+        structure,
+        prediction,
+        rag_index=resolved_rag,
+        enable_extended=bool(cfg.enable_extended),
+        user_prompt=cfg.user_prompt,
+    )
+    return plan, resolved_rag
 
 
 def generate_route_b_chart(
@@ -576,8 +648,10 @@ def generate_route_b_chart(
     audio_path: Path | str | None = None,
     config: RouteBConfig | None = None,
     control_sheet_override: GlobalControlSheet | None = None,
+    director_plan_override: ChoreographyDirectorPlan | None = None,
+    rag_index: HumanMotifRagIndex | None = None,
 ) -> RouteBGenerationResult:
-    """从纯 MERT 特征（+ 可选音频）端到端生成 Route B v2 完整合法谱面。"""
+    """从纯 MERT 特征（+ 可选音频）端到端生成 Route B v2/v3 完整合法谱面。"""
     import torch
 
     from beatmorph.generation.sampling import SamplingConfig
@@ -622,16 +696,30 @@ def generate_route_b_chart(
     )
 
     # 1. 导演剧本 + 全曲稀疏注意力编排预测
+    sheet_override = (
+        director_plan_override.control_sheet
+        if director_plan_override is not None
+        else control_sheet_override
+    )
     control_sheet, prediction, structure = predict_choreography(
         choreo_model,
         embedding,
         duration_s=duration_s,
         difficulty=float(cfg.difficulty),
         style_preset=cfg.style_preset,
-        control_sheet=control_sheet_override,
+        control_sheet=sheet_override,
         director_config=cfg.director_config,
         device=cfg.device,
     )
+    resolved_plan, resolved_rag = _resolve_plan_and_rag(
+        cfg,
+        control_sheet,
+        structure,
+        prediction,
+        director_plan_override=director_plan_override,
+        rag_index=rag_index,
+    )
+    work_overrides = resolved_plan.work_mode_overrides if resolved_plan is not None else None
 
     # 2. 编译 4 线 Stage-1 条件骨架（Line 0 摄像机 + Lines 1..3 工作线）
     working_template = compile_working_rig(
@@ -641,6 +729,7 @@ def generate_route_b_chart(
         bpm_points,
         meta=chart_meta,
         difficulty=float(cfg.difficulty),
+        work_mode_overrides=work_overrides,
     )
 
     # 3. Stage-1 迭代并行解码（仅允许 Lines 1..3 承载可计分音符，Line 0 仅作父刚体驱动）
@@ -722,23 +811,29 @@ def generate_route_b_chart(
         strict_positive_alpha=True,
         kinematic_filter=True,
     )
-    stage1_chart = apply_multiline_note_zone_guard(stage1_chart, plan_stage_windows(control_sheet))
+    stage1_chart = apply_multiline_note_zone_guard(
+        stage1_chart,
+        plan_stage_windows(control_sheet, work_mode_overrides=work_overrides),
+    )
 
-    # 4. 终态编译（加入 20 Hz 瞬态锁相多母题装饰 + 正交侧柱 + 音符紧致保护 + 合法性后处理）
+    # 4. 终态编译（v2 多母题或 v3 ChoreoScene IR 表演引擎 + 音符紧致保护 + 合法性后处理）
     final_chart, chart_report, rig_stats = compile_final_chart(
         stage1_chart,
         prediction,
         control_sheet,
         structure,
         bpm_points,
+        director_plan=resolved_plan,
+        rag_index=resolved_rag,
     )
     report = merge_reports(event_report, chart_report)
     telemetry = _compute_chart_physical_telemetry(final_chart, control_sheet, rig_stats, report)
     elapsed = time.perf_counter() - started
     logger.info(
-        "route_b_v2_generated",
+        "route_b_generated",
         extra={
             "style": cfg.style_preset,
+            "v3_decor": resolved_plan is not None,
             "notes": len(final_chart.notes),
             "total_lines": len(final_chart.lines),
             "g8_accents": rig_stats.n_g8_accents,
@@ -764,6 +859,69 @@ def generate_route_b_chart(
         elapsed_s=elapsed,
         decode_stats={str(k): float(v) for k, v in sorted(run.decode_stats.items())},
         telemetry=telemetry,
+        structure=structure,
+        bpm_points=tuple(bpm_points),
+        director_plan=resolved_plan,
+        decor_recompile_s=None,
+    )
+
+
+def recompile_decor_only(
+    base_result: RouteBGenerationResult,
+    updated_plan: ChoreographyDirectorPlan,
+    *,
+    rag_index: HumanMotifRagIndex | None = None,
+    legality_config: LegalityConfig | None = None,
+) -> RouteBGenerationResult:
+    """纯 CPU 秒级（`< 2s`）局部重编：完全跳过 Stage-1 GPU 解码，100% 冻结原谱音符。"""
+    if base_result.structure is None:
+        raise ValueError("base_result 缺少 structure，无法执行纯装饰秒级重编")
+    t0 = time.perf_counter()
+    bpm_points = (
+        list(base_result.bpm_points)
+        if base_result.bpm_points
+        else list(base_result.stage1_chart.bpm_points)
+    )
+    final_chart, chart_report, rig_stats = compile_final_chart(
+        base_result.stage1_chart,
+        base_result.prediction,
+        updated_plan.control_sheet,
+        base_result.structure,
+        bpm_points,
+        legality_config=legality_config,
+        director_plan=updated_plan,
+        rag_index=rag_index,
+    )
+    recompile_s = time.perf_counter() - t0
+    telemetry = _compute_chart_physical_telemetry(
+        final_chart,
+        updated_plan.control_sheet,
+        rig_stats,
+        chart_report,
+        decor_recompile_s=recompile_s,
+    )
+    return RouteBGenerationResult(
+        control_sheet=updated_plan.control_sheet,
+        prediction=base_result.prediction,
+        working_template=base_result.working_template,
+        stage1_chart=base_result.stage1_chart,
+        final_chart=final_chart,
+        report=chart_report,
+        rig_stats=rig_stats,
+        tempo=base_result.tempo,
+        duration_s=base_result.duration_s,
+        difficulty=base_result.difficulty,
+        n_windows=base_result.n_windows,
+        windows_done=base_result.windows_done,
+        dropped_unscorable=base_result.dropped_unscorable,
+        aborted=base_result.aborted,
+        elapsed_s=recompile_s,
+        decode_stats=dict(base_result.decode_stats),
+        telemetry=telemetry,
+        structure=base_result.structure,
+        bpm_points=tuple(bpm_points),
+        director_plan=updated_plan,
+        decor_recompile_s=recompile_s,
     )
 
 
@@ -786,6 +944,11 @@ def export_route_b_artifacts(
         result.control_sheet.model_dump_json(indent=2) + "\n",
         encoding="utf-8",
     )
+    if result.director_plan is not None:
+        (target / "director_plan.json").write_text(
+            result.director_plan.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     pez_report: PhiraExportReport | None = None
     if audio_path is not None and Path(audio_path).is_file():
@@ -839,4 +1002,5 @@ __all__ = [
     "load_route_b_checkpoint",
     "load_stage1_checkpoint",
     "predict_choreography",
+    "recompile_decor_only",
 ]

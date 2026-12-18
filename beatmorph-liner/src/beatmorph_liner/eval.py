@@ -152,6 +152,12 @@ class LinerEvalMetrics:
     note_ray_cross_close_bw: float = 0.0
     simult_note_bars_ge3_frac: float = 0.0
     multiline_close_scissor_frac: float = 0.0
+    decor_section_variety: float = 0.0
+    has_extended_decor: bool = False
+    ext_peripheral_frac: float = 0.0
+    ext_short_pulse_frac: float = 0.0
+    ext_antiphonal_sym: float = 0.0
+    extended_craft_bonus: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """转为 JSON 友好字典。"""
@@ -772,10 +778,11 @@ def _stage_visual_clean_and_motif(features: dict[str, float]) -> tuple[float, fl
     idle_bw_pen = 0.50 + 0.50 * math.exp(-4.2 * (max(0.0, idle_bw - 0.70) ** 1.15))
     stack_clean = par_ge4_pen * par_max_pen * idle_bw_pen
 
-    # 装饰线朝向多样性与旋转手势丰富度（遏制 100% 静态固定角 X 交叉刷分，不误伤低装饰经典谱）
+    # 装饰线朝向多样性、旋转手势丰富度与跨乐段演化多样性（遏制 100% 静态固定角 X 交叉与重复模板刷分）
     d_ent = _clip01(float(features.get("decor_angle_entropy", 0.0)) / 0.65)
     d_rot = _clip01(float(features.get("decor_rot_gesture_frac", 0.0)) / 0.26)
-    st_motif = 0.65 * d_ent + 0.35 * d_rot
+    d_var = _clip01(float(features.get("decor_section_variety", 0.0)) / 0.75)
+    st_motif = 0.50 * d_ent + 0.25 * d_rot + 0.25 * d_var
     decor_gpm = float(features.get("decor_gestures_per_min", 0.0))
     decor_reliance = _clip01((decor_gpm - 15.0) / 45.0)
     mono_def = _clip01((0.52 - st_motif) / 0.52)
@@ -871,6 +878,21 @@ def _score_manifold_v3(
     return float(min(100.0, max(0.0, score))), ll_total
 
 
+def _compute_extended_craft_bonus(
+    features: dict[str, float],
+    *,
+    feasibility_gate: float,
+) -> float:
+    """严格无扣分的扩展轨工艺封顶加分项（[0.0, +3.0]；纯经典谱恒为 0.0 零惩罚）。"""
+    if float(features.get("has_extended_decor", 0.0)) < 0.5:
+        return 0.0
+    p_periph = _clip01((float(features.get("ext_peripheral_frac", 0.0)) - 0.35) / 0.55)
+    p_brief = _clip01(float(features.get("ext_short_pulse_frac", 0.0)) / 0.70)
+    p_sym = _clip01(float(features.get("ext_antiphonal_sym", 0.0)) / 0.45)
+    craft_q = (p_periph**1.3) * (0.55 * p_brief + 0.45 * p_sym) * (0.25 + 0.75 * p_brief)
+    return 3.0 * feasibility_gate * craft_q
+
+
 def _fuse_v3_composite(
     *,
     feasibility_gate: float,
@@ -878,8 +900,9 @@ def _fuse_v3_composite(
     s_kinematics: float,
     s_stage: float,
     s_manifold: float,
+    extended_craft_bonus: float = 0.0,
 ) -> float:
-    """乘法几何均值 × 灾难性弱板瓶颈融合（0-100，零白送基础分）。"""
+    """乘法几何均值 × 灾难性弱板瓶颈融合 + 可选无扣分扩展轨加分（0-100，零白送基础分）。"""
     eps = 0.005
     p_sync = max(eps, s_sync / 100.0)
     p_kin = max(eps, s_kinematics / 100.0)
@@ -890,7 +913,8 @@ def _fuse_v3_composite(
     g_total = (g_craft**0.72) * (p_man**0.28)
     weakest_eff = min(1.0, min(p_sync, p_kin, p_stage, p_man) / 0.42)
     bottleneck = 0.35 + 0.65 * (weakest_eff**0.80)
-    return round(min(100.0, max(0.0, 100.0 * feasibility_gate * g_total * bottleneck)), 2)
+    base_score = 100.0 * feasibility_gate * g_total * bottleneck
+    return round(min(100.0, max(0.0, base_score + max(0.0, extended_craft_bonus))), 2)
 
 
 def evaluate_liner_chart(
@@ -1001,12 +1025,14 @@ def evaluate_liner_chart(
     s_kin = _score_kinematics_v3(feat)
     s_stage = _score_stage_v3(feat)
     s_man, gmm_ll = _score_manifold_v3(feat, has_audio_flux=st.has_audio_flux)
+    ext_bonus = _compute_extended_craft_bonus(feat, feasibility_gate=gate)
     composite = _fuse_v3_composite(
         feasibility_gate=gate,
         s_sync=s_sync,
         s_kinematics=s_kin,
         s_stage=s_stage,
         s_manifold=s_man,
+        extended_craft_bonus=ext_bonus,
     )
 
     recur_val = (
@@ -1083,6 +1109,12 @@ def evaluate_liner_chart(
             float(feat.get("multiline_close_scissor_frac", 0.0)),
             4,
         ),
+        decor_section_variety=round(float(feat.get("decor_section_variety", 0.0)), 4),
+        has_extended_decor=bool(float(feat.get("has_extended_decor", 0.0)) >= 0.5),
+        ext_peripheral_frac=round(float(feat.get("ext_peripheral_frac", 0.0)), 4),
+        ext_short_pulse_frac=round(float(feat.get("ext_short_pulse_frac", 0.0)), 4),
+        ext_antiphonal_sym=round(float(feat.get("ext_antiphonal_sym", 0.0)), 4),
+        extended_craft_bonus=round(ext_bonus, 2),
     )
 
 
@@ -1141,6 +1173,11 @@ def summarize_benchmark(arms: dict[str, list[LinerEvalMetrics]]) -> dict[str, di
         "note_ray_cross_close_bw",
         "simult_note_bars_ge3_frac",
         "multiline_close_scissor_frac",
+        "decor_section_variety",
+        "ext_peripheral_frac",
+        "ext_short_pulse_frac",
+        "ext_antiphonal_sym",
+        "extended_craft_bonus",
         "composite_liner_score",
     )
     summary: dict[str, dict[str, float]] = {}

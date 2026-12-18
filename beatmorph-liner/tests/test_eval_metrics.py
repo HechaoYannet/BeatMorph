@@ -38,6 +38,7 @@ from beatmorph.core.contracts import (
     ChartSource,
     EventKeyframe,
     EventLayer,
+    ExtendedLayer,
     JudgeLine,
     NoteType,
     PhigrosChart,
@@ -386,6 +387,7 @@ def _bake_chart_to_linear_kipphi(chart: PhigrosChart, dur_s: float) -> PhigrosCh
                 father=-1,
                 rotate_with_father=True,
                 attach_ui=orig.attach_ui,
+                extended=orig.extended,
                 event_layers=(
                     EventLayer(
                         move_x=kfs_map["move_x"],
@@ -1347,3 +1349,231 @@ def test_eval_v3_penalizes_multiline_scissor_and_ray_crossing_vs_clean_layouts()
     m_scis_baked = evaluate_liner_chart(baked_scis, difficulty=14.0, mert_features=mert)
     assert abs(m_scis.note_ray_cross_close_aw - m_scis_baked.note_ray_cross_close_aw) <= 0.03
     assert abs(m_scis.composite_liner_score - m_scis_baked.composite_liner_score) <= 2.5
+
+
+def _build_peripheral_ext_lines(
+    base_lid: int,
+    total_beats: float,
+) -> list[JudgeLine]:
+    """构造 2 条边缘短 scaleX=0.025、0.54s 短脉冲、L↔R 交替呼应的着色扩展装饰线。"""
+    t0, t1 = _b16(0.0), _b16(total_beats + 4.0)
+    lines: list[JudgeLine] = []
+    for idx, x_pos in enumerate((-540.0, 540.0)):
+        a_kfs: list[EventKeyframe] = []
+        # 左侧在 4, 12, 20... 拍闪 1.25 拍 (~0.54s)；右侧晚 2 拍 (~0.86s) 呼应
+        offset_b = 4.0 if idx == 0 else 6.0
+        cur_b = 0.0
+        b_s = offset_b
+        while b_s + 1.5 < total_beats:
+            if b_s > cur_b:
+                a_kfs.append(
+                    EventKeyframe(
+                        start_time=_b16(cur_b),
+                        end_time=_b16(b_s),
+                        start=0.0,
+                        end=0.0,
+                        easing_type=1,
+                    ),
+                )
+            a_kfs.append(
+                EventKeyframe(
+                    start_time=_b16(b_s),
+                    end_time=_b16(b_s + 1.25),
+                    start=190.0,
+                    end=0.0,
+                    easing_type=5,
+                ),
+            )
+            cur_b = b_s + 1.25
+            b_s += 8.0
+        a_kfs.append(
+            EventKeyframe(start_time=_b16(cur_b), end_time=t1, start=0.0, end=0.0, easing_type=1),
+        )
+        lines.append(
+            JudgeLine(
+                line_id=base_lid + idx,
+                name=f"ExtPeriphAccent{idx}",
+                father=-1,
+                event_layers=(
+                    EventLayer(
+                        move_x=(EventKeyframe(start_time=t0, end_time=t1, start=x_pos, end=x_pos),),
+                        move_y=(EventKeyframe(start_time=t0, end_time=t1, start=310.0, end=310.0),),
+                        rotate=(EventKeyframe(start_time=t0, end_time=t1, start=0.0, end=0.0),),
+                        alpha=tuple(a_kfs),
+                        speed=(EventKeyframe(start_time=t0, end_time=t1, start=10.0, end=10.0),),
+                    ),
+                ),
+                extended=ExtendedLayer(
+                    scale_x=[EventKeyframe(start_time=t0, end_time=t1, start=0.025, end=0.025)],
+                    color=[
+                        EventKeyframe(
+                            start_time=t0,
+                            end_time=t1,
+                            start=(110, 210, 255),
+                            end=(110, 210, 255),
+                        ),
+                    ],
+                ),
+            ),
+        )
+    return lines
+
+
+def _build_center_hex_ext_lines(base_lid: int, total_beats: float) -> list[JudgeLine]:
+    """构造 6 条盘踞屏幕中央 (0, 0) 的常驻着色六边形扩展装饰线（scaleX=0.05，严重遮挡打击区）。"""
+    t0, t1 = _b16(0.0), _b16(total_beats + 4.0)
+    lines: list[JudgeLine] = []
+    radius = 120.0
+    for k in range(6):
+        ang_deg = float(k * 60)
+        rad = math.radians(ang_deg)
+        cx = radius * math.cos(rad)
+        cy = radius * math.sin(rad)
+        rot_cw = 90.0 - ang_deg
+        lines.append(
+            JudgeLine(
+                line_id=base_lid + k,
+                name=f"CenterHex{k}",
+                father=-1,
+                event_layers=(
+                    EventLayer(
+                        move_x=(EventKeyframe(start_time=t0, end_time=t1, start=cx, end=cx),),
+                        move_y=(EventKeyframe(start_time=t0, end_time=t1, start=cy, end=cy),),
+                        rotate=(
+                            EventKeyframe(start_time=t0, end_time=t1, start=rot_cw, end=rot_cw),
+                        ),
+                        alpha=(EventKeyframe(start_time=t0, end_time=t1, start=200.0, end=200.0),),
+                        speed=(EventKeyframe(start_time=t0, end_time=t1, start=10.0, end=10.0),),
+                    ),
+                ),
+                extended=ExtendedLayer(
+                    scale_x=[EventKeyframe(start_time=t0, end_time=t1, start=0.05, end=0.05)],
+                    color=[
+                        EventKeyframe(
+                            start_time=t0,
+                            end_time=t1,
+                            start=(255, 80, 120),
+                            end=(255, 80, 120),
+                        ),
+                    ],
+                ),
+            ),
+        )
+    return lines
+
+
+def test_eval_v3_extended_craft_bonus_rewards_peripheral_brief_antiphonal_and_blocks_center_hex() -> (
+    None
+):
+    """Round-5 单测：纯经典谱 0 扣分；边缘短脉冲对称扩展轨获 (0, +3] 封顶加分；中央着色六边形 0 加分且受遮挡惩罚。"""
+    bpm = (BpmPoint(time_beats=0.0, bpm=140.0),)
+    total_beats = 64.0
+    duration_s = float(tau_to_seconds(total_beats, bpm))
+    mert = _build_structured_mert(bpm, total_beats)
+
+    classic_chart = _build_human_like_cinematic_chart(bpm, total_beats)
+    base_n = len(classic_chart.lines)
+    ext_periph_chart = classic_chart.model_copy(
+        update={"lines": (*classic_chart.lines, *_build_peripheral_ext_lines(base_n, total_beats))},
+    )
+    center_hex_chart = classic_chart.model_copy(
+        update={"lines": (*classic_chart.lines, *_build_center_hex_ext_lines(base_n, total_beats))},
+    )
+
+    m_classic = evaluate_liner_chart(classic_chart, difficulty=14.0, mert_features=mert)
+    m_ext = evaluate_liner_chart(ext_periph_chart, difficulty=14.0, mert_features=mert)
+    m_hex = evaluate_liner_chart(center_hex_chart, difficulty=14.0, mert_features=mert)
+
+    # 1) 纯经典谱绝无扩展轨惩罚
+    assert not m_classic.has_extended_decor
+    assert m_classic.extended_craft_bonus == 0.0
+
+    # 2) 边缘短脉冲 L↔R 呼应扩展叠加：零中心遮挡膨胀 + 获 (0, +3] 封顶加分 + 抗 Kipphi 烘焙
+    assert m_ext.has_extended_decor
+    assert m_ext.ext_peripheral_frac >= 0.95
+    assert m_ext.ext_short_pulse_frac >= 0.95
+    assert m_ext.ext_antiphonal_sym >= 0.95
+    assert 2.0 <= m_ext.extended_craft_bonus <= 3.0
+    assert m_ext.clut_mean <= m_classic.clut_mean + 0.05
+    delta_ext = m_ext.composite_liner_score - m_classic.composite_liner_score
+    assert 0.0 < delta_ext <= 3.0
+
+    baked_ext = _bake_chart_to_linear_kipphi(ext_periph_chart, duration_s)
+    m_ext_baked = evaluate_liner_chart(baked_ext, difficulty=14.0, mert_features=mert)
+    assert abs(m_ext.composite_liner_score - m_ext_baked.composite_liner_score) <= 2.5
+
+    # 3) 中央巨型着色六边形：零扩展加分 + 真实计入中央打击区遮挡 + 综合分明显下跌
+    assert m_hex.has_extended_decor
+    assert m_hex.ext_peripheral_frac <= 0.15
+    assert m_hex.extended_craft_bonus == 0.0
+    assert m_hex.clut_mean > m_classic.clut_mean + 4.5
+    assert m_hex.composite_liner_score < m_classic.composite_liner_score - 15.0
+
+
+def test_eval_v3_finite_scalex_peripheral_ticks_avoid_clutter_and_parallel_bar_false_positives() -> (
+    None
+):
+    """Round-5 单测：边缘有限短 scaleX 刻度不误触中心遮挡与平行栏杆堆叠；同位全长无限线则被精准拦截。"""
+    bpm = (BpmPoint(time_beats=0.0, bpm=140.0),)
+    total_beats = 64.0
+    mert = _build_structured_mert(bpm, total_beats)
+    t0, t1 = _b16(0.0), _b16(total_beats + 4.0)
+
+    classic_chart = _build_human_like_cinematic_chart(bpm, total_beats)
+    base_n = len(classic_chart.lines)
+    tick_positions = [
+        (-220.0, 275.0),
+        (-220.0, 320.0),
+        (-220.0, 365.0),
+        (220.0, 275.0),
+        (220.0, 320.0),
+        (220.0, 365.0),
+    ]
+
+    def _make_ticks(scale_x_val: float | None) -> list[JudgeLine]:
+        ext = (
+            ExtendedLayer(
+                scale_x=[
+                    EventKeyframe(start_time=t0, end_time=t1, start=scale_x_val, end=scale_x_val)
+                ],
+            )
+            if scale_x_val is not None
+            else ExtendedLayer()
+        )
+        return [
+            JudgeLine(
+                line_id=base_n + idx,
+                name=f"EdgeTick{idx}",
+                father=-1,
+                event_layers=(
+                    EventLayer(
+                        move_x=(EventKeyframe(start_time=t0, end_time=t1, start=tx, end=tx),),
+                        move_y=(EventKeyframe(start_time=t0, end_time=t1, start=ty, end=ty),),
+                        rotate=(EventKeyframe(start_time=t0, end_time=t1, start=0.0, end=0.0),),
+                        alpha=(EventKeyframe(start_time=t0, end_time=t1, start=235.0, end=235.0),),
+                        speed=(EventKeyframe(start_time=t0, end_time=t1, start=10.0, end=10.0),),
+                    ),
+                ),
+                extended=ext,
+            )
+            for idx, (tx, ty) in enumerate(tick_positions)
+        ]
+
+    finite_ticks_chart = classic_chart.model_copy(
+        update={"lines": (*classic_chart.lines, *_make_ticks(0.025))},
+    )
+    infinite_bars_chart = classic_chart.model_copy(
+        update={"lines": (*classic_chart.lines, *_make_ticks(None))},
+    )
+
+    m_classic = evaluate_liner_chart(classic_chart, difficulty=14.0, mert_features=mert)
+    m_ticks = evaluate_liner_chart(finite_ticks_chart, difficulty=14.0, mert_features=mert)
+    m_inf = evaluate_liner_chart(infinite_bars_chart, difficulty=14.0, mert_features=mert)
+
+    # 有限短 scaleX=0.025 (半长 101px) 上天区刻度不触碰中心打击盒，绝不误判为中央遮挡或平行栏杆
+    assert m_ticks.clut_mean <= m_classic.clut_mean + 0.05
+    assert m_ticks.parallel_bright_ge4_frac <= 0.10
+    # 相同锚点若去掉 scaleX 变成经典全长横线，则中心遮挡增加且同向高亮栏杆立刻被精准抓出
+    assert m_inf.clut_mean > m_classic.clut_mean + 1.5
+    assert m_inf.parallel_bright_ge4_frac >= 0.85
+    assert m_ticks.composite_liner_score > m_inf.composite_liner_score + 20.0

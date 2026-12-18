@@ -23,7 +23,9 @@ from beatmorph.core.contracts import (
     RPE_ALPHA_MAX,
     RPE_STAGE_HALF_HEIGHT,
     RPE_STAGE_HALF_WIDTH,
+    EventKeyframe,
     PhigrosChart,
+    fill_gaps,
 )
 from beatmorph.data.audio_align_qc import onset_envelope_from_waveform
 from beatmorph.data.tracks import sample_world_tracks
@@ -63,6 +65,17 @@ _MAX_RAY_CHECK_NOTES: int = 300
 #: 玩家主打击视觉中心区域（归一化舞台坐标 [-1, 1]）。
 PLAYZONE_HALF_X_NORM: float = 0.78
 PLAYZONE_HALF_Y_NORM: float = 0.68
+#: A 级 prpr 判定线默认半长（lineLength=6.0 × 半屏宽 = 4050 RPE-x）与有限 scaleX 核心打击盒。
+DEFAULT_LINE_LENGTH_MULT: float = 6.0
+DEFAULT_LINE_HALF_LEN_PX: float = DEFAULT_LINE_LENGTH_MULT * RPE_STAGE_HALF_WIDTH
+STRIKE_ZONE_HALF_X_PX: float = 0.62 * RPE_STAGE_HALF_WIDTH
+STRIKE_ZONE_Y_MIN_PX: float = -0.78 * RPE_STAGE_HALF_HEIGHT
+STRIKE_ZONE_Y_MAX_PX: float = 0.52 * RPE_STAGE_HALF_HEIGHT
+EXT_SHORT_PULSE_MAX_S: float = 1.5
+EXT_ANTIPHONAL_WINDOW_S: float = 2.5
+_SCALE_VIS_EPS: float = 1e-4
+_SCALE_CLASSIC_ONE: float = 0.999
+_COLOR_WHITE_MIN_RGB: int = 245
 
 #: 可玩线人体工学流速带上下界（与 eval.py 保持契约一致）。
 _SPEED_BAND_MIN: float = 4.5
@@ -102,6 +115,13 @@ class _WorldField20Hz:
     stage_nps: NDArray[np.float64]
     line_nps: NDArray[np.float64]
     has_any_real_note: NDArray[np.bool_]
+    scale_x: NDArray[np.float64]
+    scale_y: NDArray[np.float64]
+    color_nonwhite: NDArray[np.bool_]
+    scale_visible: NDArray[np.bool_]
+    seg_on_screen: NDArray[np.bool_]
+    seg_in_playzone: NDArray[np.bool_]
+    seg_periph_frac: NDArray[np.float64]
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +212,240 @@ def _build_note_incidence(
     return hit_active, ant_cue, stage_nps, line_nps, has_real
 
 
+def _eval_numeric_ext_track(
+    keyframes: list[EventKeyframe],
+    taus: NDArray[np.float64],
+    default: float = 1.0,
+) -> NDArray[np.float64]:
+    """向量化求值 extended.scale_x / scale_y 轨（空轨零开销返回常量 default）。"""
+    if not keyframes:
+        return np.full(taus.shape, float(default), dtype=np.float64)
+    filled = fill_gaps(list(keyframes))
+    n_kf = len(filled)
+    starts = np.array([kf.start_time.to_beats() for kf in filled], dtype=np.float64)
+    ends = np.array([kf.end_time.to_beats() for kf in filled], dtype=np.float64)
+    pref_ends = np.maximum.accumulate(ends)
+    first = np.searchsorted(pref_ends, taus, side="left")
+    last = np.searchsorted(starts, taus, side="right") - 1
+    hit = (first < n_kf) & (first <= last)
+
+    out = np.full(taus.shape, float(default), dtype=np.float64)
+    if not bool(np.any(hit)):
+        return out
+    sel = first[hit]
+    pts = taus[hit]
+    vals = np.empty(pts.shape[0], dtype=np.float64)
+    for cand in np.unique(sel):
+        kf = filled[int(cand)]
+        mask = sel == cand
+        sub = pts[mask]
+        st, et = float(starts[cand]), float(ends[cand])
+        if (
+            kf.easing_type == 1
+            and not kf.bezier
+            and kf.easing_left == 0.0
+            and kf.easing_right == 1.0
+            and isinstance(kf.start, int | float)
+            and isinstance(kf.end, int | float)
+        ):
+            s_v, e_v = float(kf.start), float(kf.end)
+            if et > st:
+                t_u = np.clip((sub - st) / (et - st), 0.0, 1.0)
+                vals[mask] = s_v + (e_v - s_v) * t_u
+            else:
+                vals[mask] = s_v
+        else:
+            vals[mask] = [kf.numeric_at(float(p), default) for p in sub]
+    out[hit] = vals
+    return out
+
+
+def _eval_color_nonwhite_track(
+    keyframes: list[EventKeyframe],
+    taus: NDArray[np.float64],
+) -> NDArray[np.bool_]:
+    """向量化检测 extended.color 是否在对应时刻呈现非纯白着色（任一 RGB 通道 < 245）。"""
+    if not keyframes:
+        return np.zeros(taus.shape, dtype=np.bool_)
+    filled = fill_gaps(list(keyframes))
+    n_kf = len(filled)
+    starts = np.array([kf.start_time.to_beats() for kf in filled], dtype=np.float64)
+    ends = np.array([kf.end_time.to_beats() for kf in filled], dtype=np.float64)
+    pref_ends = np.maximum.accumulate(ends)
+    first = np.searchsorted(pref_ends, taus, side="left")
+    last = np.searchsorted(starts, taus, side="right") - 1
+    hit = (first < n_kf) & (first <= last)
+
+    out = np.zeros(taus.shape, dtype=np.bool_)
+    if not bool(np.any(hit)):
+        return out
+    sel = first[hit]
+    pts = taus[hit]
+    flags = np.zeros(pts.shape[0], dtype=np.bool_)
+    for cand in np.unique(sel):
+        kf = filled[int(cand)]
+        mask = sel == cand
+        if isinstance(kf.start, tuple) and isinstance(kf.end, tuple) and kf.start == kf.end:
+            flags[mask] = (
+                min(int(kf.start[0]), int(kf.start[1]), int(kf.start[2])) < _COLOR_WHITE_MIN_RGB
+            )
+        else:
+            sub = pts[mask]
+            res_b: list[bool] = []
+            for p in sub:
+                val = kf.value_at(float(p))
+                if isinstance(val, tuple) and len(val) == 3:
+                    res_b.append(min(int(val[0]), int(val[1]), int(val[2])) < _COLOR_WHITE_MIN_RGB)
+                else:
+                    res_b.append(False)
+            flags[mask] = np.asarray(res_b, dtype=np.bool_)
+    out[hit] = flags
+    return out
+
+
+def _segment_box_overlap(
+    x_px: NDArray[np.float64],
+    y_px: NDArray[np.float64],
+    dx: NDArray[np.float64],
+    dy: NDArray[np.float64],
+    half_len: NDArray[np.float64],
+    *,
+    xmin: float,
+    xmax: float,
+    ymin: float,
+    ymax: float,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
+    """向量化精确 Liang-Barsky 有限线段 vs 轴对齐矩形相交判定与盒内重叠长度。"""
+    valid_dx = np.abs(dx) > 1e-9
+    safe_dx = np.where(valid_dx, dx, 1.0)
+    tx1 = (xmin - x_px) / safe_dx
+    tx2 = (xmax - x_px) / safe_dx
+    in_x = (x_px >= xmin) & (x_px <= xmax)
+    t_xlo = np.where(valid_dx, np.minimum(tx1, tx2), np.where(in_x, -np.inf, np.inf))
+    t_xhi = np.where(valid_dx, np.maximum(tx1, tx2), np.where(in_x, np.inf, -np.inf))
+
+    valid_dy = np.abs(dy) > 1e-9
+    safe_dy = np.where(valid_dy, dy, 1.0)
+    ty1 = (ymin - y_px) / safe_dy
+    ty2 = (ymax - y_px) / safe_dy
+    in_y = (y_px >= ymin) & (y_px <= ymax)
+    t_ylo = np.where(valid_dy, np.minimum(ty1, ty2), np.where(in_y, -np.inf, np.inf))
+    t_yhi = np.where(valid_dy, np.maximum(ty1, ty2), np.where(in_y, np.inf, -np.inf))
+
+    t_enter = np.maximum(-half_len, np.maximum(t_xlo, t_ylo))
+    t_exit = np.minimum(half_len, np.minimum(t_xhi, t_yhi))
+    intersects = (half_len > 1e-4) & (t_exit >= t_enter)
+    overlap_len = np.where(intersects, np.maximum(0.0, t_exit - t_enter), 0.0)
+    return intersects, overlap_len
+
+
+def _sample_extended_geometry(
+    chart: PhigrosChart,
+    taus: NDArray[np.float64],
+    x_norm: NDArray[np.float64],
+    y_norm: NDArray[np.float64],
+    rot_rad: NDArray[np.float64],
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.bool_],
+    NDArray[np.bool_],
+    NDArray[np.bool_],
+    NDArray[np.bool_],
+    NDArray[np.float64],
+]:
+    """采样 extended(scale_x/scale_y/color) 并计算精确有限线段屏幕与核心打击盒几何。"""
+    n_lines, n_frames = x_norm.shape
+    scale_x = np.ones((n_lines, n_frames), dtype=np.float64)
+    scale_y = np.ones((n_lines, n_frames), dtype=np.float64)
+    color_nonwhite = np.zeros((n_lines, n_frames), dtype=np.bool_)
+
+    any_ext = False
+    for lid, line in enumerate(chart.lines):
+        ext = line.extended
+        if ext.scale_x:
+            scale_x[lid] = np.maximum(0.0, _eval_numeric_ext_track(ext.scale_x, taus, 1.0))
+            any_ext = True
+        if ext.scale_y:
+            scale_y[lid] = np.maximum(0.0, _eval_numeric_ext_track(ext.scale_y, taus, 1.0))
+            any_ext = True
+        if ext.color:
+            color_nonwhite[lid] = _eval_color_nonwhite_track(ext.color, taus)
+            any_ext = True
+
+    scale_visible = (scale_x > _SCALE_VIS_EPS) & (scale_y > _SCALE_VIS_EPS)
+    classic_playzone = (np.abs(x_norm) <= PLAYZONE_HALF_X_NORM) & (
+        np.abs(y_norm) <= PLAYZONE_HALF_Y_NORM
+    )
+    if not any_ext:
+        # 零扩展轨经典谱快路径：与 v3.2 100% 逐位一致且零额外计算开销
+        x_px = x_norm * RPE_STAGE_HALF_WIDTH
+        y_px = y_norm * RPE_STAGE_HALF_HEIGHT
+        phi = -rot_rad
+        dx, dy = np.cos(phi), np.sin(phi)
+        half_len = np.full((n_lines, n_frames), DEFAULT_LINE_HALF_LEN_PX, dtype=np.float64)
+        seg_on_scr, scr_len = _segment_box_overlap(
+            x_px,
+            y_px,
+            dx,
+            dy,
+            half_len,
+            xmin=-RPE_STAGE_HALF_WIDTH,
+            xmax=RPE_STAGE_HALF_WIDTH,
+            ymin=-RPE_STAGE_HALF_HEIGHT,
+            ymax=RPE_STAGE_HALF_HEIGHT,
+        )
+        _stk_hit, stk_len = _segment_box_overlap(
+            x_px,
+            y_px,
+            dx,
+            dy,
+            half_len,
+            xmin=-STRIKE_ZONE_HALF_X_PX,
+            xmax=STRIKE_ZONE_HALF_X_PX,
+            ymin=STRIKE_ZONE_Y_MIN_PX,
+            ymax=STRIKE_ZONE_Y_MAX_PX,
+        )
+        periph = np.where(
+            scr_len > 1e-4, np.clip(1.0 - stk_len / np.maximum(1e-4, scr_len), 0.0, 1.0), 1.0
+        )
+        return scale_x, scale_y, color_nonwhite, scale_visible, seg_on_scr, classic_playzone, periph
+
+    x_px = x_norm * RPE_STAGE_HALF_WIDTH
+    y_px = y_norm * RPE_STAGE_HALF_HEIGHT
+    phi = -rot_rad
+    dx, dy = np.cos(phi), np.sin(phi)
+    half_len = np.where(scale_visible, DEFAULT_LINE_HALF_LEN_PX * scale_x, 0.0)
+    seg_on_scr, scr_len = _segment_box_overlap(
+        x_px,
+        y_px,
+        dx,
+        dy,
+        half_len,
+        xmin=-RPE_STAGE_HALF_WIDTH,
+        xmax=RPE_STAGE_HALF_WIDTH,
+        ymin=-RPE_STAGE_HALF_HEIGHT,
+        ymax=RPE_STAGE_HALF_HEIGHT,
+    )
+    stk_hit, stk_len = _segment_box_overlap(
+        x_px,
+        y_px,
+        dx,
+        dy,
+        half_len,
+        xmin=-STRIKE_ZONE_HALF_X_PX,
+        xmax=STRIKE_ZONE_HALF_X_PX,
+        ymin=STRIKE_ZONE_Y_MIN_PX,
+        ymax=STRIKE_ZONE_Y_MAX_PX,
+    )
+    is_finite_sx = scale_x < _SCALE_CLASSIC_ONE
+    seg_in_playzone = scale_visible & np.where(is_finite_sx, stk_hit, classic_playzone)
+    periph = np.where(
+        scr_len > 1e-4, np.clip(1.0 - stk_len / np.maximum(1e-4, scr_len), 0.0, 1.0), 1.0
+    )
+    return scale_x, scale_y, color_nonwhite, scale_visible, seg_on_scr, seg_in_playzone, periph
+
+
 def _compute_world_field_20hz(chart: PhigrosChart, dur_s: float) -> _WorldField20Hz:
     """将任意 PhigrosChart 求值至 20 Hz 编译无关世界系张量。"""
     eff_dur = float(min(MAX_ST_JEFIELD_DUR_S, max(MIN_ST_JEFIELD_DUR_S, dur_s)))
@@ -220,6 +474,13 @@ def _compute_world_field_20hz(chart: PhigrosChart, dur_s: float) -> _WorldField2
             stage_nps=np.zeros(n_frames, dtype=np.float64),
             line_nps=empty_f,
             has_any_real_note=empty_k,
+            scale_x=empty_f,
+            scale_y=empty_f,
+            color_nonwhite=empty_b,
+            scale_visible=empty_b,
+            seg_on_screen=empty_b,
+            seg_in_playzone=empty_b,
+            seg_periph_frac=empty_f,
         )
 
     tr = sample_world_tracks(chart, taus).numpy().astype(np.float64)
@@ -243,6 +504,15 @@ def _compute_world_field_20hz(chart: PhigrosChart, dur_s: float) -> _WorldField2
         alpha_01,
         non_ui_mask,
     )
+    (
+        scale_x,
+        scale_y,
+        color_nonwhite,
+        scale_visible,
+        seg_on_screen,
+        seg_in_playzone,
+        seg_periph_frac,
+    ) = _sample_extended_geometry(chart, taus, x_norm, y_norm, rot_rad)
     return _WorldField20Hz(
         ts=ts,
         taus=taus,
@@ -258,6 +528,13 @@ def _compute_world_field_20hz(chart: PhigrosChart, dur_s: float) -> _WorldField2
         stage_nps=stage_nps,
         line_nps=line_nps,
         has_any_real_note=has_real,
+        scale_x=scale_x,
+        scale_y=scale_y,
+        color_nonwhite=color_nonwhite,
+        scale_visible=scale_visible,
+        seg_on_screen=seg_on_screen,
+        seg_in_playzone=seg_in_playzone,
+        seg_periph_frac=seg_periph_frac,
     )
 
 
@@ -546,6 +823,8 @@ def _encode_single_arc(
     is_pure_decor = 0.0 if bool(wf.has_any_real_note[lid]) else 1.0
     rot_exc_deg = float(math.degrees(np.sum(np.abs(kin.w_rot[lid, a:b])) * ST_JEFIELD_DT))
     is_rot_gesture = 1.0 if (rot_exc_deg >= 12.0 or spin_frac >= 0.15) else 0.0
+    is_wide_spin = 1.0 if rot_exc_deg >= 45.0 else 0.0
+    start_t_s = float(a) * ST_JEFIELD_DT
     is_g8 = (
         1.0 if (is_easeout_decay > 0.5 and alpha_delta >= 0.25 and straightness >= 0.45) else 0.0
     )
@@ -575,6 +854,9 @@ def _encode_single_arc(
         is_g6,
         is_rot_gesture,
         is_pure_decor,
+        is_wide_spin,
+        start_t_s,
+        float(lid),
     )
 
 
@@ -698,6 +980,8 @@ def _summarize_gesture_records(
             "gest_g8_sweep_frac": 0.0,
             "gest_g6_breath_frac": 0.0,
             "decor_rot_gesture_frac": 0.0,
+            "decor_wide_spin_frac": 0.0,
+            "decor_cascade_frac": 0.0,
             "gest_recoil_frac": 0.0,
             "gest_normal_sweep_mean": 0.0,
             "gest_spin_frac_mean": 0.0,
@@ -721,6 +1005,16 @@ def _summarize_gesture_records(
     n_play = float(np.sum(play_m))
     n_decor = float(np.sum(decor_m))
 
+    # 错拍级联装饰爆发比例（0.05s <= Δt <= 0.35s 紧跟另一条装饰线起势）
+    cascade_frac = 0.0
+    if int(np.sum(rot_decor_m)) >= 2:
+        d_ts = arr[rot_decor_m, 19]
+        d_lids = arr[rot_decor_m, 20]
+        dt_mat = d_ts[:, None] - d_ts[None, :]
+        diff_line = d_lids[:, None] != d_lids[None, :]
+        has_pred = np.any((dt_mat >= 0.05) & (dt_mat <= 0.35) & diff_line, axis=1)
+        cascade_frac = float(np.mean(has_pred))
+
     return {
         "n_gestures_total": n_tot,
         "n_gestures_play": n_play,
@@ -741,6 +1035,10 @@ def _summarize_gesture_records(
         "decor_rot_gesture_frac": (
             float(np.mean(arr[rot_decor_m, 16])) if np.any(rot_decor_m) else 0.0
         ),
+        "decor_wide_spin_frac": (
+            float(np.mean(arr[rot_decor_m, 18])) if np.any(rot_decor_m) else 0.0
+        ),
+        "decor_cascade_frac": cascade_frac,
         "gest_recoil_frac": float(np.mean(arr[:, 2] < 0.35)),
         "gest_normal_sweep_mean": float(np.mean(arr[:, 3])),
         "gest_spin_frac_mean": float(np.mean(arr[:, 4])),
@@ -839,9 +1137,7 @@ def _compute_window_stage_matrix(
     """计算 2 秒窗 16 维集体舞台状态矩阵与 4-DOF 虚拟摄像机 / 对称序列。"""
     n_frames = int(wf.x_norm.shape[1])
     n_win = max(1, n_frames // ST_JEFIELD_WINDOW_FRAMES)
-    in_playzone = (np.abs(wf.x_norm) <= PLAYZONE_HALF_X_NORM) & (
-        np.abs(wf.y_norm) <= PLAYZONE_HALF_Y_NORM
-    )
+    in_playzone = wf.seg_in_playzone
     decor_vis = kin.vis & (~wf.hit_active)
     murky_decor = decor_vis & (wf.alpha_01 < MURKY_ALPHA_UPPER)
     rot_deg_mod = np.rad2deg(wf.rot_rad) % 360.0
@@ -1187,9 +1483,7 @@ def _compute_playability_and_clutter_features(
         1 for idx in range(1, len(primary_seq)) if primary_seq[idx] != primary_seq[idx - 1]
     )
 
-    in_playzone = (np.abs(wf.x_norm) <= PLAYZONE_HALF_X_NORM) & (
-        np.abs(wf.y_norm) <= PLAYZONE_HALF_Y_NORM
-    )
+    in_playzone = wf.seg_in_playzone
     decor_vis = kin.vis & (~wf.hit_active)
     murky_decor = decor_vis & (wf.alpha_01 < MURKY_ALPHA_UPPER)
     clut_series = np.sum(decor_vis & in_playzone, axis=0).astype(np.float64)
@@ -1379,15 +1673,20 @@ def _compute_parallel_idle_and_decor_diversity(
     sin_th = np.sin(th_mod)
     cos_th = np.cos(th_mod)
     box_proj = RPE_STAGE_HALF_WIDTH * np.abs(sin_th) + RPE_STAGE_HALF_HEIGHT * np.abs(cos_th)
-    on_screen_line = np.abs(x_px * sin_th - y_px * cos_th) <= box_proj
+    on_screen_inf = (np.abs(x_px * sin_th - y_px * cos_th) <= box_proj) & wf.scale_visible
+    is_finite_sx = wf.scale_x < _SCALE_CLASSIC_ONE
+    on_screen_line = np.where(is_finite_sx, wf.seg_on_screen, on_screen_inf)
 
+    # 边缘短 scaleX 装饰线段（不触及中心打击盒）不误计入平行高亮栏杆堆叠
+    par_screen = on_screen_line & np.where(is_finite_sx, wf.seg_in_playzone, True)
+    bright_for_par = (wf.alpha_01 >= BRIGHT_ALPHA_THRESHOLD) & wf.non_ui_mask[:, None] & par_screen
     bright_on_screen = (
         (wf.alpha_01 >= BRIGHT_ALPHA_THRESHOLD) & wf.non_ui_mask[:, None] & on_screen_line
     )
     vis_on_screen = kin.vis & on_screen_line
     parallel_ge4, parallel_max_mean = _compute_parallel_bright_stacking(
         wf,
-        bright_on_screen,
+        bright_for_par,
         x_px,
         y_px,
         th_mod,
@@ -1722,6 +2021,175 @@ def _compute_multiline_sightread_features(
     }
 
 
+def _collect_extended_pulses(
+    wf: _WorldField20Hz,
+    ext_vis: NDArray[np.bool_],
+) -> list[tuple[int, float, float, float, float]]:
+    """提取扩展轨装饰线的可见连续脉冲段 (lid, t_mid_s, mean_x_norm, mean_y_norm, dur_s)。"""
+    pulses: list[tuple[int, float, float, float, float]] = []
+    for lid in np.flatnonzero(np.any(ext_vis, axis=1)):
+        row = ext_vis[int(lid)]
+        padded = np.concatenate(([False], row, [False]))
+        edges = np.diff(padded.astype(np.int8))
+        for s_i, e_i in zip(
+            np.flatnonzero(edges == 1),
+            np.flatnonzero(edges == -1),
+            strict=True,
+        ):
+            a, b = int(s_i), int(e_i)
+            dur_s = float(b - a) * ST_JEFIELD_DT
+            t_mid = 0.5 * float(a + b - 1) * ST_JEFIELD_DT
+            mx = float(np.mean(wf.x_norm[int(lid), a:b]))
+            my = float(np.mean(wf.y_norm[int(lid), a:b]))
+            pulses.append((int(lid), t_mid, mx, my, dur_s))
+    return pulses
+
+
+def _compute_extended_craft_features(wf: _WorldField20Hz) -> dict[str, float]:
+    """计算扩展轨装饰工艺三指标（边缘克制、短暂脉冲、镜像呼应）；纯经典谱全部归零且绝不扣分。"""
+    pure_decor = (~wf.has_any_real_note) & wf.non_ui_mask
+    ext_active = (
+        (np.abs(wf.scale_x - 1.0) > 0.02) | (np.abs(wf.scale_y - 1.0) > 0.05) | wf.color_nonwhite
+    )
+    ext_vis = (
+        pure_decor[:, None]
+        & wf.seg_on_screen
+        & wf.scale_visible
+        & (wf.alpha_01 > VISIBLE_ALPHA_THRESHOLD)
+        & ext_active
+    )
+    if int(np.sum(ext_vis)) < 4:
+        return {
+            "has_extended_decor": 0.0,
+            "ext_peripheral_frac": 0.0,
+            "ext_short_pulse_frac": 0.0,
+            "ext_antiphonal_sym": 0.0,
+        }
+
+    w_a = wf.alpha_01[ext_vis]
+    tot_w = float(np.sum(w_a))
+    ext_periph = float(np.sum(wf.seg_periph_frac[ext_vis] * w_a) / tot_w) if tot_w > 1e-8 else 0.0
+
+    pulses = _collect_extended_pulses(wf, ext_vis)
+    if not pulses:
+        return {
+            "has_extended_decor": 1.0,
+            "ext_peripheral_frac": ext_periph,
+            "ext_short_pulse_frac": 0.0,
+            "ext_antiphonal_sym": 0.0,
+        }
+
+    short_frac = float(sum(1 for p in pulses if p[4] <= EXT_SHORT_PULSE_MAX_S)) / float(len(pulses))
+    matched = 0
+    for i, (lid_i, t_i, mx_i, my_i, _dur_i) in enumerate(pulses):
+        found = False
+        for j, (lid_j, t_j, mx_j, my_j, _dur_j) in enumerate(pulses):
+            if i == j or abs(t_i - t_j) > EXT_ANTIPHONAL_WINDOW_S:
+                continue
+            if lid_i == lid_j and abs(t_i - t_j) <= 0.05:
+                continue
+            lr_ok = (
+                (mx_i * mx_j < -0.02) and (abs(mx_i + mx_j) <= 0.30) and (abs(my_i - my_j) <= 0.35)
+            )
+            ud_ok = (
+                (my_i * my_j < -0.02) and (abs(my_i + my_j) <= 0.30) and (abs(mx_i - mx_j) <= 0.35)
+            )
+            if lr_ok or ud_ok:
+                found = True
+                break
+        if found:
+            matched += 1
+    antiphonal_sym = float(matched) / float(len(pulses))
+    return {
+        "has_extended_decor": 1.0,
+        "ext_peripheral_frac": ext_periph,
+        "ext_short_pulse_frac": short_frac,
+        "ext_antiphonal_sym": antiphonal_sym,
+    }
+
+
+def _mean_pairwise_jsd(hists: list[NDArray[np.float64]]) -> float:
+    """计算一组归一化分布之间的平均两两 Jensen-Shannon 散度（归一化至 [0, 1]）。"""
+    if len(hists) < 2:
+        return 0.0
+    ln2 = math.log(2.0)
+    vals: list[float] = []
+    for i, p in enumerate(hists):
+        for q in hists[i + 1 :]:
+            m_pq = np.maximum(1e-12, 0.5 * (p + q))
+            kl_p = float(np.sum(np.where(p > 1e-12, p * np.log(np.maximum(1e-12, p) / m_pq), 0.0)))
+            kl_q = float(np.sum(np.where(q > 1e-12, q * np.log(np.maximum(1e-12, q) / m_pq), 0.0)))
+            vals.append(min(1.0, max(0.0, 0.5 * (kl_p + kl_q) / ln2)))
+    return float(np.mean(vals))
+
+
+def _decor_lifetime_mix(decor_vis: NDArray[np.bool_]) -> float:
+    """计算短脉冲（<=1.5s）与长演化构型（>=3.5s）的混搭丰富度（2*sqrt(f_short*f_long)）。"""
+    run_durs: list[float] = []
+    for lid in np.flatnonzero(np.any(decor_vis, axis=1)):
+        padded = np.concatenate(([False], decor_vis[int(lid)], [False]))
+        ed = np.diff(padded.astype(np.int8))
+        for s_i, e_i in zip(np.flatnonzero(ed == 1), np.flatnonzero(ed == -1), strict=True):
+            dur_r = float(int(e_i) - int(s_i)) * ST_JEFIELD_DT
+            if dur_r >= 0.10:
+                run_durs.append(dur_r)
+    if not run_durs:
+        return 0.0
+    d_arr = np.asarray(run_durs, dtype=np.float64)
+    f_short = float(np.mean(d_arr <= EXT_SHORT_PULSE_MAX_S))
+    f_long = float(np.mean(d_arr >= 3.5))
+    return float(min(1.0, 2.0 * math.sqrt(f_short * f_long)))
+
+
+def _compute_decor_creative_variety(
+    wf: _WorldField20Hz,
+    kin: _Kinematics20Hz,
+    dur_s: float,
+) -> dict[str, float]:
+    """计算跨乐段装饰构型演化度（12 桶朝向分布 JSD）与长短生命周期混搭丰富度（编译无关）。"""
+    n_frames = int(wf.x_norm.shape[1])
+    pure_decor_vis = kin.vis & wf.seg_on_screen & (~wf.has_any_real_note[:, None])
+    decor_vis = (
+        pure_decor_vis
+        if np.any(pure_decor_vis)
+        else (kin.vis & wf.seg_on_screen & (~wf.hit_active))
+    )
+    if not np.any(decor_vis):
+        return {
+            "decor_section_orient_jsd": 0.0,
+            "decor_lifetime_mix": 0.0,
+            "decor_section_variety": 0.0,
+        }
+
+    n_sec = min(10, max(4, round(dur_s / 12.0)))
+    edges = np.linspace(0, n_frames, n_sec + 1, dtype=np.int64)
+    rot_mod180 = np.rad2deg(wf.rot_rad % math.pi)
+    sec_hists: list[NDArray[np.float64]] = []
+    sec_dens: list[float] = []
+    for s_idx in range(n_sec):
+        f0, f1 = int(edges[s_idx]), int(edges[s_idx + 1])
+        if f1 <= f0:
+            continue
+        sub_m = decor_vis[:, f0:f1]
+        sec_dens.append(float(np.mean(np.sum(sub_m, axis=0))))
+        if int(np.sum(sub_m)) < 6:
+            continue
+        angs = rot_mod180[:, f0:f1][sub_m]
+        wts = wf.alpha_01[:, f0:f1][sub_m] * (0.25 + kin.motion_mag[:, f0:f1][sub_m])
+        bins = np.clip(np.floor(((angs + 7.5) % 180.0) / 15.0).astype(np.int64), 0, 11)
+        h = np.bincount(bins, weights=wts, minlength=12).astype(np.float64)
+        tot = float(np.sum(h))
+        if tot > 1e-8:
+            sec_hists.append(h / tot)
+
+    orient_jsd = _mean_pairwise_jsd(sec_hists)
+    lifetime_mix = _decor_lifetime_mix(decor_vis)
+    return {
+        "decor_section_orient_jsd": orient_jsd,
+        "decor_lifetime_mix": lifetime_mix,
+    }
+
+
 def extract_st_jefield(
     chart: PhigrosChart,
     dur_s: float,
@@ -1772,7 +2240,7 @@ def extract_st_jefield(
         motion_mag=np.hypot(lin_speed, ang_speed),
         accel_mag=np.hypot(np.hypot(ax, ay), np.abs(a_rot) / math.pi),
         d_alpha_pos=np.maximum(0.0, np.gradient(wf.alpha_01, ST_JEFIELD_DT, axis=1)),
-        vis=(wf.alpha_01 > VISIBLE_ALPHA_THRESHOLD) & wf.non_ui_mask[:, None],
+        vis=(wf.alpha_01 > VISIBLE_ALPHA_THRESHOLD) & wf.non_ui_mask[:, None] & wf.scale_visible,
     )
 
     g_stats = _extract_gesture_invariants(wf, kin, audio.flux_norm, eff_dur_s)
@@ -1781,6 +2249,19 @@ def extract_st_jefield(
     play_clut_feats = _compute_playability_and_clutter_features(wf, kin, win_arr, eff_dur_s)
     visual_div_feats = _compute_parallel_idle_and_decor_diversity(chart, wf, kin)
     sightread_feats = _compute_multiline_sightread_features(chart, wf)
+    ext_craft_feats = _compute_extended_craft_features(wf)
+    creative_var_feats = _compute_decor_creative_variety(wf, kin, eff_dur_s)
+
+    # 综合跨乐段装饰创意多样性（需具备实际装饰活跃度但不奖励高遮挡；calib_fit 实证 Cliff's Δ=+0.39）
+    act_d = min(1.0, max(0.0, g_stats["decor_gestures_per_min"] / 60.0))
+    ent_n = min(1.0, max(0.0, visual_div_feats["decor_angle_entropy"] / 0.65))
+    jsd_n = min(1.0, max(0.0, creative_var_feats["decor_section_orient_jsd"] / 0.35))
+    spin_n = min(1.0, max(0.0, g_stats["decor_wide_spin_frac"] / 0.12))
+    casc_n = min(1.0, max(0.0, g_stats["decor_cascade_frac"] / 0.40))
+    lt_n = min(1.0, max(0.0, creative_var_feats["decor_lifetime_mix"] / 0.45))
+    decor_section_variety = act_d * (
+        0.35 * math.sqrt(ent_n * jsd_n) + 0.30 * spin_n + 0.20 * casc_n + 0.15 * lt_n
+    )
 
     features: dict[str, float] = {
         "dur_s": eff_dur_s,
@@ -1793,6 +2274,9 @@ def extract_st_jefield(
         **play_clut_feats,
         **visual_div_feats,
         **sightread_feats,
+        **ext_craft_feats,
+        **creative_var_feats,
+        "decor_section_variety": float(min(1.0, max(0.0, decor_section_variety))),
         **sync_feats,
         **g_stats,
     }
@@ -1813,6 +2297,10 @@ __all__ = [
     "BRIGHT_ALPHA_THRESHOLD",
     "COINCIDENT_BAR_ANGLE_TOL_DEG",
     "COINCIDENT_BAR_SEP_PX",
+    "DEFAULT_LINE_HALF_LEN_PX",
+    "DEFAULT_LINE_LENGTH_MULT",
+    "EXT_ANTIPHONAL_WINDOW_S",
+    "EXT_SHORT_PULSE_MAX_S",
     "IDLE_WORK_NOTE_WINDOW_S",
     "MAX_ST_JEFIELD_DUR_S",
     "MIN_ST_JEFIELD_DUR_S",
@@ -1828,6 +2316,9 @@ __all__ = [
     "SCISSOR_CENTROID_DIST_PX",
     "SCISSOR_INTERSECT_DIST_PX",
     "SIMULT_BAR_NOTE_WINDOW_S",
+    "STRIKE_ZONE_HALF_X_PX",
+    "STRIKE_ZONE_Y_MAX_PX",
+    "STRIKE_ZONE_Y_MIN_PX",
     "ST_JEFIELD_DT",
     "ST_JEFIELD_SAMPLE_HZ",
     "ST_JEFIELD_WINDOW_FRAMES",

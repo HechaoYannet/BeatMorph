@@ -42,6 +42,9 @@ from beatmorph.core.contracts import (
 from beatmorph.decoder import LegalityConfig, note_is_scorable, postprocess_chart
 from beatmorph.field.grid import seconds_to_tau
 from beatmorph.io.formats.rpejson.writer import beat_from_tau
+from beatmorph_liner.route_b.decor_engine import DecorCompileStats, compile_director_decor
+from beatmorph_liner.route_b.rag_library import HumanMotifRagIndex
+from beatmorph_liner.route_b.scene_ir import ChoreographyDirectorPlan, WorkStageOverride
 from beatmorph_liner.route_b.schema import (
     FINE_DT_S,
     FINE_SUBSTEPS,
@@ -147,6 +150,7 @@ class CompiledRigStats:
     n_setpieces: int = 0
     g8_motif_counts: tuple[tuple[str, int], ...] = ()
     multiline_mode_counts: tuple[tuple[str, int], ...] = ()
+    decor_stats: DecorCompileStats | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,14 +591,88 @@ def _schedule_solo_handoff_windows(
     return solo_windows
 
 
-def plan_stage_windows(control_sheet: GlobalControlSheet) -> list[StageWindow]:
-    """确定性调度全曲高对比 2 线窗（`<=14.5%`）与单线接力窗（`<=10.5%`），其余均为单线主舞台。"""
+def _override_to_stage_mode(override: WorkStageOverride, section_id: int) -> str | None:
+    if override is WorkStageOverride.TOP_BOTTOM:
+        return STAGE_TOP_BOTTOM
+    if override is WorkStageOverride.CRADLE_V:
+        return STAGE_CRADLE_V
+    if override is WorkStageOverride.ORTHOGONAL_L:
+        return STAGE_ORTHO_L_RIGHT if section_id % 2 == 0 else STAGE_ORTHO_L_LEFT
+    if override is WorkStageOverride.SIDEWALL_DUAL:
+        return STAGE_SIDEWALL_DUAL
+    if override is WorkStageOverride.SOLO_HANDOFF:
+        solo_modes = (STAGE_SOLO_HANDOFF_DIAG, STAGE_SOLO_HANDOFF_WALL, STAGE_SOLO_HANDOFF_CEIL)
+        return solo_modes[section_id % len(solo_modes)]
+    return None
+
+
+def _build_overridden_windows(
+    control_sheet: GlobalControlSheet,
+    work_mode_overrides: dict[int, WorkStageOverride],
+) -> tuple[list[StageWindow], set[int]]:
+    """根据导演显式 `work_mode_overrides` 构造高优先舞台窗与受控段落集合。"""
+    duration_s = float(control_sheet.duration_s)
+    lo_bound, hi_bound = 2.0, duration_s - 2.0
+    sec_by_id = {sec.section_id: sec for sec in control_sheet.sections}
+    forced_windows: list[StageWindow] = []
+    controlled_sec_ids: set[int] = set()
+
+    for sec_id in sorted(work_mode_overrides):
+        ov = work_mode_overrides[sec_id]
+        if ov is WorkStageOverride.AUTO or sec_id not in sec_by_id:
+            continue
+        controlled_sec_ids.add(sec_id)
+        mode = _override_to_stage_mode(ov, sec_id)
+        if mode is None:
+            continue
+        sec = sec_by_id[sec_id]
+        a = max(lo_bound, sec.start_s + 0.25)
+        b = min(hi_bound, sec.end_s - 0.25)
+        if b - a < 2.0:
+            continue
+        if b - a > 8.0:
+            mid = 0.5 * (a + b)
+            a, b = mid - 4.0, mid + 4.0
+        if _window_overlaps(a, b, forced_windows):
+            continue
+        forced_windows.append(
+            StageWindow(
+                start_s=round(a, 3),
+                end_s=round(b, 3),
+                mode=mode,
+                section_id=sec.section_id,
+                twin_group_id=sec.twin_group_id,
+                wall_sign=1.0 if sec_id % 2 == 0 else -1.0,
+            )
+        )
+    return forced_windows, controlled_sec_ids
+
+
+def plan_stage_windows(
+    control_sheet: GlobalControlSheet,
+    *,
+    work_mode_overrides: dict[int, WorkStageOverride] | None = None,
+) -> list[StageWindow]:
+    """确定性调度全曲高对比 2 线窗（`<=14.5%`）与单线接力窗（`<=10.5%`），支持导演显式覆盖。"""
+    forced_windows, controlled_ids = (
+        _build_overridden_windows(control_sheet, work_mode_overrides)
+        if work_mode_overrides
+        else ([], set())
+    )
     is_mini = control_sheet.style_preset.lower().strip() == "minimalist_calm"
     if is_mini or float(control_sheet.duration_s) < 24.0:
-        return []
-    dual = _schedule_dual_windows(control_sheet)
-    solo = _schedule_solo_handoff_windows(control_sheet, dual)
-    return sorted([*dual, *solo], key=lambda w: w.start_s)
+        return sorted(forced_windows, key=lambda w: w.start_s)
+
+    auto_dual = _schedule_dual_windows(control_sheet)
+    auto_solo = _schedule_solo_handoff_windows(control_sheet, auto_dual)
+    merged: list[StageWindow] = list(forced_windows)
+    for w in [*auto_dual, *auto_solo]:
+        if w.section_id in controlled_ids:
+            continue
+        if _window_overlaps(w.start_s, w.end_s, merged):
+            continue
+        merged.append(w)
+    return sorted(merged, key=lambda w: w.start_s)
 
 
 def _window_at(windows: Sequence[StageWindow], t_s: float) -> StageWindow | None:
@@ -1404,7 +1482,7 @@ def _compile_core_rig_lines(
     NDArray[np.float64],
     NDArray[np.float64],
     NDArray[np.float64],
-    NDArray[np.float64],
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
     tuple[float, ...],
     int,
     int,
@@ -1486,6 +1564,8 @@ def _compile_core_rig_lines(
 
     lines: list[JudgeLine] = [camera_line]
     total_work_g6 = 0
+    w1_loc_x = w1_wx - cam_x_px
+    w1_loc_y = w1_wy - cam_y_px
     w1_loc_rot = w1_wrot - cam_rot_deg
     for s_idx in range(NUM_WORK_LINES):
         wx, wy, wrot, exact_steps = world_poses[s_idx]
@@ -1493,7 +1573,7 @@ def _compile_core_rig_lines(
             wx, wy, wrot, cam_x_px, cam_y_px, cam_rot_deg
         )
         if s_idx == 0:
-            w1_loc_rot = loc_rot
+            w1_loc_x, w1_loc_y, w1_loc_rot = loc_x, loc_y, loc_rot
         alpha_kfs = _compile_strict_window_alpha(
             spans_by_slot[s_idx], bpm_points, duration_s, is_primary=(s_idx == 0)
         )
@@ -1556,7 +1636,7 @@ def _compile_core_rig_lines(
         cam_x_px,
         cam_y_px,
         cam_rot_deg,
-        w1_loc_rot,
+        (w1_loc_x, w1_loc_y, w1_loc_rot),
         active_fracs,
         n_recoils,
         total_work_g6,
@@ -1573,9 +1653,10 @@ def compile_working_rig(
     *,
     meta: ChartMeta | None = None,
     difficulty: float = 15.0,
+    work_mode_overrides: dict[int, WorkStageOverride] | None = None,
 ) -> PhigrosChart:
     """编译 Stage 1 条件模板谱面（单线主导 + 高对比 2 线窗 + 隐身换位，`RPEVersion=140`）。"""
-    stage_windows = plan_stage_windows(control_sheet)
+    stage_windows = plan_stage_windows(control_sheet, work_mode_overrides=work_mode_overrides)
     lines, _, _, _, _, _, _, _, _, _ = _compile_core_rig_lines(
         prediction,
         control_sheet,
@@ -2331,10 +2412,14 @@ def compile_final_chart(
     bpm_points: Sequence[BpmPoint],
     *,
     legality_config: LegalityConfig | None = None,
+    director_plan: ChoreographyDirectorPlan | None = None,
+    rag_index: HumanMotifRagIndex | None = None,
 ) -> tuple[PhigrosChart, LegalityReport, CompiledRigStats]:
-    """将 Stage-1 音符、4-DOF 摄像机骨架、高对比多线工作线与 5 母题装饰合成最终合法谱面。"""
+    """将 Stage-1 音符、4-DOF 摄像机骨架、高对比多线工作线与 v2/v3 装饰合成最终合法谱面。"""
     n_steps = int(prediction.n_steps)
-    stage_windows = plan_stage_windows(control_sheet)
+    resolved_sheet = director_plan.control_sheet if director_plan is not None else control_sheet
+    work_overrides = director_plan.work_mode_overrides if director_plan is not None else None
+    stage_windows = plan_stage_windows(resolved_sheet, work_mode_overrides=work_overrides)
     nps_4hz, notes_by_slot = _compute_note_density_and_slots(stage1_chart, n_steps)
 
     (
@@ -2342,7 +2427,7 @@ def compile_final_chart(
         cam_x_px,
         cam_y_px,
         cam_rot_deg,
-        w1_loc_rot_4hz,
+        w1_local_tracks,
         active_fracs,
         n_recoils,
         n_work_g6,
@@ -2350,32 +2435,56 @@ def compile_final_chart(
         active_windows,
     ) = _compile_core_rig_lines(
         prediction,
-        control_sheet,
+        resolved_sheet,
         structure,
         bpm_points,
         stage_windows=stage_windows,
         notes_by_slot=notes_by_slot,
     )
-    g8_lines, n_g8, n_g8_pairs, peak_sim_g8, n_g4_rot, motif_counts = _compile_g8_accent_pool(
-        prediction,
-        control_sheet,
-        structure,
-        bpm_points,
-        nps_4hz,
-        w1_loc_rot_4hz,
-        active_windows,
-        line_id_offset=len(core_lines),
-    )
-    frame_lines, n_frames = _compile_outer_frame_pair(
-        control_sheet,
-        structure,
-        active_windows,
-        bpm_points,
-        float(prediction.duration_s),
-        line_id_offset=len(core_lines) + len(g8_lines),
-    )
 
-    all_lines = [*core_lines, *g8_lines, *frame_lines]
+    decor_stats: DecorCompileStats | None = None
+    if director_plan is not None:
+        wall_blocked = [(w.start_s, w.end_s) for w in active_windows if w.mode in _WALL_MODES]
+        classic_lines, ext_lines, decor_stats = compile_director_decor(
+            director_plan,
+            structure,
+            bpm_points,
+            float(prediction.duration_s),
+            w1_local_tracks=w1_local_tracks,
+            wall_blocked=wall_blocked,
+            rag_index=rag_index,
+            line_id_offset=len(core_lines),
+        )
+        all_lines = [*core_lines, *classic_lines, *ext_lines]
+        n_decor_lines = len(classic_lines) + len(ext_lines)
+        n_g8 = decor_stats.n_classic_cues + decor_stats.n_extended_cues
+        n_g8_pairs = decor_stats.n_antiphonal_pairs
+        n_frames = dict(decor_stats.classic_op_counts).get("PERSPECTIVE_FRAME", 0)
+        peak_sim_g8 = decor_stats.peak_simultaneous_classic
+        n_g4_rot = decor_stats.n_g4_rotating_accents
+        motif_counts = decor_stats.classic_op_counts
+    else:
+        g8_lines, n_g8, n_g8_pairs, peak_sim_g8, n_g4_rot, motif_counts = _compile_g8_accent_pool(
+            prediction,
+            resolved_sheet,
+            structure,
+            bpm_points,
+            nps_4hz,
+            w1_local_tracks[2],
+            active_windows,
+            line_id_offset=len(core_lines),
+        )
+        frame_lines, n_frames = _compile_outer_frame_pair(
+            resolved_sheet,
+            structure,
+            active_windows,
+            bpm_points,
+            float(prediction.duration_s),
+            line_id_offset=len(core_lines) + len(g8_lines),
+        )
+        all_lines = [*core_lines, *g8_lines, *frame_lines]
+        n_decor_lines = len(g8_lines) + len(frame_lines)
+
     acyclic = verify_father_dag_acyclic(all_lines)
     if not acyclic:
         raise RuntimeError("编译出的判定线 father 树存在环路或越界")
@@ -2393,7 +2502,7 @@ def compile_final_chart(
 
     stats = CompiledRigStats(
         n_working_lines=NUM_WORK_LINES,
-        n_decor_lines=len(g8_lines) + len(frame_lines),
+        n_decor_lines=n_decor_lines,
         n_g8_accents=n_g8,
         n_g8_mirror_pairs=n_g8_pairs,
         n_frame_windows=n_frames,
@@ -2412,13 +2521,14 @@ def compile_final_chart(
         n_setpieces=n_setpieces,
         g8_motif_counts=motif_counts,
         multiline_mode_counts=tuple(sorted(mode_counts.items())),
+        decor_stats=decor_stats,
     )
     return post.chart, post.report, stats
 
 
 def rig_stats_to_dict(stats: CompiledRigStats) -> dict[str, Any]:
     """将 `CompiledRigStats` 转为纯 JSON 可序列化字典。"""
-    return {
+    out: dict[str, Any] = {
         "n_working_lines": stats.n_working_lines,
         "n_decor_lines": stats.n_decor_lines,
         "n_g8_accents": stats.n_g8_accents,
@@ -2437,6 +2547,25 @@ def rig_stats_to_dict(stats: CompiledRigStats) -> dict[str, Any]:
         "work_active_fracs": list(stats.work_active_fracs),
         "father_dag_acyclic": stats.father_dag_acyclic,
     }
+    if stats.decor_stats is not None:
+        ds = stats.decor_stats
+        out["v3_decor"] = {
+            "n_classic_cues": ds.n_classic_cues,
+            "n_extended_cues": ds.n_extended_cues,
+            "extended_enabled": ds.extended_enabled,
+            "n_classic_lines": ds.n_classic_lines,
+            "n_pivot_rigs": ds.n_pivot_rigs,
+            "n_extended_lines": ds.n_extended_lines,
+            "n_rag_clips_used": ds.n_rag_clips_used,
+            "n_parametric_cues": ds.n_parametric_cues,
+            "extended_peripheral_ok": ds.extended_peripheral_ok,
+            "extended_max_pulse_s": ds.extended_max_pulse_s,
+            "n_antiphonal_pairs": ds.n_antiphonal_pairs,
+            "peak_simultaneous_classic": ds.peak_simultaneous_classic,
+            "classic_op_counts": dict(ds.classic_op_counts),
+            "extended_op_counts": dict(ds.extended_op_counts),
+        }
+    return out
 
 
 __all__ = [

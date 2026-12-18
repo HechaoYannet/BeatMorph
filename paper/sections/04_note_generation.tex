@@ -1,0 +1,101 @@
+\section{Masked Multi-Line Note Generation}
+\label{sec:notegen}
+
+We generate playable note fields with an 18.47M-parameter axial masked-completion Transformer paired with an orphan-free iterative unmasker and a physics-repulsive sub-Poisson decoder.
+Each design choice addresses a specific failure uncovered during scaling and mechanistic auditing.
+
+\subsection{Axial Backbone and Stage-Conserving Routing}
+\label{sec:backbone}
+
+Given a 4-beat window of $K$ active judge lines, the input tokenizer embeds visible event counts $\log(1 + n_{\mathrm{vis}})$ through lightweight spatial convolutions and \texttt{RMSNorm}, while an explicit mask-indicator embedding scaled by $1/\sqrt{1280}$ distinguishes observed empty cells from occluded targets.
+Each token adds sinusoidal beat encodings, 6-harmonic intra-beat phase features ($1, 2, 3, 4, 6, 8$ cycles/beat), and a line-slot embedding.
+World-space judge-line tracks enter through a bounded 6-D physical encoder $[\mathrm{asinh}(x/675)$, $\mathrm{asinh}(y/450)$, $\cos\theta$, $\sin\theta$, $\mathrm{clip}(\alpha/255,-2,2)$, $\mathrm{asinh}(0.1 v)]$.
+This bounded transform eliminates the division-by-zero instabilities that raw \texttt{LayerNorm} suffers on constant tracks.
+Alongside the 1024-d semantic MERT stream, a frame-rate-derived transient bypass at $40$\,ms and $120$\,ms horizons forms local onset-difference features routed to both the backbone and the output heads.
+Global AdaLN conditioning combines difficulty embeddings with a leak-free masking-state summary $[\mathrm{occ\_frac},\, \log(1 + N_{\mathrm{vis}}/B_{\mathrm{vis}})]$ so every layer can distinguish blind generation from partial infilling; leave-one-window-out 4-D onset style ratios condition the channel head with $50\%$ dropout to enable classifier-free style guidance.
+
+The backbone uses $d_{\mathrm{model}}=256$, $4$ attention heads, and $6$ layers arranged as $[\mathrm{L}, \mathrm{L}, \mathrm{L}, \mathrm{G}, \mathrm{L}, \mathrm{G}]$ (\textbf{18,470,404 parameters}), stabilized with Peri-LN~\cite{kim2025periln}, bounded AdaLN-Zero~\cite{peebles2023dit}, QK-Norm~\cite{dehghani2023vit22b}, and temporal 1D-RoPE~\cite{su2021roformer}.
+Local layers attend within $\pm 1$ beat ($\pm 48$ bins) and cross-attend only to each line's own kinematic track ($\cO(K)$ memory).
+Axial global layers ($\mathrm{L}_3, \mathrm{L}_5$) factorize multi-line context into full-window temporal self-attention $\cO(KT^2)$ followed by same-beat cross-line attention $\cO(TK^2)$.
+
+In the \texttt{fp32} output head, pooling active lines via $h_{\mathrm{pool}}(\tau) = \tfrac{1}{2}(\mathrm{mean}_k h_{k,\tau} + \max_k h_{k,\tau})$ predicts the total stage rate $\Delta\Lambda_{\mathrm{stage}}(\tau)$ and distributes it across lines via softmax routing weights $p(k \mid \tau)$:
+\begin{equation}
+  \Delta\Lambda_{k,\tau} = \Delta\Lambda_{\mathrm{stage}}(\tau) \cdot p(k \mid \tau), \quad \sum_{k=1}^{K} p(k \mid \tau) = 1.
+\end{equation}
+Because total stage density is conserved across arbitrary $K$, inserting this factorization into the Poisson NLL introduces no extra classification loss.
+An auxiliary 4-class chord head attached to $h_{\mathrm{pool}}$ predicts stage concurrency buckets $\{0, 1, 2, \ge 3\}$ on fully masked slices without shifting the Poisson optimum.
+Cell marks factorize hierarchically as $p(s, c, x \mid h) = p(s \mid h)\,p(c \mid s, h)\,p(x \mid s, c, h)$ using a shared spatial basis plus zero-initialized per-channel residual convolutions.
+
+\subsection{Breaking Cross-Modal Symmetry with Audio-ALiBi}
+\label{sec:alibi}
+
+Standard sinusoidal seconds encodings left all 24 cross-audio attention heads diffused uniformly across the window (mean lag $496.6$\,ms, Section~\ref{sec:exp_rq1}).
+Replacing them with multiplicative cross-modal 1D-RoPE still failed ($486.1$\,ms lag, $0/24$ heads below $150$\,ms).
+The failure is geometric: beat-aligned chart queries $W_Q h_t$ and MERT audio keys $W_K a_u$ occupy distinct learned subspaces, so pure rotation provides no zero-lag local prior to break symmetry.
+
+We fix this directly by adding \textit{Multi-Scale Asymmetric Continuous Audio-ALiBi} before softmax in every cross-audio layer:
+\begin{equation}
+  b_h(t_q, t_k) = -\gamma_h^+ \max(0, t_k - t_q) - \gamma_h^- \max(0, t_q - t_k),
+\end{equation}
+where physical timestamps $t_q, t_k$ (in seconds) are derived from the beat grid and audio frame rate.
+Directional slopes $\gamma_h^\pm = \mathrm{softplus}(\theta_h^\pm)$ are initialized to half-lives $[50\,\text{ms}, 150\,\text{ms}, 400\,\text{ms}, \text{global}]$ across the four heads.
+This schedule forms a multi-scale temporal hierarchy from sharp transient onsets to phrase-level structure.
+Fused into RDNA3 Triton FlashAttention kernels alongside native \texttt{unfold}/\texttt{einsum} replacements for five small \texttt{Conv1d} layers, Audio-ALiBi adds $0.2\%$ step latency while removing $0.52\text{M}$ dead alignment parameters (systems timings in Appendix~\ref{app:data_systems}).
+
+\subsection{Unbiased Sparse Poisson Training, \texorpdfstring{$\Z_2$}{Z2} Symmetry, and Consistency}
+\label{sec:training}
+
+\paragraph{Condition-Measure-Unbiased Sparse Poisson Loss.}
+When outputs are masked outside the occluded valid domain $\OmegaOcc$, applying a $1/r$ Horvitz--Thompson weight solely to the event term shifts the stationary point to $\hat{\lambda}^* = \frac{1}{r}\lambda^*$, forcing the head to oscillate by $1.05\times$--$6.67\times$ across cosine masking ratios.
+Normalizing by random event count $N$ instead biases gradients toward sparse windows.
+We pair the event and integral terms 1:1 on $\OmegaOcc$ and divide the entire objective by a target-independent conditional measure $D_{\mathrm{cond}}(\OmegaOcc)$:
+\begin{equation}
+  \cL_{\mathrm{Poisson}} = \frac{1}{D_{\mathrm{cond}}} \Bigl(\!\sum_{(k,t)\in\OmegaOcc}\!\Delta\Lambda_{k,t} - \sum_{e\in\OmegaOcc} \log \hat{\lambda}(e)\!\Bigr),
+\end{equation}
+where $D_{\mathrm{cond}}$ scales strictly with target difficulty and valid occluded duration (floor $0.25$).
+Since $\sum_{x,s,c} p(x,s,c\mid h) \equiv 1$, the 6-D integral collapses exactly to a 3-D token sum ($1280\times$ smaller), and the spatial/channel heads run only on supervised active tokens.
+
+\paragraph{Exact Half-Open Floor $\Z_2$ Reflection and Jensen-Collapse Recovery.}
+Reflecting a Phigros stage horizontally maps $(x_{\mathrm{move}}, y_{\mathrm{move}}, \theta, x_{\mathrm{local}}, s) \mapsto$ $(-x_{\mathrm{move}}, +y_{\mathrm{move}}, -\theta, -x_{\mathrm{local}}, s)$.
+Under half-open floor binning $i = \lfloor(x + W/2)/\Delta x\rfloor$ ($X=128$), however, Phigros's canonical 8-lane anchor rails $x \in \{0,$ $\pm W/8,$ $\pm W/4,$ $\pm 3W/8\}$ land on exact integer bin boundaries.
+In particular, the center rail $x=0$ maps to bin~$64$ and carries roughly $12\%$ of all notes (a $28\times$ density spike).
+Naive inversion $127 - i$ shifts bin~$64$ to bin~$63$, breaking symmetry; naive $\mathrm{clamp}(128 - i)$ shifts every interior bin instead.
+We apply exact piecewise octant reflection ($p=0.50$):
+\begin{equation}
+  \pi_{\Z_2}(i) = \begin{cases}
+    X - i, & i > 0,\; i \equiv 0\;(\mathrm{mod}\,X/8), \\
+    X - 1 - i, & \text{otherwise.}
+  \end{cases}
+\end{equation}
+
+Second, because $\exp(z)$ is strictly convex, training-time dropout and heavy audio corruption inflate the expected Poisson integral $\E[\exp(z+\varepsilon)] = \exp(z + \tfrac{1}{2}\sigma_\varepsilon^2) > \exp(z)$ by Jensen's inequality, pushing blind predicted rates $18\%$ below ground truth.
+Setting trunk dropout to zero with light track/audio regularization restores blind rate calibration from $0.817$ to $0.918$.
+To curb blind overconfidence without blurring partial infilling, we linearly ramp spatial target smoothing from $\sigma=0.40$ to $0.55$ only above $85\%$ masking, paired with a small uniform spatial floor ($\epsilon_x=0.045$).
+Onset-only channel smoothing ($\epsilon_c=0.05$) further regularizes note types while keeping \texttt{HoldEnd} predictions sharp.
+
+\paragraph{Four-Way Consistency and Asymmetric L2-SP.}
+Models trained solely on clean ground-truth masks suffer sharp exposure bias when conditioning on their own imperfect earlier unmasking steps.
+We split each training micro-batch across four regimes.
+First, $72\%$ of windows use clean Hold-closed mixed masking ($35\%$ structured blind, prefix, or span masks; $65\%$ random cell masks with $53\%$ full-blind probability and $80\%$ stage-slice synchronization).
+Second, $14\%$ run orphan-free two-step self-generated rollouts: a no-grad blind pass reveals a stratified $[0.15, 0.70]$ subset of the four onset channels, and step~2 is supervised with exact ground-truth NLL.
+Third, $9\%$ use Diffusion-Forcing~\cite{chen2024diffusionforcing} noisy causal prefixes of $1$--$2$ beats to match overlapped sliding-window inference, while the remaining $5\%$ perturb visible context counts.
+Causal weight-swap probes showed that $92\%$ of late-stage blind overfitting concentrates in upper axial layers ($\mathrm{L}_3$--$\mathrm{L}_5$) and the masking-state projection.
+We apply decoupled asymmetric L2-SP anchoring~\cite{li2018l2sp} ($\lambda_{\mathrm{base}}=0.05$, $\lambda_{\mathrm{high}}=4.0$, upper LR scale $0.35$) alongside \texttt{fp32} GPU EMA ($\beta=0.999$) and separate infilling and blind snapshots.
+This locks out upper-layer overfitting while letting lower representations adapt freely.
+
+\subsection{Hold-Safe Unmasking and Hard-Core Repulsive Decoding}
+\label{sec:decoding}
+
+During full-song inference, a vectorized playability pass computes the entire song's active $(K, T_{\mathrm{full}})$ mask in $0.06$--$4.9$\,s ($650\times$ faster than step-wise simulation) and zeros out dead-line intensities at every unmasking step, removing $99.5\%$ of decorative-line hallucinations ($185 \to 0\text{--}1$ across three full songs).
+
+Sampling proceeds in 8 cosine-scheduled stratified steps at stage-slice granularity.
+Active slices ($\mu \ge 0.05$) commit highest-confidence anchors first.
+To prevent orphan \texttt{HoldEnd} tokens from corrupting later contexts, each unmasking step samples only the four onset channels (temperature $0.35$, rate scale $1.05$); whenever a Hold starts, its downstream end bin is resolved along the same fiber and placed in a deferred queue, written into the visible state only when that destination slice unmasks.
+
+Finally, committed intensities are decoded into discrete notes via physics-repulsive thinning grounded in a 569-chart playability audit (which found median active-slice Fano factor $0.181$ vs.\ Poisson $1.0$, and $99.74\%$ of same-line \texttt{Tap--Tap} pairs separated by $\ge 180$ RPE pixels alongside $8.31\%$ exact-coordinate cross-channel stacks):
+\begin{enumerate}
+  \item \textbf{Unbiased Sub-Poisson Counts:} Each slice draws $N = \lfloor\mu\rfloor + \mathrm{Bern}(\{\mu\})$, matching low human variance while placing no hard ceiling on multi-finger chords.
+  \item \textbf{Discrete Chord Copula:} Whenever the auxiliary chord head predicts $P(N\ge 2) \ge 0.40$ and stage expectation exceeds $0.35$, total stage concurrency blends toward the conditional chord expectation ($\alpha = 0.70$, capped at $4.0$).
+  \item \textbf{Sprite-Width Hard-Core Repulsion \& Coupled Holds:} Same-side onset placement enforces a refractory radius equal to the exact sprite width ($W_{\mathrm{sprite}} \approx 177.86$ RPE pixels) while exempting exact same-bin composite stacks (\texttt{Tap+Drag} and \texttt{Tap+Flick}). Each sampled Hold resolves its end along the same fiber within $4.0$ beats, capped before the next note.
+\end{enumerate}
+Decoded events snap to the $1/48$-beat format grid before passing redline legality validation (zero out-of-range lines, zero reversed or zero-length holds, zero duplicates, and zero coordinate clamping) into deterministic \texttt{RPEJSON}/\texttt{.pez} packages.

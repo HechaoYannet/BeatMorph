@@ -55,7 +55,6 @@ uv run pytest -m "not slow and not gpu and not e2e" -p no:cacheprovider
 
 - 实质偏离 `BasePlan.md` 或变更跨模块契约 → 先在 [`decisions/`](decisions/README.md) 立案 RFC 并更新总表。
 - 完成模块变更 → 同步更新 [`architecture/`](architecture/README.md) 对应章节与相关 [`plans/`](plans/README.md)。
-- 跨会话交接 → 按 [`../AGENTS.md`](../AGENTS.md) §6 整节重写 [`../README.md`](../README.md) 的「当前状态与下一步」。
 
 ## 5. 当前可参与方向
 

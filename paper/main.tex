@@ -1,0 +1,82 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.72in]{geometry}
+\usepackage{times}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{colortbl}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xurl}
+\usepackage[hidelinks,colorlinks=true,citecolor=blue!55!black,linkcolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+
+\setlength{\columnsep}{0.24in}
+\emergencystretch=1.5em
+\raggedbottom
+\captionsetup[table]{skip=4pt}
+\captionsetup[figure]{skip=5pt}
+\setlist[itemize]{leftmargin=1.3em,itemsep=2pt,topsep=3pt}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=2pt,topsep=3pt}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\cL}{\mathcal{L}}
+\newcommand{\cO}{\mathcal{O}}
+\newcommand{\OmegaOcc}{\Omega_{\mathrm{occ}}}
+\newcommand{\bmName}{\textsc{BeatMorph}}
+\newcommand{\linerName}{\textsc{BeatMorph-Liner}}
+\newcommand{\evalName}{\textsc{LinerEval v3.3}}
+
+\title{\textbf{\bmName{}: Multi-Line Point-Process Chart Generation\\and Decoupled Stage Choreography for Dynamic Rhythm Games}}
+
+\author{
+  BeatMorph Research Team\\[4pt]
+  \footnotesize Code: \url{https://github.com/HechaoYannet/BeatMorph}\\
+  \footnotesize Weights: \url{https://modelscope.cn/models/UnSultan/BeatMorph}\\
+  \footnotesize Online Demo: \url{https://modelscope.cn/studios/UnSultan/BeatMorph}
+}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Most automatic rhythm-game chart generators assume a handful of fixed, static lanes.
+Dynamic-stage games such as \textit{Phigros} break that assumption entirely.
+Notes arrive along dozens of moving, rotating judge lines at continuous horizontal coordinates and from either side of a line, while dedicated decorative lines carry camera-driven visual choreography.
+We present \bmName{}, an open-source system that generates playable Phigros charts and synchronized stage choreography directly from raw audio and minimal user controls.
+
+We model multi-line note placement in each judge line's native local frame as a beat-aligned marked Poisson point process, trained on 5,800 curated community charts (536,295 windows).
+Diagnosing why scaling data tenfold stalled blind generation exposed three concrete failures: uniform diffusion across cross-modal audio heads, rate suppression from Jensen's inequality under training noise, and symmetry breaking under half-open spatial binning.
+We resolve these with continuous multi-scale temporal attention bias (Audio-ALiBi), exact octant reflection, rollout-consistent sparse Poisson training, and sub-Poisson hard-core repulsive decoding.
+Together, they lower the 512-window blind NLL ratio from $0.476$ to $0.447$, reduce fast-head audio attention lag from $496.6$\,ms to $64.6$\,ms, cut rollout exposure bias by $40\%$, and produce $100\%$ legally valid exports with zero orphan holds.
+
+To synthesize stage visuals without re-decoding notes, our decoupled choreography module pairs a 5.02M musical-sparse-attention skeleton network with isolated Classic and peripheral Extended visual tracks, offering bit-exact Classic fallback in $0.60$\,s on CPU.
+For open-ended editing, a 7-state visual agent is adapted via an 8\,GB quantized RLVR pipeline that lifts local 2B task completion from $16.7\%$ to $83.3\%$ with no coding regression.
+We evaluate choreography in a compiler-invariant 20\,Hz physical field (\evalName{}, $0.865$ charter-disjoint ROC-AUC; $82.8$ mean across five blind test songs vs.\ $77.3$ for human charts) and verify playback in an embedded Rust \texttt{prpr} preview renderer ($7.53$\,ms/frame).
+All code, model weights, and an interactive online Studio are publicly released.
+\end{abstract}
+
+\input{sections/01_introduction}
+\input{sections/02_related_work}
+\input{sections/03_problem_and_data}
+\input{sections/04_note_generation}
+\input{sections/05_choreography_and_preview}
+\input{sections/06_experiments}
+\input{sections/07_limitations_conclusion}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+\input{sections/08_appendix}
+
+\end{document}

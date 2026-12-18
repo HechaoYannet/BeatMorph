@@ -1,0 +1,34 @@
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Rhythm-Game Chart Generation.}
+Existing chart generators fall into two families, both restricted to static fixed-lane games.
+Two-stage pipelines separate step placement from lane selection.
+\textit{Dance Dance Convolution} (DDC)~\cite{donahue2017ddc} trains a CNN to predict frame-level onsets ($\pm 20$\,ms) and an LSTM to assign DDR arrows using per-difficulty thresholds.
+Later systems refine this split with fuzzy Gaussian BCE and beat guides (\textit{Gen{\'e}Live!}~\cite{takada2023genelive}), sliding-window pattern objectives (\textit{TaikoNation}~\cite{halina2021taikonation}), ConvLSTMs (\textit{DDCL}~\cite{omalley2025ddcl}), symbolic beat snapping (\textit{TCP}~\cite{hanzen2025tcp}), and hierarchical beat-to-phrase Transformers with position-weighted BCE (\textit{ITGPT}~\cite{omalley2026itgpt}).
+To avoid severe binary class imbalance, \textit{GOCT}~\cite{yi2023goct} recasts osu!mania 4K charting as conditional sequence generation on a $1/48$-beat grid, raising 8th-note micro-F1 from $70.0\%$ (unaligned) to $87.9\%$ (aligned).
+\textit{audio2chart}~\cite{tripodi2025audio2chart} and \textit{STRUM}~\cite{opria2026strum} extend sequence and multi-stage pipelines to Guitar Hero and multi-instrument tracks.
+In \textit{STRUM}, only $89.0\%$ of human drum chart notes fall within $\pm 100$\,ms of audio onset peaks; rhythm charting is creative interpretation rather than strict transcription.
+None of these systems address dynamic stages with variable-$K$ animated judge lines, continuous local coordinates, dual hit sides, or coupled visual choreography.
+
+\paragraph{Neural Point Processes and Sparse Count Modeling.}
+Point-process likelihoods offer a direct alternative to dense classification over sparse domains.
+Hawkes processes~\cite{hawkes1971spectra} and Ogata's thinning algorithm~\cite{ogata1981thinning} establish continuous-domain likelihoods and exact rejection sampling, with early audio adoption in Poisson polyphonic transcription~\cite{peeling2007poissonmusic}.
+Neural extensions include RMTPP~\cite{du2016rmtpp}, Neural Hawkes~\cite{mei2017neuralhawkes}, cumulative-intensity networks~\cite{omi2019fullyneural}, and Neural Spatio-Temporal Point Processes~\cite{chen2021nstpp,shchur2021review}.
+In spatial crowd counting where $>95\%$ of cells are empty, EBC-ZIP~\cite{ma2025ebczip} shows that MSE/MAE regression biases estimates toward zero and weakens gradients, motivating Poisson-family likelihoods.
+Keypoint focal losses~\cite{lin2017focal,law2018cornernet,zhou2019centernet} target unnormalized Gaussian heatmaps that violate integral count conservation ($\int \lambda\,\mathrm{d}V = \E[N]$).
+Dynamic-stage charting is roughly four orders of magnitude sparser ($\sim 10^{-6}$ cell occupancy) yet exhibits strong sub-Poisson refractoriness (median Fano factor $0.181$) alongside exact-coordinate cross-channel stacks.
+We keep an exact, unbiased sparse Poisson NLL for training (where $\lambda \equiv 0$ incurs infinite loss) and handle refractoriness and chord correlation cleanly inside the decoder.
+
+\paragraph{Masked Generative Models and Cross-Modal Alignment.}
+Iterative masked completion~\cite{ghazvininejad2019maskpredict,chang2022maskgit} and absorbing-state discrete diffusion~\cite{austin2021d3pm,shi2024mdlm} enable bidirectional context and fast parallel decoding under an equivalent masked objective~\cite{whymaskdiffusion2025}.
+Still, independent marginal unmasking lacks joint-distribution guarantees and suffers from train-inference mismatch~\cite{whymaskdiffusion2025}, motivating noisy-prefix training such as Diffusion Forcing~\cite{chen2024diffusionforcing}.
+Modern Transformer stabilizers including Peri-LN~\cite{kim2025periln}, AdaLN-Zero~\cite{peebles2023dit}, QK-Norm~\cite{dehghani2023vit22b}, 1D-RoPE~\cite{su2021roformer}, and ALiBi~\cite{press2022alibi} control scale and extrapolation, while L2-SP~\cite{li2018l2sp} and WiSE-FT~\cite{wortsman2022wiseft} limit fine-tuning drift.
+We show empirically that neither sinusoidal seconds encodings nor multiplicative rotary embeddings align beat-indexed chart queries with 75\,Hz MERT~\cite{li2024mert} keys.
+Introducing multi-scale continuous temporal bias (Audio-ALiBi), combined with rollout/prefix consistency, exact octant $\Z_2$ symmetry, and asymmetric upper-layer L2-SP, resolves both alignment and blind-generation drift.
+
+\paragraph{Metric Validity and Consumer-GPU Quantized RLVR.}
+Recent music and chart evaluation studies~\cite{lin2026chartgeneval,musicevalsurvey2025} show how easily generative metrics mislead: \textit{ChartGenEval}~\cite{lin2026chartgeneval} demonstrates that common-pattern rewriting drops language-model perplexity by $37\%$ while loop collapse inflates self-similarity by $62\%$.
+Following its corruption-validation protocol, we evaluate notes in the raw seconds domain and score choreography in a compiler-invariant 20\,Hz physical field (\evalName{}).
+Finally, to adapt a local 2B multimodal editor within 8\,GB VRAM without train-serve quantization skew, our pipeline trains directly over frozen \texttt{Q8\_0} GGUF weights.
+It combines rank-stabilized LoRA~\cite{hu2022lora,kalajdzievski2023rslora}, asymmetric LoRA+~\cite{hayou2024loraplus}, Cut Cross-Entropy~\cite{wijmans2025cce}, and Dynamic Fine-Tuning~\cite{wu2025dft} with critic-free RLVR via Dr.GRPO/GSPO~\cite{liu2025drgrpo,zheng2025gspo} and multi-turn GiGPO~\cite{feng2025gigpo}.

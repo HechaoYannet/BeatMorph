@@ -1,0 +1,22 @@
+\section{Limitations, Open Release, and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Limitations.}
+Four boundaries limit what our current experiments establish.
+First, we have not yet conducted a multi-participant blind human playtest study following the MIREX three-stage protocol; our comparative results rely on held-out NLL decomposition, seconds-domain F1, charter-disjoint automated \evalName{}, and developer playtesting in \texttt{prpr}.
+Second, generative end-to-end sample sizes remain modest.
+Full-song \texttt{.pez} audits cover three tracks, blind choreography exports span five songs (paired with frozen 3K Stage-1 weights rather than re-exported with our final blind model), and quantized RLVR evaluation uses six held-out FSM tasks and a 40-problem HumanEval slice, with commercial audio-API transports tested only under mock harnesses.
+Third, our Stage-1 point-process backbone conditions on provided or synthesized work-line skeletons rather than jointly diffusing notes and arbitrary judge-line topologies in one model, and \evalName{} does not yet model custom textures, text events, or post-processing shaders.
+Fourth, native preview latency was measured on a single 30-frame chart on one Windows laptop GPU, and the visual editing agent isolates compilation in a CPU subprocess rather than an OS-level container.
+
+\paragraph{Open-Source Artifacts, Data Compliance, and Licensing.}
+To support reproducibility and community experimentation, we release all training, inference, choreography, and evaluation code at \url{https://github.com/HechaoYannet/BeatMorph}, pretrained weights at \url{https://modelscope.cn/models/UnSultan/BeatMorph}, and an interactive online Studio at \url{https://modelscope.cn/studios/UnSultan/BeatMorph}.
+Because community archives bundle copyrighted user-uploaded audio, raw audio files, community charts, and intermediate caches remain excluded from version control, generated outputs never redistribute input audio, and all curation scripts log full provenance.
+The core \texttt{beatmorph/} and \linerName{} packages are independent implementations released under \texttt{Apache-2.0}, while \texttt{plugins/phira-preview/} embeds upstream Rust \texttt{prpr} and is strictly isolated under \texttt{GPL-3.0-only}.
+
+\paragraph{Conclusion.}
+We presented \bmName{}, an end-to-end system for generating playable charts and synchronized multi-track stage choreography for dynamic-stage rhythm games directly from raw audio.
+Treating multi-line Phigros charting as a local-frame marked Poisson point process and diagnosing why blind generation stalled uncovered concrete geometric and statistical bottlenecks: cross-modal attention collapse, half-open floor reflection asymmetry, Poisson Jensen rate suppression, and rollout exposure bias.
+Solving these with continuous multi-scale Audio-ALiBi, exact octant $\Z_2$ symmetry, four-way consistency training, and hard-core repulsive sub-Poisson decoding lowers blind NLL ratio to $0.44745$ while exporting $100\%$ legally valid charts with zero orphan holds.
+Decoupling stage choreography behind frozen notes yields bit-exact Classic fallback in $0.60$\,s on CPU, reliable 8\,GB quantized RLVR tool-use agents, compiler-invariant evaluation (\evalName{}), and real-time Rust \texttt{prpr} preview.
+Next steps include wiring our final Stage-1 weights into the unified choreography CLI, scaling full-song evaluation across the complete 200-song test split, and running blind community playtests.

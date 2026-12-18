@@ -86,9 +86,9 @@ BeatMorph/
 6. **大文件**：写代码前确认产物落入 `.gitignore` 规则（权重/音频/缓存/输出）。
 7. **门禁先行**：新增训练目标或损失函数时，先跑通 **G1/G3/G4** 门禁，再谈扩数据，并盯住 `val/ratio`、`val/blind_ratio` 与 `val/nll_shuffled_delta`。
 
-## 6. 当前状态指针（2026-12-18）
+## 6. 当前状态（`v1.0.0-rc.1` 正式版预发布，2026-12-18）
 
-> 为避免多处进度流水账互相矛盾，**实时交接状态统一维护在 [README.md](README.md#当前状态与下一步跨-session-交接件)**，此处只保留架构里程碑快照：
+> 项目已进入**正式版预发布（Release Candidate）**阶段；原 README 跨 session 交接件已归档至 [docs/HANDOFF_ARCHIVE.md](docs/HANDOFF_ARCHIVE.md)，当前系统架构统一由 [docs/architecture/](docs/architecture/README.md) 维护：
 
 - **音符生成主干（`beatmorph/`）**：已落地 `RFC-0029` – `RFC-0057 v3` 全套管线（`5.8K-v2` 双卷 `v3` 缓存、`6L-256d / 18.47M`、ROCm Triton 热路径、$\mathbb{Z}_2$ 镜像、四路一致性训练、Tier 0 无孤儿物理排斥解码与 `.pez` 导出）；`C6-v3` 512 窗盲态 `val/blind_ratio = 0.44745` 已完成归档。
 - **判定线路径与谱面表演（`beatmorph-liner/`）**：研究已收尾并合入 `main`（Route B v3 双轨编排、AST 沙盒、人类母题 RAG、Omni 导演与秒级 NL 编辑、FSM 视觉编排 Agent、低显存 `Q8_0` GGUF LoRA/RLVR 微调与 `LinerEval v3.3` 双盲评测）。
@@ -98,8 +98,9 @@ BeatMorph/
 
 | 文档 | 用途 |
 |---|---|
-| [README.md](README.md) | 快速开始、总览与跨 session 交接件 |
+| [README.md](README.md) | 项目门户、预发布状态与快速开始 |
 | [docs/architecture/](docs/architecture/README.md) | **当前系统架构描述性文档簇** |
+| [docs/HANDOFF_ARCHIVE.md](docs/HANDOFF_ARCHIVE.md) | 研发期跨 session 交接件归档 |
 | [docs/BasePlan.md](docs/BasePlan.md) | 技术奠基（范式权威） |
 | [docs/CODE_STRUCTURE.md](docs/CODE_STRUCTURE.md) | 全仓代码结构详解 |
 | [beatmorph-liner/README.md](beatmorph-liner/README.md) | 判定线路径与谱面表演子包总览 |

@@ -1,0 +1,66 @@
+\section{Decoupled Choreography, Visual Agent, and Evaluation}
+\label{sec:liner_eval}
+
+Readable stage visuals matter as much as note timing in Phigros, yet coupling them tightly to note generation makes creative iteration slow and brittle.
+Our choreography module \linerName{} operates strictly as a read-only consumer of \texttt{beatmorph}'s contracts and Stage-1 generator, paired with a compiler-invariant physical-field evaluator and a native Rust preview engine.
+
+\subsection{Frozen-Note Dual-Track Choreography}
+\label{sec:route_b}
+
+A 200-chart corpus survey showed that $99.5\%$ of Phira charts use decorative lines, which make up $87.8\%$ of all judge lines (7,225 of 8,226; median 23 decor vs.\ 4 working lines).
+In a 1,001-chart analysis of high-rated human choreography, charters kept a single dominant working line active for a median $87.4\%$ of the song with $0.0\%$ close ray-crossing.
+Motion symmetry was also $22.9\times$ higher across distant MERT self-similarity audio twins ($|\Delta t|\ge 16$\,s, $p=1.80\times 10^{-14}$).
+
+Guided by these measurements, we split choreography into a playable work-line skeleton and a frozen-note visual layer.
+Both operate in physical seconds ($4.0$\,Hz macro / $20.0$\,Hz transient subframes) under RPE v140 with zero offset, beat-0 coverage, and acyclic parent hierarchies.
+An invisible 4-DOF camera rig drives three persistent work lines that maintain single-line dominance ($90$--$95\%$ of song duration) and switch only among four ray-crossing-free dual layouts (top-bottom, V-cradle, orthogonal L, dual sidewall) via invisible handoffs.
+A 5.02M-parameter Conformer-Transformer~\cite{gulati2020conformer} (6 layers, $d=256$, 8 heads) predicts continuous camera and work-line kinematics with \textit{musical sparse attention}.
+Each frame attends to a local $\pm 4$\,s window, 2\,s strided global anchors, and its top-4 MERT self-similarity twins.
+
+Once Stage~1 decodes playable notes onto these work lines, the notes are frozen permanently.
+Visual performance compiles through a dual-track intermediate representation (\texttt{ChoreoScene IR}) that physically separates two channels:
+\begin{itemize}
+  \item \textbf{Classic Channel ($\le 14$ lines):} Uses only untinted default judge-line sprites (\texttt{line.png}, unit scale, negative $z$-order) pooled across pivot rigs, rotating children, and free slots. Eight geometric and retrieved primitives (pivot ribbons, domino cascades, perspective frames, afterimage trails, shutters, kinetic sweeps, parametric curves, and retrieved human motifs) carry $100\%$ of the core visual show standalone.
+  \item \textbf{Peripheral Extended Channel ($\le 6$ lines):} Adds scale and color accents under three strict compiler rules. Accents activate only during post-climax rests or rising transitions, never during climax bursts. They enforce antiphonal temporal symmetry (left/right, up/down, counter-rotation, expand/contract, or call-and-response), and cap every pulse at $1.25$\,s and $\alpha \le 0.78$ inside the outer peripheral margin ($|x| \ge 418.5$\,px or $y \ge 243$\,px).
+\end{itemize}
+Disabling the extended channel skips its compiler branch completely.
+Classic fallback then compiles bit-exactly in \textbf{0.60\,s on CPU} without modifying playable notes or Classic lines.
+Parametric formulas execute inside a zero-\texttt{eval} AST whitelist sandbox (7 variables, 13 math functions), while motif retrieval draws from \textbf{868 clean \texttt{line.png} clips} mined from 326 high-rated non-test Phira charts (4--24 beats, 2--8 lines) indexed by MERT-1024 embeddings and structural tags.
+
+\subsection{Visual Editing Agent and \texorpdfstring{8\,GB}{8 GB} Quantized RLVR}
+\label{sec:agent_rlvr}
+
+High-level planning runs through a zero-dependency multimodal director supporting offline MERT+RAG, local \texttt{llama-server} GGUF, and commercial audio-API transports, paired with a bilingual natural-language patch editor covering 10 undoable edit operations.
+Only changes to work-line topology or section archetype trigger GPU re-decoding; every decorative, palette, or camera edit recompiles on CPU in under a second.
+
+To move beyond fixed edit templates, we build a framework-free \textbf{7-state visual FSM Agent} with 7 path-jailed tools that writes Python scripts against a guarded \texttt{StageCanvas} API.
+Each session cycles through inspection, script editing, invariant verification, and rendered visual review before committing or rolling back a patch.
+Compilation runs inside an isolated CPU subprocess (API keys stripped, 45\,s timeout) that enforces seven hard invariants: legality, frozen notes, RPE v140, beat-0 coverage, layer-1 discipline, acyclic inheritance, and lossless Classic fallback.
+Any violation triggers automatic rollback, and the agent can render up to six headless PNG preview frames for visual self-critique.
+
+Out-of-the-box local 2B multimodal models fail this multi-turn editing loop ($0$--$16.7\%$ task completion).
+We therefore build a consumer \textbf{8\,GB \texttt{Q8\_0} GGUF fine-tuning pipeline} that loads frozen quantized weights and the multimodal projector directly (\textbf{2.38\,GiB static VRAM}), eliminating train-serve quantization skew.
+All 142 linear projections across the 24 tri-hybrid layers receive \texttt{rsLoRA}~\cite{kalajdzievski2023rslora} adapters ($r=16$, 16.11M trainable parameters) trained with LoRA+~\cite{hayou2024loraplus} ($4\times$ learning-rate ratio) in two stages.
+Stage~1 applies active-token chunked 128k-vocabulary~\cite{wijmans2025cce} Dynamic Fine-Tuning~\cite{wu2025dft} on a leak-free four-pillar corpus (Python code and patch repair, real-audio director plans, multi-turn FSM trajectories, and OCR/shape replay).
+Stage~2 applies critic-free RLVR via sequence-level GSPO/Dr.GRPO~\cite{zheng2025gspo,liu2025drgrpo} (single-turn code and director tasks) and hierarchical multi-turn GiGPO~\cite{feng2025gigpo} (live FSM rollouts), obtaining reference log-probabilities at zero memory overhead by temporarily disabling LoRA adapters under unbiased $k_3$ KL regularization.
+To prevent reward hacking, a \textbf{dual-blind reward firewall} restricts RLVR rewards strictly to syntax, execution, schema validity, hard invariants, and edit-process checks; the reward module never imports our choreography evaluator.
+Trained adapters export directly to 32.23\,MB \texttt{f16} \texttt{.gguf} files loaded live by \texttt{llama-server}.
+
+\subsection{Compiler-Invariant Evaluation and Native Preview}
+\label{sec:eval_preview}
+
+Community Phigros editors routinely bake smooth easings into dense linear micro-segments ($63.9\%$ of Top-46 Ranked JSON events are linear).
+Any metric computed directly on JSON keyframes drifts across compilers and invites Goodhart gaming: a heuristic generator that scored $84.46$ on our earlier metric was rated $9/100$ in playtesting due to severe clutter and inverted readability.
+
+\evalName{} eliminates compiler sensitivity by rendering any chart into a unified \textbf{20\,Hz world-space physical field} (\texttt{ST-JEField}) capturing exact Liang-Barsky viewport-clipped finite judge lines (default half-length $4050$\,px), normal and angular kinematics, and note-approach ray-crossing.
+The composite score combines three decoupled components (exact weights in Appendix~\ref{app:liner_eval}):
+\begin{equation}
+  S_{\mathrm{liner}} = \mathrm{clip}(100\,G_{\mathrm{feas}}\,G_{\mathrm{pillars}}\,B_{\min} + \Delta_{\mathrm{ext}},\,0,\,100).
+\end{equation}
+First, $G_{\mathrm{feas}} \in [0.02, 1.0]$ is a zero-bonus multiplicative feasibility gate penalizing legality violations, extreme scroll speeds, excessive ceiling/side inversions, missing beat-0 parent tracks, and sight-readability hazards (close ray-crossing, $\ge 3$ simultaneous bars, and scissor intersections).
+Second, $G_{\mathrm{pillars}}$ fuses four orthogonal pillars through a weakest-pillar bottleneck $B_{\min}$: audio-flux/twin synchronization ($s_{\mathrm{sync}}$), macro-excursion kinematics ($s_{\mathrm{kin}}$), clutter-bounded stage craft ($s_{\mathrm{stage}}$), and human-manifold likelihood ($s_{\mathrm{man}}$).
+The manifold term evaluates a 4-center Diag-PPCA-GMM fitted on 463 charter-disjoint high-rated Phira charts (31 features, 10 PCA components explaining $72.4\%$ variance plus an isotropic orthogonal residual).
+Third, $\Delta_{\mathrm{ext}} \in [0.0, +3.0]$ awards a non-penalizing craft bonus strictly for brief, peripheral, antiphonal extended accents; pure Classic charts receive $0.0$ with zero penalty.
+
+To remove browser-Canvas approximation error during authoring and inspection, our \texttt{phira-preview} plugin (isolated under \texttt{GPL-3.0-only}) links Phira's actual Rust \texttt{prpr} engine via a 248-line minimal patch adding preview mode, source note indices, and thread-local hit-testing boxes.
+Served over a token-authenticated loopback socket with read-only staging and a hardened ZIP reader, it supports audio-synchronized playback, click-to-RPEJSON inspection, and annotated PNG capture at \textbf{7.53\,ms/frame} ($960\times 540$ JPEG) using Windows dGPU exports and a fused bottom-up RGBA-to-RGB JPEG hot path.

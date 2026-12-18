@@ -1,0 +1,63 @@
+\section{Chart Representation and Corpus Construction}
+\label{sec:problem_data}
+
+We represent dynamic-stage Phigros charts as a multi-line marked point process in judge-line local coordinates, anchor audio timing through derived physical contracts, and curate 5,800 clean community charts with shadow-note consolidation.
+
+\subsection{Local-Frame Multi-Line Marked Point Process}
+\label{sec:formulation}
+
+A Phigros chart $\mathcal{C} = (\{\ell_k\}_{k=1}^K, \{e_n\}_{n=1}^N, \mathcal{B})$ specifies a piecewise-constant tempo map $\mathcal{B}$, a variable number $K \ge 1$ of animated judge lines, and $N$ playable notes.
+Each judge line $\ell_k$ evolves along five continuous kinematic tracks: world horizontal position $x_k(\tau)$, vertical position $y_k(\tau)$, rotation $\theta_k(\tau)$, opacity $\alpha_k(\tau)$, and note scroll speed $v_k(\tau)$, optionally inherited through an acyclic rigid-body parent chain.
+A separate extended layer controls visual scale and color.
+
+Representing notes in screen coordinates $(t, x, y)$ makes targets drift whenever a judge line rotates and erases which side of the line a note approaches from.
+We instead express every note directly in its host judge line's native local frame:
+\begin{equation}
+  e_n = \bigl(k_n,\, \tau_n,\, x_n,\, s_n,\, c_n\bigr).
+\end{equation}
+Here $k_n \in \{1,\dots,K\}$ indexes the host line, and $\tau_n$ is the beat-aligned hit time quantized to $\Delta\tau = 1/48$ beat (covering $1/4$--$1/32$ subdivisions and triplets).
+The local horizontal coordinate $x_n \in [-W/2, W/2)$ spans the RPE stage width $W = 1350.0$ across $X = 128$ half-open bins of width $\Delta x = W/128 = 10.546875$; out-of-range coordinates are never clamped.
+The binary mark $s_n \in \{\mathrm{front},\mathrm{back}\}$ ($S=2$) records the approach side, and $c_n \in \{\mathrm{Tap}, \mathrm{Drag}, \mathrm{Hold}, \mathrm{HoldEnd}, \mathrm{Flick}\}$ ($C=5$) identifies the note channel, with each Hold note emitting a paired start and end event along the same $(k, i_x, s)$ fiber.
+
+All conversions between physical seconds $t$ and beat coordinate $\tau$ pass through a single piecewise Jacobian $J(\tau) = \mathrm{d}t/\mathrm{d}\tau = 60 / \mathrm{BPM}(\tau)$ derived from $\mathcal{B}$, while serialized chart timestamps remain in seconds.
+Each cell $j = (k, t, x, s, c)$ therefore carries spatio-temporal measure
+\begin{equation}
+  \Delta V_j = J(\tau_t) \cdot \Delta\tau \cdot \Delta x,
+\end{equation}
+and the full chart defines a non-negative intensity field $\lambda_k(\tau, x, s, c) \ge 0$ of shape $(B, K, T, X, S, C)$ governing an inhomogeneous marked Poisson point process.
+In real charts, note allocation across lines is heavily skewed: the single busiest line carries a median $73\%$ of all notes.
+Summing Poisson log-likelihoods across all $K$ lines lets lines compete through their intensities without adding a separate classification loss or assuming uniform allocation.
+
+\subsection{Audio Frontend and Derived-Constant Contracts}
+\label{sec:stage0}
+
+Rather than depending on external beat trackers or manual structure labels, Stage~0 encodes raw audio using a frozen \texttt{MERT-v1-330M} model~\cite{li2024mert} (layer~12, 1024-d embeddings from 24\,kHz mono audio, averaged over 5.0\,s windows with 1.0\,s overlap).
+
+An early engineering failure taught us to treat every physical unit as a derived invariant rather than a free hyperparameter.
+When our initial scaling runs showed zero learning progress, a postmortem traced the fault to three files hardcoding an audio frame rate of 25\,Hz while four mock unit tests asserted that same wrong number.
+The actual rate of \texttt{MERT-v1-330M} is fixed by its convolutional stride product:
+\begin{equation}
+  f_{\mathrm{audio}} = \frac{f_s}{\prod_l \text{stride}_l} = \frac{24{,}000}{5 \times 2^6} = 75.0\,\text{Hz}.
+\end{equation}
+Treating 75\,Hz frames as 25\,Hz stretched every song threefold and fed the model only the opening third of the audio.
+To make such silent mismatches impossible, \bmName{} derives all spatial, temporal, sprite-width ($W_{\mathrm{sprite}} \approx 177.86$ RPE units), and frame-rate constants from five root definitions policed by static AST checks.
+Every production training run must also clear three fail-closed \texttt{fp32} sanity gates before scaling: single-batch overfit (\texttt{G1}), closed-form constant-field baseline $\lambda \equiv N/|\Omega|$ (\texttt{G3}), and audio frame-rate parity (\texttt{G4}), alongside held-out permutation checks (details in Appendix~\ref{app:data_systems}).
+
+\subsection{Corpus Curation, Shadow-Note Rebinding, and Caching}
+\label{sec:data}
+
+Community rhythm-game archives are noisy.
+Across 8,797 feature-ready Phira RPE charts (from 9,811 API entries; 8,883 parsed and audio-paired), $27.7\%$ contain seven or more raw simultaneous onsets caused by decorative fake-note storyboards or multi-finger keyboard gimmicks.
+Worse, a 50-chart geometric audit of 77,168 playable notes showed that $64.2\%$ of retained judge lines are invisible register lines ($\alpha = 0$) superimposed on visible lines purely for editor convenience.
+
+We address this with a five-layer \texttt{prpr}-faithful cleaning pipeline and a leak-free curation funnel (full gate thresholds in Appendix~\ref{app:data_systems}).
+First, we retain only scorable real notes inside $1.15\times$ stage bounds with positive visibility and non-zero approach motion.
+Second, because $83.3\%$ of transparent-line notes lie within perpendicular distance $\le 25$ RPE pixels of a concurrent visible line, we project and rebind these shadow notes onto their nearest visible host (preserving world hit coordinates, adjusting side orientation when host angles oppose, and verifying Hold endpoints).
+Host rebinding shrinks mean working lines $2.9\times$, from $18.2$ down to $6.2$ (median $4$, max $38$ in the curated set), removing spurious line-index bias.
+Third, we distinguish true ambiguity from known silence: only $\pm 0.5$-beat neighborhoods of stripped invisible notes are right-censored from the integral domain, whereas deterministic off-stage or faded-out intervals remain active with target count zero so the Poisson integral explicitly teaches inactive lines to stay silent.
+Fourth, combining metadata blacklists, post-clean playability geometry, cohort-normalized Empirical-Bayes quality filtering, and 75\,Hz onset cross-correlation alignment yields \textbf{5,800 charts}: \textbf{5,400 Train} (5,277 unique audio hashes), \textbf{200 Val}, and \textbf{200 Test} (pinning benchmark song \texttt{15831} in Test), with zero song or audio overlap across splits.
+
+To remove CPU parsing overhead during training, all 4-beat windows ($T=192$ bins) are pre-materialized as portable \texttt{mmap} shards totaling \textbf{536,295 training} and \textbf{21,066 validation} windows (73.13\,GiB across two mounted volumes).
+Naive frame-wise \texttt{uint8} audio quantization introduced $8.88\%$ L2 noise into temporal frame differences because adjacent frames used independent scales.
+Quantizing per window and per feature channel along time instead compresses audio $3.88\times$ while cutting onset-difference error to $3.39\%$ and backward-gradient error to $0.43\%$ (cosine $0.999962$), with judge-line tracks preserved in lossless \texttt{fp32} to prevent rotation overflow (Appendix~\ref{app:data_systems}).
+During training, stratified uniform jitter dealing ($\tau_{c,j} = (j + U_{c,j})/M_c$) replaces round-robin ordering to keep epoch gradients stationary, paired with random line-slot permutation and epoch-indexed dynamic remasking.

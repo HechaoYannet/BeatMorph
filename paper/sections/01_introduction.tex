@@ -1,0 +1,61 @@
+\section{Introduction}
+\label{sec:intro}
+
+Rhythm-game chart generation asks a model to translate musical audio into timed, playable interactive sequences~\cite{donahue2017ddc,takada2023genelive,yi2023goct}.
+Prior research concentrates almost exclusively on fixed-lane games such as \textit{Dance Dance Revolution} (DDR), \textit{osu!mania} 4K, and \textit{Taiko}, where every event lands on a small, static set of columns.
+Modern mobile rhythm games operate on a far richer canvas.
+In \textit{Phigros} (and its community counterpart \textit{Phira}), notes fall onto a variable number $K$ of translating, rotating, and fading judge lines (median 25--30 per chart, and up to 770).
+Each note hits at a continuous horizontal coordinate on either the front or back side of its host line, while dozens of decorative lines execute synchronized camera choreography across the viewport.
+
+Building an end-to-end generator for dynamic stages exposes three failures that standard fixed-lane pipelines do not encounter.
+First, conventional chart representations break down.
+Expressing notes in screen coordinates $(t, x, y)$ creates non-stationary targets whenever a judge line rotates and discards approach-side semantics.
+Frame-level binary or MSE heatmaps collapse toward all-zero predictions when active cells occupy roughly $10^{-6}$ of the multi-line spatio-temporal grid~\cite{ma2025ebczip}.
+Autoregressive token sequences~\cite{yi2023goct,omalley2026itgpt} avoid class imbalance, yet they struggle with variable-$K$ multi-line chords and compound errors over long songs.
+
+Second, even with a continuous point-process representation, blind generation from scratch stalls in ways that masked infilling hides.
+In our initial scaling runs, expanding the training set tenfold (from 600 to 5,400 charts) steadily improved 50\% masked infilling, yet 100\% blind generation barely moved ($0.476 \to 0.468$ NLL ratio).
+Inspecting the network internals revealed why: every cross-audio attention head had diffused uniformly across the window (mean lag $496.6$\,ms), and replacing sinusoidal encodings with cross-modal rotary embeddings still failed to break query--key subspace symmetry.
+Two subtler mathematical distortions compounded this plateau.
+Standard training dropout inflated expected Poisson integrals via Jensen's inequality, pulling blind note counts $18\%$ below ground truth, while naive horizontal reflection misaligned Phigros's center anchor rail, which carries a $28\times$ density spike under half-open floor binning.
+
+Third, judge-line choreography resists both naive generation and naive evaluation.
+Automated trajectory generators frequently destroy sight-readability through overlapping lines and screen clutter.
+Worse, JSON-level metrics can be gamed: a heuristic generator that scored $84.5$ on our earlier metric proved nearly unplayable ($9/100$) in real playback.
+Coupling visual choreography tightly to note generation also makes iterative editing slow, since any aesthetic tweak would force GPU re-decoding of the playable chart.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
+  \caption{System overview of \bmName{}. A frozen 75\,Hz \texttt{MERT-v1-330M} encoder feeds two decoupled generative subsystems anchored by shared physical contracts. \textbf{Subsystem~1} models multi-line note placement in judge-line local frames via an 18.47M masked point-process Transformer and hard-core repulsive decoder. \textbf{Subsystem~2} generates 4-DOF work-line skeletons, freezes Stage-1 notes, and compiles isolated Classic and peripheral Extended visual tracks refined by a 7-state visual agent and 8\,GB quantized RLVR. Outputs pass legality verification into \texttt{RPEJSON}/\texttt{.pez}, compiler-invariant \evalName{}, and native Rust \texttt{prpr} preview.}
+  \label{fig:arch}
+\end{figure*}
+
+We present \textbf{\bmName{}}, an open-source system that resolves these three challenges through clean mathematical decoupling across note generation, stage choreography, evaluation, and native rendering (Figure~\ref{fig:arch}).
+Instead of relying on manual beat or structural annotations, \bmName{} builds on a frozen 75\,Hz \texttt{MERT-v1-330M} audio encoder~\cite{li2024mert} and enforces strict physical contracts shared across three unidirectional modules.
+
+For note generation (Sections~\ref{sec:problem_data}--\ref{sec:notegen}), we formulate multi-line charting in each judge line's native local frame as a beat-aligned ($1/48$-beat) marked Poisson point process over 5,800 curated Phira charts.
+Geometric shadow-note rebinding consolidates transparent overlay registers onto visible host lines, shrinking mean working lines from $18.2$ to $6.2$.
+Our 18.47M-parameter axial masked-completion model replaces sinusoidal cross-modal encoding with \textit{Multi-Scale Asymmetric Continuous Audio-ALiBi}, locking fast audio heads to $64.6$\,ms lag ($78.5\%$ attention mass within $\pm 100$\,ms).
+Training pairs a condition-measure-unbiased sparse Poisson objective with exact piecewise octant $\Z_2$ reflection, zero-dropout Jensen recovery, and four-way rollout/prefix consistency anchored by asymmetric upper-layer L2-SP.
+At inference, 8-step hold-safe stratified unmasking feeds a sub-Poisson hard-core repulsive Ogata decoder with discrete Chord Copula concurrency, eliminating sprite overlaps and orphan holds while guaranteeing zero legality violations.
+
+For stage choreography and verification (Section~\ref{sec:liner_eval}), our read-only choreography package \linerName{} separates structural work-line motion from stage visuals.
+A 5.02M Conformer-Transformer~\cite{gulati2020conformer} with musical sparse attention attends to distant MERT self-similarity twins to drive a 4-DOF camera rig and three persistent work lines.
+Once Stage~1 decodes playable notes, those notes are frozen permanently.
+Visual performance compiles through an intermediate representation that physically isolates pure-line Classic choreography ($\le 14$ lines, backed by an AST math sandbox and 868 human motifs) from peripheral Extended accents ($\le 6$ lines), guaranteeing bit-exact Classic fallback in $0.60$\,s on CPU.
+For free-form artistic editing, a 7-state visual editing agent writes verifiable Python scripts and inspects rendered preview frames; we adapt a local 2B multimodal model for this loop directly in \texttt{Q8\_0} GGUF weights on a single 8\,GB GPU via \texttt{rsLoRA}, Dynamic Fine-Tuning, and multi-turn GiGPO RLVR under a strict reward firewall.
+Finally, \evalName{} scores any chart in a compiler-invariant 20\,Hz world-space physical field, and an embedded Rust \texttt{prpr} preview plugin renders authentic gameplay frames at $7.53$\,ms/frame.
+
+Our experiments (Section~\ref{sec:experiments}) evaluate each claim through targeted research questions.
+On the 512-window held-out benchmark, \bmName{} lowers the blind NLL ratio to $0.44745$, cuts rollout exposure bias by $40\%$ at $85\%$ masking, and exports $100\%$ legally valid \texttt{.pez} charts across test and out-of-distribution songs.
+On choreography, \evalName{} separates 1,000 charter-disjoint real charts with $0.8654$ ROC-AUC, reduces the Goodhart-exploiting heuristic from $84.46$ to $1.40$, and places our Extended choreography at $82.82$ mean across five blind test songs (vs.\ $77.26$ for human charts).
+On a single 8\,GB GPU, quantized RLVR raises local 2B agent task completion from $16.7\%$ to $83.3\%$ while preserving $52.5\%$ HumanEval Pass@1 and restoring audio-conditioned director diversity from $1/8$ to $7/8$.
+
+Our main contributions are fourfold:
+\begin{itemize}
+  \item \textbf{Local-Frame Point-Process Formulation and Curated Corpus (Section~\ref{sec:problem_data}):} We cast dynamic-stage multi-line charting as a beat-aligned marked Poisson point process, curate a leak-free 5,800-chart corpus via shadow-note host rebinding, and enforce derived physical constants and sanity gates.
+  \item \textbf{Mechanistically Grounded Masked Field Generator and Physical Decoder (Section~\ref{sec:notegen}):} We diagnose and solve cross-modal attention collapse, exact octant $\Z_2$ symmetry, Poisson Jensen suppression, and rollout exposure bias, pairing 8-step hold-safe unmasking with sub-Poisson repulsive decoding and Chord Copula concurrency.
+  \item \textbf{Decoupled Dual-Track Choreography and Consumer-GPU Quantized RLVR (Section~\ref{sec:liner_eval}):} We freeze playable notes behind physically isolated Classic/Extended tracks with $0.60$\,s CPU fallback, and show that 8\,GB \texttt{Q8\_0} GGUF RLVR trains reliable multimodal tool-use agents without catastrophic forgetting.
+  \item \textbf{Compiler-Invariant Evaluation, Native Preview, and Open Release (Sections~\ref{sec:liner_eval}--\ref{sec:conclusion}):} We release \evalName{}, a native Rust \texttt{prpr} preview plugin, and all code,\footnote{\url{https://github.com/HechaoYannet/BeatMorph}} weights,\footnote{\url{https://modelscope.cn/models/UnSultan/BeatMorph}} and an online demo Studio.\footnote{\url{https://modelscope.cn/studios/UnSultan/BeatMorph}}
+\end{itemize}

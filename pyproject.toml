@@ -1,6 +1,6 @@
 [project]
 name = "beatmorph"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "BeatMorph — Phigros 谱面端到端自动生成系统（音频→MERT→多线强度场掩码补全→泊松 NLL→RPEJSON）"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
@@ -10,7 +10,7 @@ authors = [
 license = { text = "Apache-2.0" }
 keywords = ["rhythm-game", "phigros", "rpejson", "chart-generation", "MERT", "point-process", "music-ai"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 4 - Beta",  # 正式版预发布（Release Candidate, v1.0.0-rc.1）
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3.11",
     "Topic :: Multimedia :: Sound/Audio :: Analysis",

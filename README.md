@@ -6,31 +6,18 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
-[![Status: Alpha](https://img.shields.io/badge/status-alpha-blue.svg)]()
+[![Status: Release Candidate](https://img.shields.io/badge/status-v1.0.0--rc.1%20(pre--release)-brightgreen.svg)]()
 
 BeatMorph 从原始音频（WAV/MP3）+ 期望难度（+ 可选自然语言/曲绘编排提示或已有判定线模板）出发，端到端生成 100% 合法可玩的 **Phigros 谱面（RPEJSON / `.pez`）**。详见 **[当前架构文档簇（`docs/architecture/`）](docs/architecture/README.md)**。
 
-> 📌 **项目总览**：音符强度场主干已迭代至 **[RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) v3（`C6-v3`，`6L-256d / 18.47M`，`5.8K-v2` 双卷 v3 窗口缓存，盲态 `val/blind_ratio = 0.44745`）**；**判定线路径与谱面表演研究（[`beatmorph-liner/`](beatmorph-liner/README.md)）已成功收尾并合入 `main`**（Route B v3 双轨编排、FSM 视觉编排 Agent、低显存 `Q8_0` GGUF LoRA/RLVR 与 `LinerEval v3.3`）；本地原生 `prpr` 实时预览插件 [`plugins/phira-preview/`](plugins/phira-preview/README.md) 已就绪。
-
----
-
-## 当前状态与下一步（**跨 session 交接件**）
-
-> 本节读者是**下一个 session 的 agent**，不是历史记录。
-> **每次交接必须整节重写，不得追加**（规则见 [AGENTS.md](AGENTS.md) §6）。
-> 上次交接：**2026-12-18** ｜ 交接人：主会话（判定线路径与表演研究收尾合入 `main`，全仓文档同步与架构文档簇落盘）
-
-### 当前状态
-
-- **音符生成主干（`beatmorph/`，`main`）**：`6L-256d (18.47M)` + `5.8K-v2` 双卷 `v3` 缓存落地 [RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) v3（精确 Phigros $\mathbb{Z}_2$ 水平镜像、无偏条件测度泊松 NLL、盲态尖峰保真平滑、非对称 L2-SP 与四路一致性训练），默认生产配置 [phigros_masked_5800_rfc0057_v3_amd.yaml](configs/phigros_masked_5800_rfc0057_v3_amd.yaml)（`G1/G3/G4` 全绿）。当前最优权重 `C6v3_blind_3k`（512 窗 `val/blind_ratio = 0.44745`，全 6 曲 `unp = 0`）与 `C6v3_best_1k` 已归档 ModelScope `UnSultan/BeatMorph-Checkpoints` 并本地落盘 `runs/phigros_masked_5800_rfc0057_v3/20261217-214255/`；可玩 `.pez` 在 `tests/e2e-val/outputs/c6_v3_rfc0057_20261218/`。
-- **判定线路径与谱面表演（`beatmorph-liner/`，已合入 `main`）**：研究已成功收尾——交付 Route B v3 物理秒级双轨编排（`CameraRig + WorkLine_1..3`、`ChoreoScene IR` Classic/Extended 物理隔离与无损经典回退、AST 沙盒与人类母题 RAG）、多模态 Omni 导演与 CPU 秒级双语 NL 编辑、极简 7 状态 FSM 视觉编排 Agent（支持 `deepseek-flash` SSE 思考回传与 `--cover-image`）、本地 8 GB `Q8_0` GGUF LoRA/RLVR 微调管线，以及 `LinerEval v3.3` 双盲评测体系（纯 CPU 81 项单测全绿）。
-- **原生实时预览（`plugins/phira-preview/`）**：基于真实 Rust `prpr` 渲染器的 DSH 本地插件已入库，支持 `.pez` / RPEJSON 音频同步回放、点击拾取音符/判定线源码与带标注截图。
-- **文档现状**：[`docs/architecture/`](docs/architecture/README.md) 已建为当前纯描述性架构权威入口，全仓文档与链接已完成对齐。
-
-### 下一步
-
-1. **人工试玩与端到端联调**：试玩 `tests/e2e-val/outputs/c6_v3_rfc0057_20261218/` 的 `C6-v3` `.pez`（及用 `plugins/phira-preview` 预览），并将 `beatmorph-liner` 的 Stage 1 默认检查点与一键生成 CLI 对接至 `C6-v3` 权重。
-2. **下一轮迭代规划**：结合人工试玩反馈决定 OOD 键型分布对齐、进一步突破 `val/blind_ratio` 或打包统一的 `beatmorph-generate` 端到端命令行/服务入口（Plan 08）。
+> 🚀 **项目状态：正式版预发布（`v1.0.0-rc.1` / Release Candidate）**
+>
+> 全链路核心能力已研究收尾并集成至 `main`：
+> - **音符强度场生成（`beatmorph/`）**：落地 [RFC-0057](docs/decisions/RFC-0057-train-inference-consistency.md) v3（`C6-v3`，`6L-256d / 18.47M`，`5.8K-v2` 双卷 `v3` 窗口缓存，盲态 `val/blind_ratio = 0.44745`，`G1/G3/G4` 全绿，100% 红线 6 合法 `.pez` 导出）；
+> - **判定线路径与谱面表演（[`beatmorph-liner/`](beatmorph-liner/README.md)）**：Route B v3 物理秒级双轨编排（经典/扩展物理隔离与无损经典回退）、AST 沙盒与人类母题 RAG、多模态 Omni 导演与 CPU 秒级双语 NL 编辑、极简 7 状态 FSM 视觉编排 Agent、低显存 `Q8_0` GGUF LoRA/RLVR 微调与 `LinerEval v3.3` 双盲评测；
+> - **原生实时预览（[`plugins/phira-preview/`](plugins/phira-preview/README.md)）**：内嵌真实 Rust `prpr` 渲染器的 DSH 本地插件，支持 `.pez` / RPEJSON 音频同步回放、点击拾取源码定位与带标注截图。
+>
+> *研发期跨 session 交接件已归档至 [`docs/HANDOFF_ARCHIVE.md`](docs/HANDOFF_ARCHIVE.md)。*
 
 ---
 

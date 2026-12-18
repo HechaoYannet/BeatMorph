@@ -1,7 +1,7 @@
 [project]
 name = "beatmorph-liner"
-version = "0.1.0"
-description = "BeatMorph-Liner — Phigros 判定线条件生成、音符微振动与群对称表演合成引擎"
+version = "1.0.0rc1"
+description = "BeatMorph-Liner — Phigros 判定线路径编排、双轨舞台表演合成、FSM 视觉 Agent 与双盲评测引擎"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 authors = [

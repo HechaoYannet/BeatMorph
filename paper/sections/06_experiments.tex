@@ -1,0 +1,248 @@
+\section{Experiments}
+\label{sec:experiments}
+
+We organize our empirical evaluation around four research questions targeting each subsystem's core hypothesis.
+Existing chart generators~\cite{donahue2017ddc,yi2023goct,omalley2026itgpt} assume fixed discrete lanes and cannot take variable-$K$ judge-line kinematics or predict continuous local coordinates.
+We therefore benchmark against closed-form same-measure constant-field baselines, controlled multi-arm ablations across our modeling stages, heuristic and neural choreography baselines, cloud frontier tool-use agents, and held-out human charts.
+Training hardware, sanity-gate logs (\texttt{G1/G3/G4}, all passing), and low-level ROCm/Triton throughput benchmarks ($3.15\times$ step speedup on AMD Radeon Pro W7900D) appear in Appendix~\ref{app:data_systems}.
+
+\subsection{RQ1: Why Did Blind Generation Stall, and What Resolves It?}
+\label{sec:exp_rq1}
+
+We evaluate note generation on a fixed 512-window density-stratified validation split under unified cleaning (constant-field baselines $18.539$ for $50\%$ infilling and $19.123$ for $100\%$ blind).
+Table~\ref{tab:evolution} and Figure~\ref{fig:evolution_alibi} trace performance across our modeling progression.
+
+\begin{table*}[t]
+  \centering
+  \caption{Unified evaluation across 512 held-out validation windows. Ratios divide by the exact same-measure constant-field baseline ($\downarrow$ better). Rate Ratio measures predicted over ground-truth event counts (ideal $1.00$); Spatial CE and Gap report blind spatial cross-entropy and overconfidence ($\mathrm{CE}-H$, ideal $0$); Audio Lag reports mean (min) absolute cross-audio attention lag across all 24 heads.}
+  \label{tab:evolution}
+  \footnotesize
+  \setlength{\tabcolsep}{3.6pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lccccccccc@{}}
+    \toprule
+    \textbf{Model Stage} & \textbf{Params} & \textbf{50\% Infill $\downarrow$} & \textbf{100\% Blind $\downarrow$} & \textbf{Rate Ratio} & \textbf{Timing $\downarrow$} & \textbf{Chan CE $\downarrow$} & \textbf{Spatial CE (Gap) $\downarrow$} & \textbf{x@4 $\uparrow$} & \textbf{Audio Lag (ms) $\downarrow$} \\
+    \midrule
+    600-chart baseline & 18.93M & 0.38522 & 0.47624 & 0.815 & $-0.838$ & 0.978 & 4.307 ($+0.293$) & 16.1\% & --- \\
+    3K charts (60k steps) & 18.93M & 0.27199 & 0.46823 & 0.788 & $-0.858$ & 0.926 & 4.327 ($+0.332$) & 16.1\% & --- \\
+    3K charts (Epoch 12) & 18.93M & 0.26390 & 0.47602 & 0.827 & $-0.922$ & 0.911 & 4.498 ($+0.655$) & 16.2\% & 496.0 (477.4) \\
+    5.8K charts baseline & 18.93M & 0.28511 & 0.46813 & 0.816 & $-0.929$ & 0.899 & 4.447 ($+0.231$) & 16.9\% & 496.6 (474.5) \\
+    \midrule
+    + Audio-ALiBi (53k) & 18.47M & 0.26182 & 0.45808 & 0.931 & $\mathbf{-0.986}$ & 0.910 & 4.393 ($+0.289$) & 15.8\% & 279.7 (72.4) \\
+    + Audio-ALiBi (120k end) & 18.47M & 0.26629 & 0.48403 & 0.821 & $-0.887$ & 0.921 & 4.540 ($+0.510$) & 16.0\% & 282.1 (74.5) \\
+    + Anti-mem.\ \& Calib.\ (47k) & 18.47M & $\mathbf{0.25135}$ & 0.46113 & 0.817 & $-0.922$ & 0.883 & 4.387 ($\mathbf{-0.007}$) & 16.3\% & $\mathbf{272.3}$ ($\mathbf{64.6}$) \\
+    + Consistency v1 (5k) & 18.47M & 0.27946 & 0.45471 & 0.864 & $-0.946$ & 0.892 & 4.341 ($+0.001$) & $\mathbf{17.8\%}$ & 273.3 (64.9) \\
+    Full model (1k best infill) & 18.47M & 0.26092 & 0.44893 & $\mathbf{0.924}$ & $-0.970$ & $\mathbf{0.880}$ & 4.318 ($+0.032$) & 17.2\% & --- \\
+    \rowcolor{blue!6}
+    \textbf{Full \bmName{} (3k blind)} & \textbf{18.47M} & 0.26453 & $\mathbf{0.44745}$ & 0.918 & $-0.968$ & 0.881 & $\mathbf{4.303}$ ($+0.054$) & 16.8\% & --- \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_evolution_and_alibi.pdf}
+  \caption{Mechanistic trajectory of note generation across 512 validation windows. \textbf{(a)} Expanding data tenfold lowers 50\% infilling NLL steeply yet stalls blind generation ($-0.008$). Adding Audio-ALiBi, anti-memorization calibration, exact $\Z_2$ symmetry, Jensen-collapse recovery, and consistency training pushes blind NLL ratio below $0.450$ to $0.44745$. \textbf{(b)} Cross-audio attention lag vs.\ concentration across all 24 heads: sinusoidal encodings cluster near uniform random ($\sim 497$\,ms, $15\%$ within $\pm 100$\,ms), whereas Audio-ALiBi forms a four-scale hierarchy down to $64.6$\,ms lag and $78.5\%$ mass within $\pm 100$\,ms.}
+  \label{fig:evolution_alibi}
+\end{figure*}
+
+Scaling data nearly tenfold from 600 to 5,400 training charts cuts 50\% infilling NLL by $0.100$ ($0.3852 \to 0.2851$), yet barely moves 100\% blind generation ($0.4762 \to 0.4681$).
+Probing all 24 cross-audio heads explains this gap directly (Figure~\ref{fig:evolution_alibi}b).
+Under sinusoidal seconds encodings, every head diffuses uniformly across the audio window: mean lag is $496.6$\,ms, no head falls below $150$\,ms, and only $14.9\%$ of attention weight lies within $\pm 100$\,ms (indistinguishable from the $15.4\%$ uniform random baseline).
+Testing multiplicative cross-modal 1D-RoPE in a controlled 3k-step ablation fared no better ($486.1$\,ms lag, $0/24$ heads below $150$\,ms).
+
+Adding Multi-Scale Asymmetric Continuous Audio-ALiBi, masking-state conditioning, transient direct links, and the auxiliary chord head (while removing $0.52\text{M}$ unused alignment parameters) breaks this bottleneck immediately.
+Mean lag drops to $279.7$\,ms (and $272.3$\,ms after calibration), with Layer-0 Head-0 locking to \textbf{64.6\,ms lag} and \textbf{78.5\%} mass within $\pm 100$\,ms.
+Blind causal ablation of cross-audio layers doubles ($+0.0215 \to +0.0348$--$+0.0462$), and the chord head reaches $0.8393$ AUROC on infilling and $0.7998$ on blind slices.
+
+Extended training to 120k steps then revealed a sharp blind rebound ($0.4581 \to 0.4840$).
+Diagnostics localized $57\%$ of that regression to fixed spatial smoothing over-sharpening blind predictions (calibration gap $+0.510$) and $39\%$ to an unregularized audio-transient bypass that memorized training audio fingerprints ($3.5\times$ rise in bypass causal dependence).
+Table~\ref{tab:ablations} summarizes the controlled multi-arm ablations that resolved both issues.
+Confining stronger spatial smoothing strictly to high-masking regimes ($\mathrm{occ}>0.85$) while regularizing the transient bypass from the clean 5.8K checkpoint achieved our best infilling ratio ($0.25135$, spatial gap $-0.007$).
+The same controlled sweep rejected blind cross-line gate suppression (which drove cross-audio causal contribution negative) and 8-layer depth expansion ($+25\%$ step cost for zero blind gain).
+
+\begin{table}[t]
+  \centering
+  \caption{Controlled W7900D ablations on 512 validation windows. Top: 7-arm cross-modal alignment and depth study (3k steps, $B=16$). Bottom: 8-arm anti-memorization and calibration study (3k steps, $B=32$; gap is blind train--val NLL difference).}
+  \label{tab:ablations}
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Ablation Variant} & \textbf{Infill $\downarrow$} & \textbf{Blind $\downarrow$} & \textbf{Align / Gap} & \textbf{Outcome} \\
+    \midrule
+    \multicolumn{5}{@{}l}{\textit{Cross-Modal Alignment \& Backbone Depth (7-Arm)}} \\
+    Control (6L, 18.93M) & 0.29032 & 0.46288 & 487\,ms (0/24) & Baseline \\
+    Cross-modal 1D-RoPE & --- & --- & 486\,ms (0/24) & Rejected \\
+    Audio-ALiBi only (18.40M) & 0.29038 & 0.46311 & 263\,ms (6/24) & Align fixed \\
+    \rowcolor{blue!6}
+    \textbf{ALiBi + QK reset + Cond.} & $\mathbf{0.26993}$ & $\mathbf{0.46089}$ & \textbf{263\,ms (6/24)} & \textbf{Selected} \\
+    ALiBi without QK reset & 0.27009 & 0.46261 & 274\,ms (6/24) & Worse \\
+    8L alternating (22.82M) & 0.27052 & 0.46446 & 264\,ms (8/32) & Fails gate \\
+    8L surgical 3G (22.36M) & 0.27033 & 0.46089 & 264\,ms (8/32) & $+25\%$ cost \\
+    \midrule
+    \multicolumn{5}{@{}l}{\textit{Anti-Memorization \& Adaptive Calibration (8-Arm)}} \\
+    Continued ALiBi baseline & 0.26386 & 0.47060 & $+0.0952$ gap & Baseline \\
+    Smooth above $\mathrm{occ}>0.5$ & 0.27358 & 0.46463 & $+0.0546$ gap & Hurts infill \\
+    Blind cross-line suppress & 0.26635 & 0.46416 & audio $-0.005$ & Falsified \\
+    High-mask smooth (ALiBi init) & $\mathbf{0.25699}$ & 0.46192 & $+0.0594$ gap & Residual mem. \\
+    \rowcolor{blue!6}
+    \textbf{High-mask smooth (5.8K init)} & 0.25880 & $\mathbf{0.45842}$ & $\mathbf{+0.0445}$ \textbf{gap} & \textbf{Selected} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+Finally, Figure~\ref{fig:consistency_z2} isolates the remaining three gains behind our full model.
+On 80 stratified validation windows (Figure~\ref{fig:consistency_z2}a), four-way rollout and Diffusion-Forcing prefix training lowers self-generated rollout NLL across every unmasking stage.
+At $85\%$ masking, exposure bias falls by $40\%$ ($+0.1011 \to +0.0607$ in the 4k-step ablation), while $30\%$-masking mirror NLL drops from $0.625$ to $0.564$--$0.573$ and prefix continuation improves from $0.354$ to $0.326$.
+A direct A/B split ($20\%$ vs.\ $0\%$ consistency) confirmed an isolated $-0.0022$ blind NLL gain ($0.45042$ vs.\ $0.45266$).
+Figure~\ref{fig:consistency_z2}b verifies our half-open floor reflection law.
+Naive $127-i$ mirroring misplaces the center rail (bin~64) and inflates validation NLL by $+0.0699$, while $\mathrm{clamp}(128-i)$ inflates it by $+0.1098$; our exact piecewise octant lookup holds $\Delta = +0.00058$ ($99.5\%$ exact invariance).
+Combined with zero-dropout Jensen recovery (lifting blind rate ratio from $0.817$ to $0.918$) and asymmetric upper-layer L2-SP anchoring, our full model reaches \textbf{0.44745 blind NLL ratio} and best-ever blind spatial cross-entropy ($4.303$).
+Five plausible inference and training heuristics also failed controlled tests and were discarded: mid-rollout remasking, final-step checkerboard re-estimation (which inflated holds $2.5$--$4.5\times$), Fr{\'e}chet contour truncation ($-0.022$ F1), beat-phase window shifting (dropping calibrated F1@25 from $0.447$ to $0.254$), and event-thinning sparsification (which polluted blind semantics).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_consistency_and_z2.pdf}
+  \caption{Consistency training and half-open binning geometry. \textbf{(a)} Self-generated rollout Mirror Gap across unmasking fractions ($1.0, 0.85, 0.50, 0.30$) and Diffusion-Forcing prefix continuation: consistency training plus asymmetric L2-SP improves every inference regime over clean masking. \textbf{(b)} Exact piecewise octant $\Z_2$ reflection maintains $99.5\%$ validation invariance ($\Delta = +0.00058$), while naive flips misplace the $28\times$ center rail or interior bins and inflate NLL by $+0.070$--$+0.110$.}
+  \label{fig:consistency_z2}
+\end{figure*}
+
+\subsection{RQ2: Do Full-Song Exports Stay Aligned and Playable?}
+\label{sec:exp_rq2}
+
+Table~\ref{tab:e2e} tests full-song end-to-end \texttt{.pez} generation across three diverse held-out and out-of-distribution tracks: Test benchmark \texttt{15831} (difficulty $15.3$), OOD high-chord \texttt{83696} (ground-truth chord share $62\%$), and low-chord guard \texttt{73532} (ground-truth chord share $28.6\%$), using both disjoint ($0$-beat overlap) and prefix-continued ($2$-beat overlap) sliding windows.
+
+Every exported chart passes $100\%$ redline legality with zero coordinate clamping and zero orphan \texttt{HoldEnd}s; our champion model produces zero unpaired Hold starts across all six song-and-overlap exports.
+Upgrading the decoder alone on a fixed early checkpoint already eliminated $76/76$ same-line sprite overlaps, $13/13$ close stage overlaps, and $16/16$ dense multi-tap bars while restoring Hold pairing from $1$ to $52$.
+On Test track \texttt{15831}, the community ground-truth file carries a $+93.3$\,ms constant offset while \bmName{} locks directly to the audio transients ($0.0$\,ms audio QC lag), giving $0.619$--$0.662$ calibrated F1@50 and $0.981$--$1.000$ line accuracy.
+On zero-offset OOD track \texttt{83696}, our models reach $0.633$--$0.651$ raw F1@25 and $0.652$--$0.666$ raw F1@50.
+The discrete Chord Copula adapts cleanly across song styles: it lifts chord density on \texttt{83696} from $31.6\%$ (pre-Copula) to $46.4\%$--$50.8\%$, while holding the low-chord guard track \texttt{73532} at $34.1\%$--$37.6\%$ ($0.626$--$0.631$ raw F1@50).
+
+\begin{table*}[t]
+  \centering
+  \caption{Full-song end-to-end \texttt{.pez} exports across Test (\texttt{15831}), OOD high-chord (\texttt{83696}), and low-chord guard (\texttt{73532}) tracks with physics-repulsive decoding and Chord Copula. \texttt{cal50} aligns constant per-song offsets (resolving \texttt{15831}'s $+93.3$\,ms human chart offset where \bmName{} aligns to audio at $0.0$\,ms lag; omitted on non-percussive zero-offset \texttt{73532}). All exports achieve $100\%$ legality and $0$ orphan \texttt{HoldEnd}s.}
+  \label{tab:e2e}
+  \footnotesize
+  \setlength{\tabcolsep}{3.4pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llccccccccccc@{}}
+    \toprule
+    \textbf{Model} & \textbf{Track (overlap)} & \textbf{Notes (ratio)} & \textbf{F1@25 $\uparrow$} & \textbf{F1@50 $\uparrow$} & \textbf{cal50 $\uparrow$} & \textbf{Type $\uparrow$} & \textbf{Line $\uparrow$} & \textbf{TVD $\downarrow$} & \textbf{Chord\%} & \textbf{Unp.} & \textbf{Legal} & \textbf{Time} \\
+    \midrule
+    Clean masking (47k) & \texttt{15831} (0 beat) & 1,049 (0.822) & 0.088 & 0.238 & 0.599 & 0.567 & 0.982 & 0.094 & 31.1 & 0 & \checkmark & 56.0\,s \\
+    Consistency v1 (5k) & \texttt{15831} (2 beat) & 1,009 (0.790) & 0.055 & 0.277 & 0.660 & 0.580 & $\mathbf{1.000}$ & 0.101 & 26.6 & 0 & \checkmark & 72.1\,s \\
+    Full model (1k infill) & \texttt{15831} (2 beat) & 1,203 (0.942) & 0.073 & 0.277 & $\mathbf{0.662}$ & 0.561 & $\mathbf{1.000}$ & 0.102 & 30.6 & 0 & \checkmark & 73.2\,s \\
+    \rowcolor{blue!6}
+    \textbf{Full model (3k blind)} & \texttt{15831} (0 / 2 beat) & 1,106 / 1,193 & 0.083 & 0.226 / 0.268 & 0.619 / 0.641 & 0.565 & 0.981 / 1.00 & $\mathbf{0.069}$ & 34.0 & $\mathbf{0}$ & \checkmark & 43.3\,s \\
+    \midrule
+    Clean masking (47k) & \texttt{83696} (0 beat) & 1,046 (0.882) & 0.638 & 0.662 & 0.648 & 0.559 & 0.976 & 0.145 & 46.8 & 1 & \checkmark & 40.5\,s \\
+    Consistency v1 (5k) & \texttt{83696} (0 beat) & 955 (0.805) & $\mathbf{0.651}$ & 0.662 & $\mathbf{0.659}$ & 0.556 & 0.973 & 0.152 & 54.5 & 0 & \checkmark & 40.4\,s \\
+    Full model (1k infill) & \texttt{83696} (0 beat) & 1,116 (0.941) & $\mathbf{0.651}$ & $\mathbf{0.666}$ & 0.657 & 0.529 & 0.973 & $\mathbf{0.140}$ & 50.8 & 0 & \checkmark & 40.3\,s \\
+    \rowcolor{blue!6}
+    \textbf{Full model (3k blind)} & \texttt{83696} (0 / 2 beat) & 1,116 / 1,246 & 0.633 & 0.652 / 0.636 & 0.646 / 0.624 & $\mathbf{0.578}$ & $\mathbf{0.977}$ & 0.170 & 46.4 & $\mathbf{0}$ & \checkmark & 39.7\,s \\
+    \midrule
+    Clean masking (47k) & \texttt{73532} (0 beat) & 1,173 (1.098) & 0.587 & 0.621 & --- & 0.526 & 0.761 & 0.146 & 32.6 & 0 & \checkmark & 52.2\,s \\
+    Full model (1k infill) & \texttt{73532} (0 beat) & 1,283 (1.201) & 0.603 & 0.627 & --- & 0.507 & 0.750 & 0.131 & 34.1 & 0 & \checkmark & 58.3\,s \\
+    \rowcolor{blue!6}
+    \textbf{Full model (3k blind)} & \texttt{73532} (0 / 2 beat) & 1,169 / 1,211 & $\mathbf{0.606}$ & 0.626 / $\mathbf{0.631}$ & --- & 0.516 & $\mathbf{0.764}$ & $\mathbf{0.073}$ & 35.8 & $\mathbf{0}$ & \checkmark & 51.0\,s \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table*}
+
+\subsection{RQ3: Is \evalName{} Resistant to Gaming, and How Does Decoupled Choreography Score?}
+\label{sec:exp_rq3}
+
+We first verify \evalName{}'s discriminative power and compiler invariance (Figure~\ref{fig:liner_rlvr}a).
+Across 1,000 real Phira charts under 5-fold charter-disjoint out-of-fold validation, \evalName{} orders every human quality tier strictly monotonically: Ranked Gold ($n=300$) median \textbf{83.69} $>$ Unranked High ($250$) \textbf{71.84} $>$ Mid Human ($225$) \textbf{66.38} $>$ Low Human ($225$) \textbf{41.78}.
+This stratification reaches \textbf{0.8654 ROC-AUC} (ranked vs.\ low) and Spearman $\rho = +0.3304$ ($p = 6.68\times 10^{-27}$).
+On 282 unseen-charter held-out charts, ROC-AUC remains $0.8124$ ($\rho = +0.2507$, $p = 2.04\times 10^{-5}$), and blind Top-12 Ranked anchors achieve a median of $88.28$.
+Under synthetic $1/16$-beat linear baking ($7.71\times$ keyframe inflation, erasing all easing curves), \texttt{ST-JEField} preserves $0.99984$ mean feature cosine similarity (min $0.99957$) and limits score drift to $0.48$ mean / $1.15$ max points across four Ranked charts.
+Against degenerate probes, \evalName{} collapses the Goodhart-exploiting heuristic (\texttt{HFSM-v0.3}, playtest $9/100$) from $84.46$ on our deprecated metric down to \textbf{1.40}, while scoring a static single line at $0.64$ and 11 random moving lines at $0.38$.
+
+On the neural skeleton side, our 5.02M-parameter Conformer-Transformer trains in $185.5$\,s on an 8\,GB RTX 5070 Laptop (peak $1.37$\,GiB VRAM) and clears all six held-out gates.
+It achieves a validation NLL ratio of $0.8274$ with clear sensitivity to audio zeroing ($+0.2649$) and control permutation ($+0.7473$), fixing an earlier prototype that ignored user controls.
+Table~\ref{tab:liner_bench} compares full end-to-end choreography across five blind songs (Test \texttt{15831} plus four unseen test songs, evaluated with frozen 3K Stage-1 notes and offline MERT+RAG; peak CUDA memory $0.225$\,GiB).
+Our Extended choreography hits a perfect $1.00$ feasibility gate on every song and averages \textbf{82.82} vs.\ $77.26$ for human charts ($81.20$ vs.\ $79.59$ on the four unseen test songs, closely trailing top Ranked references \texttt{9668} and \texttt{54604}).
+Toggling off Extended accents on \texttt{15831} ($19 \to 15$ lines) recompiles in \textbf{0.6034\,s on CPU} with bit-exact equality on every playable note and Classic line.
+We also observe a clear artistic trade-off between earlier reactive flashes and multi-bar architectural/RAG motifs on \texttt{15831}: richer stage structures raise $s_{\mathrm{stage}}$ ($79.69 \to 84.43$) and cross-section variety ($0.631 \to 0.718$), while softening framewise $s_{\mathrm{sync}}$ ($94.55 \to 82.84$).
+
+\begin{table}[t]
+  \centering
+  \caption{Blind \evalName{} comparison across five test songs (frozen 3K Stage-1 notes, offline MERT+RAG).}
+  \label{tab:liner_bench}
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Song / System} & \textbf{Total $\uparrow$} & \textbf{Gate} & \textbf{sync} & \textbf{kin} & \textbf{stage} & \textbf{man} \\
+    \midrule
+    \texttt{15831} Human (rating 0.86) & 67.96 & 1.00 & 90.79 & 50.47 & 59.17 & 82.60 \\
+    \texttt{15831} Heuristic (\texttt{HFSM}) & 1.40 & 0.48 & 58.66 & 26.25 & 0.84 & 4.60 \\
+    \texttt{15831} Classic fallback & 86.31 & 1.00 & 85.43 & 82.00 & 84.28 & 93.20 \\
+    \rowcolor{blue!6}
+    \texttt{15831} Dual-Track Ext. & $\mathbf{89.34}$ & 1.00 & 82.84 & 83.63 & 84.43 & 93.52 \\
+    \midrule
+    \texttt{11616} Human / Dual-Track & 70.79 / $\mathbf{79.22}$ & 1.00 & 54.05 & 85.52 & 83.48 & 80.66 \\
+    \texttt{51352} Human / Dual-Track & 72.25 / $\mathbf{74.68}$ & 1.00 & 55.96 & 81.68 & 82.40 & 66.74 \\
+    \texttt{9668} Human / Dual-Track & $\mathbf{86.56}$ / 83.59 & 1.00 & 57.85 & 89.78 & 86.88 & 86.37 \\
+    \texttt{54604} Human / Dual-Track & $\mathbf{88.76}$ / 87.29 & 1.00 & 70.17 & 85.72 & 89.12 & 89.92 \\
+    \midrule
+    \textbf{4 Unseen Mean} (Hum / Ours) & 79.59 / $\mathbf{81.20}$ & 1.00 & --- & --- & --- & --- \\
+    \rowcolor{blue!6}
+    \textbf{5-Song Mean} (Hum / Ours) & 77.26 / $\mathbf{82.82}$ & 1.00 & --- & --- & --- & --- \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_liner_eval_and_rlvr.pdf}
+  \caption{Choreography evaluation and 8\,GB quantized RLVR. \textbf{(a)} \evalName{} monotonically stratifies 1,000 charter-disjoint real charts (AUC $= 0.865$), eliminates the deprecated metric's Goodhart loophole on \texttt{HFSM-v0.3} ($84.5 \to 1.4$), and places our Dual-Track Extended system at $82.8$ mean across five blind songs. \textbf{(b)} Live \texttt{llama-server} evaluation of \texttt{LFM3-Omni-2B-Q8\_0} trained on an 8\,GB GPU: Stage-2 RLVR lifts held-out FSM agent completion to $83.3\%$ (compact) and $66.7\%$ (full skill), preserves $52.5\%$ HumanEval Pass@1, and restores audio-conditioned director divergence from Stage-1 DFT collapse ($12.5\% \to 87.5\%$).}
+  \label{fig:liner_rlvr}
+\end{figure*}
+
+\subsection{RQ4: Can an \texorpdfstring{8\,GB}{8 GB} GPU Adapt a Local Multimodal Editor Without Forgetting?}
+\label{sec:exp_rq4}
+
+Table~\ref{tab:rlvr} and Figure~\ref{fig:liner_rlvr}b evaluate live \texttt{llama-server} deployment of \texttt{LFM3-Omni-2B-Q8\_0} before and after 40.2-minute fine-tuning on an 8\,GB RTX 5070 Laptop GPU ($2.38$\,GiB static load; $6.90$--$7.01$\,GiB peak reserved).
+Our first over-trained run (99.2\% DFT loss drop) illustrated the real risk of small-model adaptation: HumanEval Pass@1 plunged from $52.5\%$ to $27.5\%$ and FSM pass rate fell to $0\%$.
+With controlled regularization (lower LoRA scaling and DFT probability floor $0.15$), Stage-1 DFT preserves $52.5\%$ HumanEval Pass@1 and OCR/ASR non-regression, yet collapses audio-conditioned director outputs across two distinct songs ($8/8 \to 1/8$ field divergence) and solves only $16.7\%$ of compact FSM tasks.
+Stage-2 RLVR (GSPO plus multi-turn GiGPO under our strict dual-blind reward firewall) resolves both failures at once.
+Held-out FSM pass rate jumps to \textbf{83.3\%} on compact prompts ($100\%$ exact edit matches, $5.83$ mean steps) and \textbf{66.7\%} on full skill prompts, while HumanEval remains at \textbf{52.5\%} and audio director divergence rebounds to \textbf{7/8}.
+
+\begin{table}[t]
+  \centering
+  \caption{Held-out live \texttt{llama-server} evaluation of 8\,GB \texttt{Q8\_0} GGUF fine-tuning (\texttt{LFM3-Omni-2B}, 40.2\,min on RTX 5070 8\,GB). All arms pass OCR and ASR non-regression.}
+  \label{tab:rlvr}
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Held-Out Metric} & \textbf{Base} & \textbf{Overfit v1} & \textbf{Stage 1 DFT} & \textbf{Stage 2 RLVR} \\
+    \midrule
+    HumanEval (40) Pass@1 $\uparrow$ & 52.5\% & 27.5\% & 52.5\% & $\mathbf{52.5\%}$ \\
+    FSM Compact Pass (6) $\uparrow$ & 16.7\% & 0.0\% & 16.7\% & $\mathbf{83.3\%}$ \\
+    FSM Full Skill Pass (6) $\uparrow$ & 0.0\% & 0.0\% & 33.3\% & $\mathbf{66.7\%}$ \\
+    Exact Edit Match $\uparrow$ & 77.8\% & 21.4\% & 72.7\% & $\mathbf{100.0\%}$ \\
+    Zero-Rollback Rate $\uparrow$ & 33.3\% & 33.3\% & 66.7\% & $\mathbf{83.3\%}$ \\
+    Compact Mean Steps ($\le 8$) $\downarrow$ & 7.67 & 8.00 & 7.67 & $\mathbf{5.83}$ \\
+    Director Verif.\ Reward $\uparrow$ & 0.46--0.91 & 1.10 & 1.10 & $\mathbf{1.10}$ \\
+    Audio Divergence (/8) $\uparrow$ & $\mathbf{8/8}$ & 1/8 & 1/8 & $\mathbf{7/8}$ \\
+    Blind \evalName{} (\texttt{15831}) $\uparrow$ & 76.39 & 72.68 & $\mathbf{81.82}$ & 78.74 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+Testing portability across providers, cloud \texttt{deepseek-flash} SSE with vision enabled ($\le 12$ steps) passes $4/6$ ($66.7\%$) on the same held-out tasks with $100\%$ zero-rollback, $12/12$ exact edits, and $9$ preview frame inspections (one task hit a network SSL drop, one hit the step cap; note its asymmetric vision and step budget compared to text-only local \texttt{LFM3}).
+In an unshackled full-song showcase on \texttt{15831} conditioned on a $1280\times 720$ cover illustration, \texttt{deepseek-flash} authored a compiling 496-line script (248 judge lines with valid lossless Classic fallback) that exceeded Offline Dual-Track on synchronization ($88.04$ vs.\ $76.07$ MERT-only) while scoring lower overall ($79.95$ vs.\ $86.88$) due to lower cross-section variety ($0.278$ vs.\ $0.718$).
+
+Finally, profiling our native Rust \texttt{prpr} preview plugin on a 30-frame benchmark (\textit{Wizdomiot}, $960\times 540$ JPEG quality $86$) shows that enabling Windows discrete-GPU exports plus a fused bottom-up RGBA-to-RGB JPEG hot path cuts median frame time from $9.85$\,ms (iGPU, p95 $11.41$\,ms) to \textbf{7.53\,ms} (p95 \textbf{8.04\,ms}), broken down into $0.1$\,ms GPU rendering, $0.7$\,ms framebuffer readback, and $5.6$\,ms CPU JPEG encoding.

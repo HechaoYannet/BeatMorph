@@ -1,0 +1,56 @@
+\section{Dataset Curation, Quantization, and Systems Engineering}
+\label{app:data_systems}
+
+\paragraph{Curation Funnel (\texttt{BeatMorph-Phira-5.8K-v2}).}
+Starting from 9,811 charts enumerated via the Phira API, 8,883 parsed cleanly as audio-paired RPE charts and 8,797 completed offline 75\,Hz \texttt{MERT-v1-330M} extraction (8,313 unique audio hashes, 180.94\,GB in \texttt{fp16}).
+Three sequential filters remove non-playable or misaligned outliers:
+\begin{enumerate}
+  \item \textbf{Metadata filtering} removes unreviewed, troll, visual-only, and keyboard gimmick entries.
+  \item \textbf{Playability geometry} requires $K_{\mathrm{clean}} \le 38$, $p_{99.5}$ simultaneous onsets $\le 5$, maximum simultaneous onsets $\le 10$, $\ge 3$-chord beat ratio $\le 0.10$, 60--4,500 notes, 45--420\,s duration, 1--22 notes/s, difficulty in $[6.0, 17.5]$, and balanced note types ($\mathrm{Tap}\ge 0.20$, $\mathrm{Drag}\le 0.70$, $\mathrm{Flick}\le 0.45$, $\mathrm{Hold}\le 0.55$).
+  \item \textbf{Quality and audio alignment} enforces cohort-normalized Empirical-Bayes rating ($R_{\mathrm{EB}}\ge 0.78$, $m_0=15$) and 75\,Hz spectral-flux onset cross-correlation rejecting $|\text{lag}|>60$\,ms ($z\ge 4$) or $|\text{drift}|>80$\,ms.
+\end{enumerate}
+Building on a frozen 3,000-chart base (2,600 Train / 200 Val / 200 Test) with 2,800 newly selected training charts yields \textbf{5,400 Train / 200 Val / 200 Test} with verified zero song or audio overlap across splits.
+
+\paragraph{Temporal-Coherent Audio Quantization Audit.}
+Table~\ref{tab:quant_audit} compares frame-wise \texttt{uint8} quantization against our per-window, per-channel temporal affine quantization (\texttt{uint8\_chan}) audited on 24 held-out validation windows.
+Quantizing along the time axis preserves cross-frame onset differences ($2.6\times$ lower L2 error) and cuts backward-gradient perturbation $4.7\times$ while compressing audio $3.88\times$ relative to \texttt{fp32}.
+Judge-line tracks remain in lossless \texttt{fp32} because community rotation angles span $[-535^\circ, 100{,}000^\circ]$, overflowing \texttt{fp16} ($>65{,}504$) and incurring $160^\circ$ error in \texttt{bf16}.
+
+\begin{table}[h]
+  \centering
+  \caption{Quantization perturbation audit on 24 real validation windows (\texttt{uint8\_frame} vs.\ adopted \texttt{uint8\_chan}).}
+  \label{tab:quant_audit}
+  \scriptsize
+  \setlength{\tabcolsep}{3.4pt}
+  \resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{}lcccc@{}}
+    \toprule
+    \textbf{Mode} & \textbf{Dequant} & \textbf{Frame L2} & \textbf{Onset Diff L2} & \textbf{Grad L2 (Cos)} \\
+    \midrule
+    \texttt{uint8\_frame} & 0.224\,$\mu$s & 2.85\% & 8.88\% & 2.00\% (0.99978) \\
+    \rowcolor{blue!6}
+    \textbf{\texttt{uint8\_chan}} & \textbf{0.056\,$\mu$s} & \textbf{0.93\%} & \textbf{3.39\%} & \textbf{0.43\% (0.99996)} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\paragraph{ROCm/Triton Systems Throughput and Sanity Gates.}
+On AMD Radeon Pro W7900D (48\,GiB VRAM, PyTorch 2.12+ROCm 7.14.1), profiling revealed that five small grouped \texttt{Conv1d} ops triggered 28--109\,s MIOpen JIT stalls whenever $K$ changed and consumed $>56\%$ of GPU time, compounded by 116+ per-step stream synchronizations and dense 6-D host-to-device transfers ($15.2$\,MiB/window).
+We replaced those convolutions with mathematically equivalent native \texttt{unfold}/\texttt{einsum} ($12.8\times$ single-op speedup), collapsed the 6-D Poisson integral $1280\times$ to 3-D tokens, passed sparse COO targets ($\sim 6$\,KB/step), and fused banded sliding-window and variable-length Audio-ALiBi FlashAttention in RDNA3 Triton.
+Together, these optimizations cut training step time from $0.5304$\,s ($57.4$ windows/s) to $0.1682$--$0.1792$\,s ($159.2$ mean / $193.7$ median windows/s, a $3.15\times$ step speedup).
+On \texttt{5.8K-v2}, pre-training \texttt{fp32} sanity gates passed cleanly: \texttt{G1} single-batch overfit dropped loss from $664.03$ to $-1.17$ in 300 steps; \texttt{G3} beat the constant baseline ($-1.84$ vs.\ $6.44$); and \texttt{G4} verified exact $75.0$\,Hz audio frame parity ($0.96\,\text{s} \times 75.0\,\text{Hz} = 72$ frames).
+
+\section{Details of \evalName{} and Quantized RLVR}
+\label{app:liner_eval}
+
+\paragraph{\evalName{} Composite Formulation.}
+Over the 20\,Hz \texttt{ST-JEField} physical tensor, the feasibility gate multiplies nine bounded factors clipped to $[0.02, 1.0]$.
+These factors cover legality violation rate, scorable note retention, kinematic playability, ergonomic scroll speed ($[4.5, 18.5]$), ceiling/side orientation restraint, cut frequency, angular velocity restraint, \texttt{prpr} beat-0 father-track integrity, and sight-readability (approach-zone ray-crossing, $\ge 3$ simultaneous bars, and close multiline scissor).
+The four pillars combine via $G_{\mathrm{craft}} = p_{\mathrm{sync}}^{0.28} p_{\mathrm{kin}}^{0.36} p_{\mathrm{stage}}^{0.36}$, $G_{\mathrm{pillars}} = G_{\mathrm{craft}}^{0.72} p_{\mathrm{man}}^{0.28}$, and bottleneck $B_{\min} = 0.35 + 0.65\min(1, \min_i p_i / 0.42)^{0.80}$.
+The extended craft bonus $\Delta_{\mathrm{ext}} \in [0, 3]$ scales smoothly with peripheral corridor fraction (threshold $0.35$ in production code), short-pulse compliance ($\le 1.25$\,s), and antiphonal temporal symmetry, multiplied by $G_{\mathrm{feas}}$.
+All 14 synthetic corruption and invariance tests (including Kipphi linear baking, fake-note stripping, line-order permutation, clutter monotonicity, parallel-bar stacking, and central extended-shape rejection) pass alongside all 81 pure-CPU unit tests in \linerName{}.
+
+\paragraph{8\,GB \texttt{Q8\_0} Training Schedule.}
+Production run~v2 trained \texttt{LFM3-Omni-2B-Q8\_0} (\texttt{rsLoRA} $r=16, \alpha=16$, 16.11M trainable params) over 436 SFT examples (120 Python QA, 60 signature completion, 60 patch-debug, 64 audio director across 32 songs, 112 upsampled FSM trajectories across 8 songs including 8 vision-preview trajectories, and 20 OCR/shape replay) plus 12 Python RLVR, 6 director RLVR, and 8 multi-turn FSM GiGPO tasks.
+Stage-1 DFT ran 110 gradient-accumulated steps ($\mathrm{NLL}: 0.746 \to 0.326$, $324.7$\,s, peak $6.90$\,GiB); Stage-2A GSPO ran 12 steps ($856.0$\,s, reward $+0.892 \to +0.928$, peak $5.45$\,GiB); and Stage-2B GiGPO ran 8 multi-turn rollouts ($980.4$\,s, reward $+0.358 \to +0.392$, peak $7.01$\,GiB), totaling $40.2$\,min on one 8\,GB laptop GPU.

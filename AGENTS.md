@@ -54,17 +54,8 @@
 - 对外可见结论由 main 会话转述，agent 的原始 transcript 不外泄。
 - **调研类 agent 的产出必须包含「存疑清单」**：把"我们不知道什么"与已知事实一并交付，是本研究项目的硬要求。
 
-## 6. 跨 session 交接（README 的「当前状态 / 下一步」）
+## 6. 跨 session 交接（已归档）
 
-[README.md](README.md) 的 `## 当前状态与下一步` 两节是**交接件**，读者是**下一个 session 的 agent**。它**不是**进度记录。
-
-**硬性规则**：
-
-1. **每次交接必须整节重写**这两节（`edit` 替换整节内容），**不得在其后追加条目**。
-2. **不得把已完成事项堆进「当前状态」**——已完成的事属于 git log / plan 里程碑 / RFC 状态表，不属于 README。
-3. 「下一步」只保留**仍然有效**的事项：做完的删掉，失效的删掉，不要留"已完成"的勾。
-4. 值得长期保留的信息放进对应文档（BasePlan / RFC / plan / `docs/knowledges/`），**不要留在 README**。
-5. 判断标准：**README 不应随时间变长**。若一次交接让它变长了，说明在写流水账。
-6. 交接时同步更新「上次交接」日期与交接人。
-
-> **理由**：项目已有三层记录——`docs/plans/` 的里程碑勾选、RFC 的状态表、git log。README 再叠一层"进度流水账"只会制造第四份互相矛盾的真相。交接件要回答的是"**现在能跑什么、下一步做什么**"，而不是"我们干过什么"。
+> **状态更新（2026-12-18，`v1.0.0-rc.1` 正式版预发布）**：项目已完成核心研发收尾并进入正式版预发布阶段，原 [README.md](README.md) 中的 `## 当前状态与下一步` 交接件已归档至 [`docs/HANDOFF_ARCHIVE.md`](docs/HANDOFF_ARCHIVE.md)。
+>
+> 自本版本起，[README.md](README.md) 仅作为面向用户与贡献者的项目门户，**不再在其中写入或追加跨 session 流水账**；架构说明统一同步至 [`docs/architecture/`](docs/architecture/README.md)，重大决策通过 [`docs/decisions/`](docs/decisions/README.md)（RFC）登记，进度与历史以 git log 与 [`docs/plans/`](docs/plans/README.md) 为准。

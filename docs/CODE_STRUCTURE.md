@@ -32,7 +32,7 @@ BeatMorph/
 ├── pyproject.toml             # 项目元数据、依赖、ruff / mypy / pytest 配置
 ├── Makefile                   # 类 Unix 快捷命令（Windows 推荐直接运行 uv run ...）
 ├── CLAUDE.md                  # AI 协作宪法与七条红线
-├── AGENTS.md                  # 子 agent 分工与交接约定
+├── AGENTS.md                  # 子 agent 协作与分工约定
 └── LICENSE                    # Apache-2.0（主仓）
 ```
 

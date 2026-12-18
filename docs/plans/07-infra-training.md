@@ -1,5 +1,6 @@
-> 状态：🔵 实施中（M7.1–M7.8 代码与默认 CI 测试已落地；逐条见 §6 的「实施状态」列，**Lightning 后端尚未在装齐 train extra 的环境实跑**）｜ 阶段：Phase 1（环境自检）/ Phase 2（训练栈与门禁）｜ 负责：基础设施组
-> 对应代码：`beatmorph/infra/`、`configs/`、`beatmorph/cli/train.py` ｜ 对应奠基章节：§5、§9
+> 状态：✅ **生产训练栈已完成（2026-12-18 同步）**（M7.1–M7.8 基础及 RFC-0037..0057 v3 全套能力已落地：原生 PyTorch 生产训练循环 `train_loop.py`、CUDA + ROCm W7900D 长训、异步重排供给、`v3` 双卷缓存、梯度累积、EMA、非对称 L2-SP、`best.pt` + `best_blind.pt` 双优快照与周期性 E2E 流水线；`lightning_module.py` 仅作可选封装）｜ 阶段：Phase 1–2 ｜ 负责：基础设施组
+> 对应代码：`beatmorph/infra/`、`configs/`、`beatmorph/cli/train.py` ｜ 对应奠基章节：§5、§9；**当前最新实现架构与操作请查阅 [`docs/architecture/02-note-generation-model.md`](../architecture/02-note-generation-model.md)、[`docs/architecture/05-operations-and-interfaces.md`](../architecture/05-operations-and-interfaces.md) 与 [`docs/TRAINING.md`](../TRAINING.md)**。
+> 注：本文 §9 保留了 2026-09 至 2026-10 期间的历史排障与实测记录；2026-12 之后的工程演进详见 `RFC-0041` – `RFC-0057`。
 
 # Plan 07 — 训练基础设施（Lightning / Hydra / 门禁 G1/G3/G4（G2 已随 RFC-0037 删除）/ 环境自检）
 
@@ -9,7 +10,7 @@
 
 1. **训练栈**：PyTorch Lightning 训练循环骨架（`LightningModule` 基类、`Trainer` 构造、bf16 混合精度、梯度裁剪、单卡起步 / 多卡 FSDP 预留）。
 2. **Hydra 组合式配置**：`configs/` 的 structured config、实验入口组合、**派生量的单一事实源**校验。
-3. **G1-G4 门禁的执行契约**：`beatmorph/infra/sanity.py` **已存在**（实读），本 plan 规定它**如何被强制接入**训练流程——**任何新训练目标/损失，在扩大数据规模之前，G1-G4 必须全绿，且结果写入训练日志**。
+3. **G1/G3/G4 门禁的执行契约**：`beatmorph/infra/sanity.py` **已存在**（原 G2 已随 RFC-0037 删除，由 held-out `val/nll_shuffled_delta` 承担），本 plan 规定它**如何被强制接入**训练流程——**任何新训练目标/损失，在扩大数据规模之前，G1/G3/G4 必须全绿，且结果写入训练日志**。
 4. **环境自检（env doctor）**：把「环境可用性」变成一条可失败的质量门禁。
 5. **checkpoint / 实验追踪 / 日志规范**：产物目录、恢复语义、门禁文本落盘。
 6. **特征缓存元数据校验**：`{rate, sample_rate, layer, model_rev, duration_s}` 随缓存落盘并在加载时校验（RFC-0029 §7-2）。
@@ -27,7 +28,7 @@
 | 本 plan 内容 | 奠基出处 | 关系 |
 | --- | --- | --- |
 | Python 3.11 / uv / PyTorch 2.5+ / Lightning / Hydra / TensorBoard（`wandb.entity=null`） | BasePlan §5 表格 | 直接落实 |
-| G1-G4 四道门禁的判据与用途 | BasePlan §9、POSTMORTEM §6 | 直接落实（代码已在 `infra/sanity.py`） |
+| G1/G3/G4 三道门禁的判据与用途（原 G2 已随 RFC-0037 删除） | BasePlan §9、RFC-0037、POSTMORTEM §6 | 直接落实（代码已在 `infra/sanity.py`） |
 | 门禁结果写入训练日志、扩数据前必须全绿 | RFC-0029 §7-3、CLAUDE.md §5.8 | 硬约束（本 plan 的执行契约） |
 | 环境可用性是质量门禁的一部分 | BasePlan §5「环境纪律（2026-08-05 教训）」 | 直接落实（历史事故：`.venv` 指向已删除的 conda 环境 → 整体不可用 → 唯一能证伪帧率的测试长期无法运行） |
 | 帧率必须由 config 派生并断言，不得硬编码 | CLAUDE.md 红线 7、RFC-0029 §7-1、POSTMORTEM §2.2/§7-1 | 硬约束 |
@@ -48,7 +49,7 @@ StepFn = Callable[[], float]        # 调用方自己跑一步优化并返回标
 GateResult:  name: str; passed: bool; detail: str
 
 overfit_single_batch(step_fn, *, steps=300, target_loss=0.05, target_ratio=0.1) -> GateResult
-shuffled_target_control(step_fn_real, step_fn_shuffled, *, steps=300, min_gap_ratio=0.05) -> GateResult
+# 注：shuffled_target_control (G2) 已随 RFC-0037 删除，改由 val/nll_shuffled_delta 承担
 constant_baseline_gate(model_loss, baseline_loss, *, min_improvement=0.1) -> GateResult
 frame_rate_gate(frames, duration_s, frame_rate, *, tol_frames=2) -> GateResult
 summarize(results: list[GateResult]) -> str      # 可直接贴进训练日志的多行文本

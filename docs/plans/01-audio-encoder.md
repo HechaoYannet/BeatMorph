@@ -1,14 +1,14 @@
 # Plan 01 — Stage 0 音频编码器：MERT-v1-330M + LoRA Adapter
 
-> 状态：🟡 草案 ｜ 阶段：Phase 1 ｜ 负责：音频组（audio-agent）
-> 对应代码：`beatmorph/audio/encoder/mert.py`（改造）、`beatmorph/audio/encoder/cache.py`（新增） ｜ 对应奠基章节：§2、§3.1、§9
+> 状态：✅ 主路径已完成（2026-12-18 同步：`MERTAdapter` 5s/1s 滑窗、派生 75Hz 帧率断言、ModelScope/HF 拉取与离线特征缓存校验已落地并服务于全库提取；特征缓存加载校验落在 `beatmorph/infra/feature_cache.py` 与 `beatmorph/data/pipeline/embed.py`） ｜ 阶段：Phase 1 ｜ 负责：音频组（audio-agent）
+> 对应代码：`beatmorph/audio/encoder/mert.py`、`beatmorph/data/pipeline/embed.py`、`beatmorph/infra/feature_cache.py` ｜ 对应奠基章节：§2、§3.1、§9；**当前最新架构说明见 [`docs/architecture/01-contracts-and-data.md`](../architecture/01-contracts-and-data.md) §2**。
 
 ## 1. 目标与范围
 
 ### 交付
 
 1. `MertAudioEncoder`：冻结 `m-a-p/MERT-v1-330M`（24 层，hidden = `MERT_DEFAULT_FEAT_DIM`），注入可训练 **LoRA Adapter**（RFC-0003：attention q/v），输出帧级序列 embedding `(batch, time_seq, feat)`。
-2. **帧率是派生量**：`MERT_FRAME_RATE_HZ = MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT` = 75 Hz，禁止硬编码（红线 7 / [POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md)）。
+2. **帧率是派生量**：`MERT_FRAME_RATE_HZ = MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT` = 75 Hz，禁止硬编码（红线 7 / [POSTMORTEM](../POSTMORTEM-2026-08-05-frame-rate-misalignment.md)）。
 3. **长音频滑窗**：5 s 窗 / 1 s 重叠，重叠区**按帧率对齐**平均（BasePlan §3.1）。
 4. **特征缓存与元数据校验**（`beatmorph/audio/encoder/cache.py`）：落盘 `{rate, sample_rate, layer, model_rev, duration_s}`，**加载时逐项校验**（RFC-0029 §7-2）。
 5. 离线批量提取脚本（供 plan 02 数据流水的 [7] 步复用），输出可被训练侧直接 `mmap` 读取。
@@ -29,17 +29,17 @@
 
 | 本计划项 | 奠基依据 | 偏离 | 理由 |
 |----------|---------|------|------|
-| MERT-v1-330M 冻结 + LoRA Adapter | [BasePlan §3.1](BasePlan.md) 表 | — | 直接采用；Adapter 细节依 [RFC-0003](decisions/RFC-0003-adapter-lora-vs-mlp.md)（采纳） |
+| MERT-v1-330M 冻结 + LoRA Adapter | [BasePlan §3.1](../BasePlan.md) 表 | — | 直接采用；Adapter 细节依 [RFC-0003](../decisions/RFC-0003-adapter-lora-vs-mlp.md)（采纳） |
 | 采样率 `MERT_SAMPLE_RATE_HZ` = 24000 Hz | §3.1「24000 Hz（官方 preprocessor 要求）」 | 见偏离 2 | v2.x 曾按 16 kHz 描述，与 v3.0 冲突 |
 | 帧率 = `MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT` | §3.1「7 层卷积，累乘 320 → 24000/320 = 75 Hz，**派生量，禁止硬编码**」 | — | 红线 7 的核心条款 |
 | 特征维 = `MERT_DEFAULT_FEAT_DIM` = 1024 | §3.1「hidden = 1024」+ `core/contracts/tensors.py` | 见偏离 1 | RFC-0003 与旧 plan 写的 768 是 v2.x 误值 |
-| LoRA 注入 attention q/v（rank=8 / alpha=16 / dropout=0.05） | [RFC-0003](decisions/RFC-0003-adapter-lora-vs-mlp.md)「提议」 | — | 已采纳；`peft` 目标模块名须按实际 introspect 确认 |
+| LoRA 注入 attention q/v（rank=8 / alpha=16 / dropout=0.05） | [RFC-0003](../decisions/RFC-0003-adapter-lora-vs-mlp.md)「提议」 | — | 已采纳；`peft` 目标模块名须按实际 introspect 确认 |
 | 5 s 窗 / 1 s 重叠 + 重叠区平均 | §3.1「长音频」行 | — | 直接采用 |
-| 缓存带 `{rate, sample_rate, layer, model_rev, duration_s}` 元数据并校验 | [RFC-0029 §6-2/§7-2](decisions/RFC-0029-phigros-continuous-chart-generation.md)、[phira-dataset-survey.md §9.2](knowledges/phira-dataset-survey.md) [7] | — | 缓存元数据是「25 Hz 事故」的防线 |
+| 缓存带 `{rate, sample_rate, layer, model_rev, duration_s}` 元数据并校验 | [RFC-0029 §6-2/§7-2](../decisions/RFC-0029-phigros-continuous-chart-generation.md)、[phira-dataset-survey.md §9.2](../knowledges/phira-dataset-survey.md) [7] | — | 缓存元数据是「25 Hz 事故」的防线 |
 | 统一重采样到模型采样率、记录原始采样率与时长 | 调研 §9.2 [7] | — | 实测音频格式多样（.mp3/.ogg/.wav/.m4a/.flac/.opus） |
 | 无 Demucs 分支 | §3.1 已无该行 | — | v3.0 音频侧只剩「MERT + Adapter」 |
 
-**偏离 1（特征维 768 → 1024）**：[RFC-0003](decisions/RFC-0003-adapter-lora-vs-mlp.md) §32/§35 仍写 `feat=768` 与「`[B,T_seq,768]` 不变」，与 v3.0 BasePlan §3.1「hidden = 1024」及已入库的 `MERT_DEFAULT_FEAT_DIM = 1024` 冲突（后者来自 TRAINING_LOG Bug5 实测：MERT-v1-330M 各层均为 1024，768 系与 MERT-v1-95M 混淆）。→ 本 plan 取 **1024**；RFC-0003 需按 v3.0 口径修订（记入 §9-1）。LoRA 参数量随 feat 线性变化，不影响「轻量 Adapter」结论。
+**偏离 1（特征维 768 → 1024）**：[RFC-0003](../decisions/RFC-0003-adapter-lora-vs-mlp.md) §32/§35 仍写 `feat=768` 与「`[B,T_seq,768]` 不变」，与 v3.0 BasePlan §3.1「hidden = 1024」及已入库的 `MERT_DEFAULT_FEAT_DIM = 1024` 冲突（后者来自 TRAINING_LOG Bug5 实测：MERT-v1-330M 各层均为 1024，768 系与 MERT-v1-95M 混淆）。→ 本 plan 取 **1024**；RFC-0003 需按 v3.0 口径修订（记入 §9-1）。LoRA 参数量随 feat 线性变化，不影响「轻量 Adapter」结论。
 
 **偏离 2（输入采样率 16 kHz → 24 kHz）**：v2.x 的 plan 01 写「16 kHz 单声道」，v3.0 §3.1 明确 MERT preprocessor 要求 **24000 Hz**。→ 本 plan 以 `MERT_SAMPLE_RATE_HZ` 为唯一口径；**重采样只允许发生在流水线入口**，且必须在缓存元数据里同时记录**原始采样率**与**模型采样率**。
 
@@ -189,7 +189,7 @@ def load_feature_cache(path: Path, expect: FeatureCacheMeta) -> "np.ndarray":
 | **M5 真实权重通路（慢测）** | `@pytest.mark.slow`：单首短音频 → `[1, T, MERT_DEFAULT_FEAT_DIM]`，`T` 满足 A3；FP16 在 T4 上单曲提取 < 0.5× 实时；输出与 `adapter="none"` 路径形状一致 |
 | **M6 离线批量提取 + 门禁** | 在**已获准**的音频子集上批量提取 → 缓存文件数 == 音频数，抽样加载校验全过；**Adapter 训练目标上线前必须 G1–G4 全绿**（`beatmorph/infra/sanity.py`）：G1 单 batch 过拟合 / G2 打乱标签对照 / G3 常数基线 / G4 契约断言（帧率与形状由 config 派生），结果写入训练日志；**门禁未绿不得扩大数据规模**，含一次 `layer` 选择消融（§2 偏离 3） |
 
-> **合规前置（阻塞项）**：[RFC-0029 §8.3 Q11b](decisions/RFC-0029-phigros-continuous-chart-generation.md) 裁定前，本模块**只用公开可再分发的音频**（合成信号 + 自采）跑通 M1–M4、M6；真实语料的批量提取与 Adapter 训练**不得启动**（[BasePlan §4.4](BasePlan.md)）。
+> **合规前置（阻塞项）**：[RFC-0029 §8.3 Q11b](../decisions/RFC-0029-phigros-continuous-chart-generation.md) 裁定前，本模块**只用公开可再分发的音频**（合成信号 + 自采）跑通 M1–M4、M6；真实语料的批量提取与 Adapter 训练**不得启动**（[BasePlan §4.4](../BasePlan.md)）。
 
 ## 7. 风险与缓解
 

@@ -1,6 +1,6 @@
-> 状态：🔵 **实施中**（M5.1–M5.6 落地并进默认 CI，2026-09-27；M5.7 待已训练模型）｜ 阶段：Phase 2 ｜ 负责：解码与后处理组
-> 对应代码：`beatmorph/decoder/`、`beatmorph/io/formats/rpejson/`（写路径）｜ 对应奠基章节：§2、§3.2、§3.6、§9
-> 口径裁定：[RFC-0030](../decisions/RFC-0030-decoder-export-contract-ownership.md)（类型归属 + 六项实现口径，**提案状态**，实现已按该提案落地）
+> 状态：✅ **已完成（2026-12-18 同步）**（M5.1–M5.6 基础闭环及 RFC-0040 格式吸附 / RFC-0044 Hold 容差配对与 `HOLD_ZERO_LENGTH` 去哨兵写出 / RFC-0050 亚泊松硬核排斥与耦合 Hold / RFC-0057 Tier 0 向量化合法域 + 无孤儿队列 + Chord Copula 多押解码均已落地并用于 `C6-v3` 生产导出）｜ 阶段：Phase 2 ｜ 负责：解码与后处理组
+> 对应代码：`beatmorph/decoder/`、`beatmorph/io/formats/rpejson/`（写路径）、`beatmorph/data/phira/export.py` ｜ 对应奠基章节：§2、§3.2、§3.6、§9
+> 口径裁定：[RFC-0030](../decisions/RFC-0030-decoder-export-contract-ownership.md)（已采纳）、[RFC-0040](../decisions/RFC-0040-time-base-and-format-grid.md)、[RFC-0044](../decisions/RFC-0044-structured-spatial-and-hold-duration-heads.md)、[RFC-0050](../decisions/RFC-0050-physical-repulsive-subpoisson-and-coupled-hold-decoder.md)、[RFC-0057](../decisions/RFC-0057-train-inference-consistency.md)；**当前最新实现架构请查阅 [`docs/architecture/02-note-generation-model.md`](../architecture/02-note-generation-model.md) §3**。
 
 # Plan 05 — 解码与合法性后处理（强度场 → 离散事件 → RPEJSON）
 

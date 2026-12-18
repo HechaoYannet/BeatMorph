@@ -1,7 +1,7 @@
 # Plan 02 — 数据流水线：Phira 谱面获取 + RPEJSON 解析 + 质检 + 特征离线提取
 
-> 状态：🟢 **主路径已跑通真实数据**（M1–M12 全部落地；驱动脚本 `scripts/fetch_phira.py` / `scripts/extract_features.py` 已对真实 Phira 库执行全量枚举与选择性下载，产出带 provenance 的清单 + 真实 MERT 特征缓存；逐条证据见 §6 与 §9「实施期裁定」） ｜ 阶段：Phase 1 ｜ 负责：数据组（data-agent）
-> 对应代码：`beatmorph/data/`（`phira/client.py`、`phira/package.py`、`parsers/sniff.py`、`parsers/rpejson.py`、`qc.py`、`pipeline/embed.py`、**`tracks.py` / `dataset.py`**） ｜ 对应奠基章节：§4、§3.2.4、§9
+> 状态：✅ 已完成（2026-12-18 同步：M1–M12 基础落地后，已完成 RFC-0041/0048/0054 五层 `prpr` 运行时清洗 `CLEANING_VERSION=3` 与透明叠线宿主重绑、`BeatMorph-Phira-5.8K-v2` 防泄漏精选、RFC-0046/0049/0054 便携 `v3` 双卷 mmap 窗口缓存与 `uint8_chan` 音频量化、RFC-0051 Leave-One-Window-Out 键型风格先验、RFC-0053 Epoch 动态重遮盖以及 `.pez` 导出打包） ｜ 阶段：Phase 1 ｜ 负责：数据组（data-agent）
+> 对应代码：`beatmorph/data/`（`phira/`、`parsers/`、`pipeline/embed.py`、`audio_align_qc.py`、`qc.py`、`cleaning.py`、`tracks.py`、`window_cache.py`、`window_build.py`、`plan.py`、`dataset.py`） ｜ 对应奠基章节：§4、§3.2.4、§9；**当前最新数据管线架构见 [`docs/architecture/01-contracts-and-data.md`](../architecture/01-contracts-and-data.md) §4**。
 
 ## 1. 目标与范围
 
@@ -31,16 +31,16 @@
 
 | 本计划项 | 奠基依据 | 偏离 | 理由 |
 |----------|---------|------|------|
-| Phira API 全量枚举（9649 / 322 页 / `pageNum ≤ 30`） | [BasePlan §4.1](BasePlan.md)、[phira-dataset-survey.md §2/§3](knowledges/phira-dataset-survey.md) | — | 实测事实，直接采用 |
+| Phira API 全量枚举（9649 / 322 页 / `pageNum ≤ 30`） | [BasePlan §4.1](../BasePlan.md)、[phira-dataset-survey.md §2/§3](../knowledges/phira-dataset-survey.md) | — | 实测事实，直接采用 |
 | 响应键取 `results`（非文档写的 `result`） | 调研 §2.1.1 | — | C 级文档与 A 级实测冲突时**以实测为准** |
-| CDN 支持 HTTP Range → 结构预筛 | [BasePlan §4.1](BasePlan.md)「带宽优化」、调研 §7.6 | — | 全量直抓约 76 GB（推断），Range 预筛压到 ~10 KB/张 |
-| 后缀不可信 / 必须读 `info.yml.chart` / type 两套数字 | [BasePlan §4.2](BasePlan.md)、[RFC-0029 §6](decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | 三类静默陷阱，逐条进里程碑 |
-| RPEJSON → Chart IR（`PhigrosChart`） + beat→秒 | [BasePlan §4.3](BasePlan.md) 流水线图 | — | 时间统一到**秒**（秒域评估，RFC-0029 §7-5） |
-| 解析器**独立实现**（只读行为规范） | [BasePlan §4.4](BasePlan.md)、[RFC-0029 §4.2](decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | prpr **GPL-3.0** / phichain **LGPL-3.0**，逐行移植有衍生作品风险 |
-| 质检：区间校验、越界统计、量纲断言 | [BasePlan §4.3](BasePlan.md)、[phigros-units-and-geometry.md §7.5](knowledges/phigros-units-and-geometry.md) | — | **越界只统计不钳位**（红线 3） |
-| MERT 特征离线提取（75 Hz，元数据随缓存落盘并校验） | [BasePlan §4.3/§7](BasePlan.md)、[RFC-0029 §6-2/§7-2](decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | 帧率**派生量**；缓存元数据是防线 |
-| 去重：同曲多谱为独立样本，但须统计唯一曲目数与重复率 | [BasePlan §4.5](BasePlan.md) | — | 真实 (audio, chart) 对数远小于 9649 |
-| ✅ **数据合规已裁定（2026-08-05）：训练可启动**（原「裁定前不启动训练」的阻塞闸门解除）；**硬约束 =** ① 最终不发布模型权重（裁决前提）② 谱面/音乐可本地落盘但**不得入库** ③ 获取/处理脚本**记录来源与用途** ④ 发布权重前必须重新裁定 | [BasePlan §4.4](BasePlan.md)、[RFC-0029 §7-7/§8.3 Q11b](decisions/RFC-0029-phigros-continuous-chart-generation.md)、CLAUDE.md 红线 5 附注 | — | 项目级风险 R-2 由**决策者**承担；四条硬约束是本模块的工程落点（M8） |
+| CDN 支持 HTTP Range → 结构预筛 | [BasePlan §4.1](../BasePlan.md)「带宽优化」、调研 §7.6 | — | 全量直抓约 76 GB（推断），Range 预筛压到 ~10 KB/张 |
+| 后缀不可信 / 必须读 `info.yml.chart` / type 两套数字 | [BasePlan §4.2](../BasePlan.md)、[RFC-0029 §6](../decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | 三类静默陷阱，逐条进里程碑 |
+| RPEJSON → Chart IR（`PhigrosChart`） + beat→秒 | [BasePlan §4.3](../BasePlan.md) 流水线图 | — | 时间统一到**秒**（秒域评估，RFC-0029 §7-5） |
+| 解析器**独立实现**（只读行为规范） | [BasePlan §4.4](../BasePlan.md)、[RFC-0029 §4.2](../decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | prpr **GPL-3.0** / phichain **LGPL-3.0**，逐行移植有衍生作品风险 |
+| 质检：区间校验、越界统计、量纲断言 | [BasePlan §4.3](../BasePlan.md)、[phigros-units-and-geometry.md §7.5](../knowledges/phigros-units-and-geometry.md) | — | **越界只统计不钳位**（红线 3） |
+| MERT 特征离线提取（75 Hz，元数据随缓存落盘并校验） | [BasePlan §4.3/§7](../BasePlan.md)、[RFC-0029 §6-2/§7-2](../decisions/RFC-0029-phigros-continuous-chart-generation.md) | — | 帧率**派生量**；缓存元数据是防线 |
+| 去重：同曲多谱为独立样本，但须统计唯一曲目数与重复率 | [BasePlan §4.5](../BasePlan.md) | — | 真实 (audio, chart) 对数远小于 9649 |
+| ✅ **数据合规已裁定（2026-08-05）：训练可启动**（原「裁定前不启动训练」的阻塞闸门解除）；**硬约束 =** ① 最终不发布模型权重（裁决前提）② 谱面/音乐可本地落盘但**不得入库** ③ 获取/处理脚本**记录来源与用途** ④ 发布权重前必须重新裁定 | [BasePlan §4.4](../BasePlan.md)、[RFC-0029 §7-7/§8.3 Q11b](../decisions/RFC-0029-phigros-continuous-chart-generation.md)、CLAUDE.md 红线 5 附注 | — | 项目级风险 R-2 由**决策者**承担；四条硬约束是本模块的工程落点（M8） |
 
 **偏离 1（切分口径）**：BasePlan §4.5 只说「同一曲目多张谱视为独立样本」，未规定切分单位。本 plan 规定**按曲目（`name` + `composer` 近似）切分**，同曲多谱必须落在同一 split，否则 val 泄漏；并额外保留一个「同曲跨谱泛化」评测集（train 用某曲 IN 谱、test 用同曲 AT 谱）。依据：调研 §9.2 [8]。
 
@@ -266,7 +266,7 @@ def dataset_stats(table: Path) -> DatasetStats:
 | **M5 ⚠️ 陷阱 3：note type 两套数字** | `note_type_from_rpe(2) is HOLD` 且 `note_type_from_official(2) is DRAG`（同一数字语义相反）；分派**只能由 `sniff_format` 的结果驱动**；构造一个「RPE 内容 + .json 后缀 + 数字 2」的用例，断言解析结果 type == HOLD（而不是被官谱分派成 DRAG） | ✅ `test_note_mapping.py`（含 `above ∈ {0,1,2}` / `isFake` / `isCover`） |
 | **M6 结构语义** | ① 跨层求和：构造两层各给一半位移的夹具，断言最终位移 == 两层之和；② 补洞：事件间存在空隙时，空隙内取值 == 前一事件终值（而不是默认值）；③ 三态归一：`null` 层 / 缺字段 / 缺整段 `eventLayers` 三种输入产出同一 IR；④ `father` 递归：子线位置 == 自身 + 父线位置，成环输入被拒；⑤ beat→秒：`beat2sec(sec2beat(x)) == x` 与反向在 1e-9 容差内，多 BPM 段用例覆盖 | ✅ `test_event_layers.py` + `test_beat_time.py`（往返 1e-9，独立复算比对） |
 | **M7 质检** | 对夹具与**本地落盘（不入库）**的样本跑 `quality_check`：schema 违约样本 100% 进隔离区；越界样本 **`out_of_visible_range > 0` 且 `position_x` 值未被修改**（逐字段比对原 JSON）；分布统计命中调研 §7 的量级（线数中位 30 / 背面 2.4–3.0% / Tap 52–63%）区间内才算通过 | ✅ `test_qc.py`（越界只统计不钳位、逐字段比对原 JSON）；语料级基线区间断言落在 `dataset_stats().corpus_outliers()`，用合成数据单测 |
-| **M8 ✅ 数据合规硬约束（已裁定，2026-08-05）** | **训练可启动**——原「`compliance_gate` 默认关闭 + 训练入口拒绝启动」的**阻塞闸门已解除**，改为执行四条硬约束：① **最终不发布模型权重**（项目级承诺，本模块不产出任何分发物）；② 谱面/音频**允许本地落盘、不得入库**（`.gitignore` 覆盖 `data/**`，仅 `tests/fixtures/**` 入库）；③ 获取与处理脚本**记录来源与用途**（`provenance` 随 manifest 落盘，可追溯到 chart id）；④ **发布权重前必须重新裁定**。验收：① 负样本测试——`data/` 下任何音频/谱面文件试图入库时被 `.gitignore` 拦截（CI 可验）；② 每份 manifest 的 `provenance` 字段非空且通过 schema 校验，缺失即报错；③ 源码级断言：不存在任何「权重发布/分发」代码路径。依据 [BasePlan §4.4](BasePlan.md)、[RFC-0029 §7-7/§8.3 Q11b](decisions/RFC-0029-phigros-continuous-chart-generation.md)、CLAUDE.md 红线 5 附注 | ✅ ①②③ 均有默认 CI 测试（`test_provenance.py`）；`data/**` 已被 `.gitignore` 覆盖（含 features / manifests / audio），`assert_local_only` 守卫对域外路径仍会拦下 |
+| **M8 ✅ 数据合规硬约束（已裁定，2026-08-05）** | **训练可启动**——原「`compliance_gate` 默认关闭 + 训练入口拒绝启动」的**阻塞闸门已解除**，改为执行四条硬约束：① **最终不发布模型权重**（项目级承诺，本模块不产出任何分发物）；② 谱面/音频**允许本地落盘、不得入库**（`.gitignore` 覆盖 `data/**`，仅 `tests/fixtures/**` 入库）；③ 获取与处理脚本**记录来源与用途**（`provenance` 随 manifest 落盘，可追溯到 chart id）；④ **发布权重前必须重新裁定**。验收：① 负样本测试——`data/` 下任何音频/谱面文件试图入库时被 `.gitignore` 拦截（CI 可验）；② 每份 manifest 的 `provenance` 字段非空且通过 schema 校验，缺失即报错；③ 源码级断言：不存在任何「权重发布/分发」代码路径。依据 [BasePlan §4.4](../BasePlan.md)、[RFC-0029 §7-7/§8.3 Q11b](../decisions/RFC-0029-phigros-continuous-chart-generation.md)、CLAUDE.md 红线 5 附注 | ✅ ①②③ 均有默认 CI 测试（`test_provenance.py`）；`data/**` 已被 `.gitignore` 覆盖（含 features / manifests / audio），`assert_local_only` 守卫对域外路径仍会拦下 |
 | **M9 特征离线提取** | 在**本地落盘（不入库，硬约束 ②）**的音频子集上：缓存文件数 == 音频数；抽样加载校验六项全过（plan 01 §3.3）；`meta.rate == MERT_FRAME_RATE_HZ`（派生量，非字面量）；篡改任一元数据字段后加载必须抛错；唯一曲目数（按音频 sha1）与同曲重复率写入 `dataset_stats` | ✅ `test_embed_features.py`（假编码器，六项校验各有负样本）；**2026-09-27 真实权重实跑**：24 首曲目共 48 s（RTX 5070 Laptop 8 GB / 115 W 限功耗），帧数全部满足 `T_seq == round(duration_s × 75)`（例 148.77 s → 11157 帧） |
 | **M10 配对与切分** | 同曲多谱进同一 split（用含同曲 2 张谱的样本断言）；产出 train/val/test 三份清单，**曲目集合两两不相交**；另产出一份「同曲跨谱泛化」评测集（同曲不同难度）；报告真实 (audio, chart) 对数（< 9649） | ✅ `test_pairs_split.py` + `tests/integration/test_pipeline_min.py`（同曲同 split、曲目集合两两不相交、同曲跨谱泛化集）；**2026-09-27 真实清单实跑**：语料级 `stats.json` 已产出（唯一曲目 / 同曲重复率 / 判定线分布 / 越界率，见 §9）。⚠️ 本轮修掉一个**跨模块往返 bug**：`build_pairs` 曾把**已解析**的 `chart_path` 写进清单，`ChartPairDataset` 再拼一次 chart_dir ⇒ 20/20 行判「谱面缺失」，门禁装配直接失败（回归测试已锁定该往返） |
 
@@ -274,7 +274,7 @@ def dataset_stats(table: Path) -> DatasetStats:
 
 | **M12 驱动脚本 + 真实拉取**（本轮新增） | ① 枚举 → 预筛 → 选择性下载 → 解析 → 质检 → 清单 全链路可由**一条命令**重跑且可续跑；② 每份清单带 provenance（来源 / 查询 / 时间 / 用途 / 脚本与版本）；③ 拒收（sniff / parse / qc）与网络失败**分别记账**；④ 音频按内容 sha1 去重；⑤ 真实库实跑：格式分布 / 唯一曲目 / 同曲重复率 / 越界率 / 共格最小间距 / 同刻并发上限 | ✅ `scripts/fetch_phira.py`（`meta` / `fetch` / `pairs` / `stats` / `all`）+ `scripts/extract_features.py`；`tests/unit/scripts/`（42 项，全部离线：假 Phira 客户端用本地 zip 提供 Range 语义）；**实跑**见 §9「实施期裁定」 |
 
-> **G1–G4 门禁义务说明**：本模块**不引入训练目标或损失**，故无 G1–G4 全绿义务；它是 **G4 的数据侧落点**——帧率、单位、形状三项派生断言在 M7/M9 内以**默认 CI 契约测试**形式落地。任何消费本模块数据的新训练目标（`field/` / `generation/` 的 plan）在扩大数据规模之前必须先跑通 G1–G4（`beatmorph/infra/sanity.py`，[BasePlan §9](BasePlan.md)）。
+> **G1–G4 门禁义务说明**：本模块**不引入训练目标或损失**，故无 G1–G4 全绿义务；它是 **G4 的数据侧落点**——帧率、单位、形状三项派生断言在 M7/M9 内以**默认 CI 契约测试**形式落地。任何消费本模块数据的新训练目标（`field/` / `generation/` 的 plan）在扩大数据规模之前必须先跑通 G1–G4（`beatmorph/infra/sanity.py`，[BasePlan §9](../BasePlan.md)）。
 
 ## 7. 风险与缓解
 
@@ -307,7 +307,7 @@ def dataset_stats(table: Path) -> DatasetStats:
 ## 9. 开放问题
 
 1. **Q-1 全库精确格式占比**：现有 283 张抽样为 RPE 97.2% / PEC 2.5%，且 PEC 在旧谱面上占比更高（4.4%）。全库值只能由 M1 + 预筛给出——**在拿到全库数字之前，不得据抽样比例设过滤规则**。
-2. **Q-3 唯一曲目数与同曲重复率**：完全未统计，直接决定真实 (audio, chart) 对数。M9 用音频 sha1 去重给出；该数字会影响「全量 9649」这一规模叙事，须回写 [phira-dataset-survey.md](knowledges/phira-dataset-survey.md)。
+2. **Q-3 唯一曲目数与同曲重复率**：完全未统计，直接决定真实 (audio, chart) 对数。M9 用音频 sha1 去重给出；该数字会影响「全量 9649」这一规模叙事，须回写 [phira-dataset-survey.md](../knowledges/phira-dataset-survey.md)。
 3. **Q-2 限流策略**：未观测到 `X-RateLimit-*` 或 `Retry-After`，但「未观测到」不等于「没有」。`REQUEST_INTERVAL_S = 0.5` 只是自保值，是否足够未查证；大规模抓取前应做小规模速率探测。
 4. ~~**Q-16 同刻跨线并发上限**：未统计~~ **✅ 已统计（2026-09-27 第三轮，见下方「离群值口径复核」）**：全库中位 4 / p99 39；头部值 12012 是 6 张「音符墙」退化谱面造成的，**不得**用作并发上限。
 5. ~~**共格碰撞率决定 `RPE_X_GRID_BINS`**：同线 + 同刻 + 同侧的最小 |ΔpositionX| 尚未统计~~ **✅ 已统计（同上）**：72.5% 的谱面最小间距为 0.0 ⇒「不共格所需 N」不可达；且现口径**漏了 type 通道**，把碰撞率夸大约 2.3 倍。N 只能按碰撞率–N 曲线选（plan 03 §9-7）。

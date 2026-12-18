@@ -1,6 +1,6 @@
 # 数据集卡（Dataset Card）：`BeatMorph-Phira-3K-v1`（3,000 精选 Phigros 社区谱面数据集）
 
-> 状态：**已抽选落地 & 本地 v3 缓存 / CUDA 门禁全绿（2026-12-12）** ｜ 编制与落地日期：2026-12-11 ~ 2026-12-12 ｜ 实得规模：**3,000** 张精选 RPEJSON + 75 Hz MERT 音频配对
+> 状态：**已冻结作 Volume-0 基础集**（2026-12-15 起生产训练已通过增量 `+2,800` 谱扩展为 **`BeatMorph-Phira-5.8K-v2`**，`CLEANING_VERSION=3`，见 [RFC-0054](../decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) 与 [docs/architecture/01-contracts-and-data.md](../architecture/01-contracts-and-data.md)） ｜ 编制与落地日期：2026-12-11 ~ 2026-12-12 ｜ `3K-v1` 规模：**3,000** 张精选 RPEJSON + 75 Hz MERT 音频配对
 > 关联：[phira-dataset-survey.md](phira-dataset-survey.md) ｜ [phigros-format.md](phigros-format.md) ｜ [RFC-0041](../decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md) ｜ [RFC-0048](../decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) ｜ [RFC-0049](../decisions/RFC-0049-portable-compact-window-cache-v3-and-amd-training.md) ｜ [RFC-0051](../decisions/RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md)
 > **事实纪律**：本文第 1–5 节包含设计规范与 **2026-12-12 实抽实测值**（均源自 `data/processed/curate_3000_report.json`、`pairs_3000_v1.json`、`verify_window_cache_manifest` 及 `runs/gates_3000_v3_standalone/20261211-192055/gates.txt`）。
 

@@ -1,11 +1,11 @@
 # AGENTS.md — 子 Agent 协作约定
 
 > 本文件约束在 BeatMorph 仓库中工作的多个 AI agent（subagent / Claude Code 会话）如何分工与防冲突。
-> **v3.0（2026-08-05）**：随 RFC-0029 范式迁移更新（目标 osu!mania 4K → Phigros）。
+> **v3.1（2026-12-18）**：同步 `beatmorph-liner/` 判定线表演子包、`plugins/phira-preview/` 原生预览插件与 RFC-0043..0057 训练/评测口径。
 
 ## 1. 总原则
 
-- **最高权威是 [CLAUDE.md](CLAUDE.md) 与 [docs/BasePlan.md](docs/BasePlan.md)**（v3.0）。任何 agent 进入仓库前默认遵守 CLAUDE.md 红线。
+- **最高权威是 [CLAUDE.md](CLAUDE.md)、[docs/BasePlan.md](docs/BasePlan.md) 与 [docs/architecture/](docs/architecture/README.md)**。任何 agent 进入仓库前默认遵守 CLAUDE.md 红线。
 - **只通过 `core/contracts` 通信**，不跨模块直连类型。
 - **不擅自越权**：偏技术选型、改契约、改 plan 必须开 RFC（[docs/decisions/](docs/decisions/README.md)），不得由 agent 私自决定。
 - **不确定的事实先查 [docs/knowledges/](docs/knowledges/)**（格式 RPEJSON / 单位几何 / 数据集 / 文献），那里的每条结论都有来源分级（A=源码或官方文档，B=社区 wiki，C=二手）与显式存疑清单。**查不到就写"未查证"，不要猜。**
@@ -22,6 +22,8 @@
 | decoder-agent | `beatmorph/decoder/`, `tests/unit/decoder/` | 05 |
 | eval-agent | `beatmorph/eval/`, `tests/unit/eval/` | 06 |
 | infra-agent | `beatmorph/infra/`, `beatmorph/cli/`, `beatmorph/api/`, `configs/` | 07 / 08 |
+| liner-agent | `beatmorph-liner/`（独立零侵入子包，严禁反向改动主仓 `beatmorph/`） | `beatmorph-liner/docs/` |
+| preview-plugin-agent | `plugins/phira-preview/`（GPL-3.0-only 独立预览插件，严禁混入主包） | `plugins/phira-preview/README.md` |
 
 > **v2.x 旧角色已退役**：tokenizer-agent、planner-agent、rag-agent、align-agent（随 RFC-0029 退出主路径，旧实现归档 `archive/osu-mania` 分支）。
 
@@ -41,7 +43,7 @@
 
 - 对应 `tests/unit/<module>/` 有可过测试；**契约级测试不得依赖权重或 GPU**。
 - 更新所属 plan 的「里程碑」勾选与「状态」图例。
-- **新增任何训练目标/损失时，先跑通门禁**（`beatmorph/infra/sanity.py`：G1 单 batch 过拟合 / G3 常数基线 / G4 契约断言；原 G2 打乱标签对照已随 [RFC-0037](docs/decisions/RFC-0037-remove-g2-and-per-event-loss.md) 删除，其命题由 val 的 held-out 置换对照 `val/nll_shuffled_delta` + `val/ratio` 承担），结果写入训练日志。**门禁未绿不得扩大数据规模**；任一 val 点 `val/ratio >= 1` 或 `val/nll_shuffled_delta <= 0` ⇒ 该 run 的扩规模结论作废。
+- **新增任何训练目标/损失时，先跑通门禁**（`beatmorph/infra/sanity.py`：G1 单 batch 过拟合 / G3 常数基线 / G4 契约断言；原 G2 打乱标签对照已随 [RFC-0037](docs/decisions/RFC-0037-remove-g2-and-per-event-loss.md) 删除，其命题由 val 的 held-out 置换对照 `val/nll_shuffled_delta` + `val/ratio` 承担，生产训练损失已按 [RFC-0043](docs/decisions/RFC-0043-unbiased-measure-loss-and-continuous-masking.md) 采用条件测度无偏归一化 `loss_reduction="measure"`，盲态选模同步跟踪 `val/blind_ratio`），结果写入训练日志。**门禁未绿不得扩大数据规模**；任一 val 点 `val/ratio >= 1` 或 `val/nll_shuffled_delta <= 0` ⇒ 该 run 的扩规模结论作废。
 - 若引入偏离 BasePlan 的决策，开 RFC 至 `docs/decisions/`。
 - 运行 `make lint && make test-fast` 自检。
 - **物理常量一律写成派生式**（如 `RPE_STAGE_WIDTH / N`、`MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT`），**禁止硬编码具体数字**（CLAUDE.md 红线 7）。

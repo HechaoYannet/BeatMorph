@@ -1,5 +1,7 @@
 # BeatMorph 研究综合报告（2026-11-08）
 
+> **历史阶段报告（已闭环）**：本报告所提诊断与机制建议已全部经 [RFC-0041](decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md) – [RFC-0045](decisions/RFC-0045-cross-window-grad-accum-and-unbiased-clipping.md) 裁定落地，随后系统继续演进至 [RFC-0057](decisions/RFC-0057-train-inference-consistency.md) v3。当前最新架构请直接查阅 [`docs/architecture/`](architecture/README.md)。
+
 ## 训练不稳定诊断 · 稀疏性与离散假设 · 目标有效性与机制矩阵
 
 > **撰写**：lead（agent 主会话）；协作子 agent：log-miner（日志考古）、rl-assessor（RL 评估）、lit-audit（文献逐字核对）、wiring-audit（仓内机制盘点）、mechanism-sweep（运行时机制覆盖矩阵）。

@@ -1,5 +1,7 @@
 # Phigros谱面生成技术参考文档
 
+> ⚠️ **已废弃的早期头脑风暴草稿（非权威）**：本文写于 RFC-0029 正式定案之前，包含多项已被证伪或否决的早期假设（例如将 MERT 帧率误记为 50 Hz——实际派生值为 75 Hz；以及单线 2D 高斯热图 + Sigmoid/BCE 路线）。**请勿依据本文实施开发**，当前系统架构请查阅 [`docs/architecture/`](../architecture/README.md) 与 [`docs/BasePlan.md`](../BasePlan.md)。
+
 ## 使用社区预训练音乐特征提取模型的完整技术方案
 
 

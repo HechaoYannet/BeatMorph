@@ -1,6 +1,8 @@
 # BeatMorph-Liner 编排小语言模型（LLM）微调全栈基建
 
-> 状态：**Step 2/3 全栈基建落地，真实语料 SFT 先导实验与 G1/G3/G4 门禁全部通过**
+> **阶段存档说明**：本文件记录早期 871 词元节拍域小模型基建（`beatmorph_liner.llm`）；最终收尾生产架构已升级为 `route_b/` 稀疏注意力轨迹模型 + `agent/` FSM 视觉编排 Agent + `finetune/` 低显存 `Q8_0` GGUF LoRA/RLVR 管线，详见 [`../README.md`](../README.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
+> 状态：**Step 2/3 先导基建存档**
 > 模块目录：[beatmorph_liner.llm](../src/beatmorph_liner/llm/__init__.py) ｜ 先导脚本：[run_llm_pilot.py](../scripts/run_llm_pilot.py) ｜ 单元测试：[test_llm_infra.py](../tests/test_llm_infra.py)
 
 ---
@@ -31,7 +33,7 @@
 & $PY beatmorph-liner/scripts/run_llm_pilot.py --train-limit 240 --val-limit 40 --epochs 18 --batch-size 8 --workers 8
 ```
 
-产物落盘于 `outputs/liner_sft_pilot/`（[pilot_summary.json](../../outputs/liner_sft_pilot/pilot_summary.json)）：
+产物落盘于 `outputs/liner_sft_pilot/`（`pilot_summary.json`）：
 
 | 指标 | 实测数值 | 说明 / 门槛 |
 | :--- | --: | :--- |

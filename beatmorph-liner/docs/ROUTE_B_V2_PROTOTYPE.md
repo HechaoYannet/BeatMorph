@@ -1,5 +1,7 @@
 # Route B v2（路线乙 v2）：冻结 Omni 导演 + 全曲稀疏注意力编排原型报告
 
+> **阶段存档说明**：本报告记录 Route B 一期原型交付（`7c837bc`）；二期双轨表演、AST 沙盒、人类母题 RAG、多模态 Omni/NL 编辑、极简 FSM 视觉 Agent、Q8 RLVR 与 `LinerEval v3.3` 已全部交付并合入 `main`（`6e69244`），详见 [`ROUTE_B_V3_DESIGN.md`](ROUTE_B_V3_DESIGN.md)、[`CHOREO_AGENT.md`](CHOREO_AGENT.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
 > **日期**：2026-12-16 ｜ **工作区**：`beatmorph-liner/`（严格零侵入主仓 `beatmorph/` 与根配置）
 > **隔离协议**：严格盲隔离 `LinerEval v3`（全流程未读取、未导入、未调用 `eval.py` / `st_jefield.py` / `eval_v3_reference.json` / `EVALUATION_STANDARD.md` / `outputs/liner_eval_v3_calib/`）；全部训练、选模与诊断仅基于真实人类高分 Phira 谱面的编译无关物理目标重构损失、强制健全性门禁与导出物理遥测。
 > **Stage-1 音符生成权重**：`DEFAULT_3K_CHECKPOINT`（`D:\otherProject\BeatMorph\runs\phigros_masked_3k_20ep\20261213-remask-ep7\checkpoints\best.pt`，与 `HFSM-v0.3` 同口径公平对比）。
@@ -42,7 +44,7 @@
 
 ### 2.1 强制训练与 Held-out 消融门禁（RTX 5070 Laptop GPU，全部 PASS）
 
-记录落盘于 [train_report.json](../../outputs/liner_route_b_v2/train_report.json)，最优权重落盘于 `outputs/liner_route_b_v2/best_route_b_v2.pt`（Epoch 7 EMA）：
+记录落盘于 `train_report.json`，最优权重落盘于 `outputs/liner_route_b_v2/best_route_b_v2.pt`（Epoch 7 EMA）：
 
 | 门禁项目 | 判据 | 实测读数 | 状态 |
 | :--- | :--- | :--- | :-: |
@@ -74,7 +76,7 @@
 
 ## 3. 端到端导出产物与物理遥测汇总（Round-4）
 
-全部 6 份导出产物均通过红线 6 合法性校验（`legal=True`, `violations=0, edits=0`）与 Phira 引擎完整性校验（`RPEVersion=140`, `all_tracks_start_at_zero=True`, `l1_has_no_alpha_or_speed=True`），汇总落盘于 [export_summary.json](../../outputs/liner_route_b_v2/export_summary.json)：
+全部 6 份导出产物均通过红线 6 合法性校验（`legal=True`, `violations=0, edits=0`）与 Phira 引擎完整性校验（`RPEVersion=140`, `all_tracks_start_at_zero=True`, `l1_has_no_alpha_or_speed=True`），汇总落盘于 `export_summary.json`：
 
 | 导出目标 | 导演风格 | 音符数 (`L1/L2/L3`) | `w35_f1` / `f3p` | `vis_work<=1` / `>=3` | 近距射线穿越 `aw / bw` | 双线质心距 `d_hit_p50` | 并发平行高亮 `max / >2` | 多线模式分布 (`TB/CV/OL/SW/SH`) | `G8` (`G4` / 母题) | `drop_kin` / 合法性 |
 | :--- | :--- | :---: | :---: | :---: | :---: | --: | :---: | :---: | :---: | :-: |

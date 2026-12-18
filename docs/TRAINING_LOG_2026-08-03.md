@@ -1,8 +1,10 @@
 # BeatMorph 训练小记 — Phase 1 首次跑通
 
-> 日期：2026-08-03  
-> 设备：Windows 11 + NVIDIA RTX 5070 Ti Laptop GPU  
-> 数据规模：50 set（sayobot 下载 / 119 个 4K mania 谱面通过质量过滤）  
+> **历史存档（v2.x osu!mania 阶段）**：本记录对应 2026-08-03 的 v2.x `DensityPlanner` / `sayobot` 实验（该范式已归档至 `archive/osu-mania`，并由 [POSTMORTEM-2026-08-05](POSTMORTEM-2026-08-05-frame-rate-misalignment.md) 复盘）。当前生产架构与训练操作请查阅 [`docs/architecture/`](architecture/README.md) 与 [`docs/TRAINING.md`](TRAINING.md)。
+
+> 日期：2026-08-03
+> 设备：Windows 11 + NVIDIA RTX 5070 Ti Laptop GPU
+> 数据规模：50 set（sayobot 下载 / 119 个 4K mania 谱面通过质量过滤）
 > 目标：验证全链路可行性（环境→数据→提取→训练）
 
 ---
@@ -42,37 +44,37 @@ loss 从初始约 1.8 降至 0.369，收敛正常。阶段 1 密度规划模块�
 
 ### Bug 1：MERT 采样率错误
 
-**文件**：`beatmorph/audio/encoder/mert.py:36`  
-**现象**：`ValueError: was trained using a sampling rate of 24000`  
-**原因**：`_TARGET_SR = 16000`，但 MERT-v1-330M 实际训练采样率为 24kHz  
+**文件**：`beatmorph/audio/encoder/mert.py:36`
+**现象**：`ValueError: was trained using a sampling rate of 24000`
+**原因**：`_TARGET_SR = 16000`，但 MERT-v1-330M 实际训练采样率为 24kHz
 **修复**：改为 `_TARGET_SR = 24000`；同步修改 `embed.py` 的 `_load_audio_resampled` 默认值
 
 ### Bug 2：张量维度错配
 
-**文件**：`beatmorph/audio/encoder/mert.py:157`  
-**现象**：`RuntimeError: Expected 2D/3D input to conv1d, got [1, 1, 1, 120000]`  
-**原因**：传入 2D `[1, samples]` 给 Wav2Vec2 特征提取器，新版 transformers 增加了 channel 维导致 4D  
+**文件**：`beatmorph/audio/encoder/mert.py:157`
+**现象**：`RuntimeError: Expected 2D/3D input to conv1d, got [1, 1, 1, 120000]`
+**原因**：传入 2D `[1, samples]` 给 Wav2Vec2 特征提取器，新版 transformers 增加了 channel 维导致 4D
 **修复**：squeeze 到 1D 后传入 featurizer，输出后再归一化到 2D
 
 ### Bug 3：FP16 类型不匹配
 
-**文件**：`beatmorph/audio/encoder/mert.py:171`  
-**现象**：`Input type (FloatTensor) and weight type (HalfTensor) should be the same`  
-**原因**：特征提取器输出 float32，但 MERT 主干是 fp16  
+**文件**：`beatmorph/audio/encoder/mert.py:171`
+**现象**：`Input type (FloatTensor) and weight type (HalfTensor) should be the same`
+**原因**：特征提取器输出 float32，但 MERT 主干是 fp16
 **修复**：`input_values.to(dtype=dtype, device=wav.device)` 先转 dtype 再送入 backbone
 
 ### Bug 4：BPM 时间点负值崩溃
 
-**文件**：`beatmorph/io/formats/osu.py:272`  
-**现象**：`ValidationError: BpmPoint.time should be >= 0 (input_value=-0.016)`  
-**原因**：部分 .osu 文件 timing points 有微小负时间  
+**文件**：`beatmorph/io/formats/osu.py:272`
+**现象**：`ValidationError: BpmPoint.time should be >= 0 (input_value=-0.016)`
+**原因**：部分 .osu 文件 timing points 有微小负时间
 **修复**：`time_s = max(0.0, time_ms / 1000.0)`
 
 ### Bug 5：MERT 输出维度不匹配
 
-**文件**：`beatmorph/core/contracts/tensors.py:70` + `configs/model/planner.yaml:8`  
-**现象**：embedding 实际 1024 维，但模型配置 768 维  
-**原因**：`MERT_DEFAULT_FEAT_DIM = 768`，但 v1-330M 所有层 hidden_size=1024  
+**文件**：`beatmorph/core/contracts/tensors.py:70` + `configs/model/planner.yaml:8`
+**现象**：embedding 实际 1024 维，但模型配置 768 维
+**原因**：`MERT_DEFAULT_FEAT_DIM = 768`，但 v1-330M 所有层 hidden_size=1024
 **修复**：常量改为 1024，模型 dim 同步改为 1024
 
 ---

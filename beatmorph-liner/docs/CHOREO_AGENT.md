@@ -5,7 +5,7 @@
 Natural-language choreography editing should **not** invent a rigid 10-enum JSON patch language that caps artistic expressiveness. Instead, any frontier multimodal LLM (or coding agent such as Antigravity / Claude Code / Codex) can author **exact, mathematically expressive Python choreography** directly against a clean, invariant-safe API (`StageCanvas`) while interacting with a jailed workspace through **7 minimal primitive tools** governed by an explicit **Finite-State Machine (FSM)** and a portable **`SKILL.md`**.
 
 - **Zero framework bloat**: Pure Python stdlib (`urllib.request`, `subprocess`, `json`, `pathlib`, `re`) + existing repo dependencies (`pydantic`, `numpy`, `matplotlib`, `beatmorph`). No LangChain, LlamaIndex, or CrewAI.
-- **CPU-only & safe**: Compilation runs in an isolated CPU-only subprocess (`CUDA_VISIBLE_DEVICES=""`, API keys stripped, hard 15 s timeout) against frozen Stage-1 playable notes.
+- **CPU-only & safe**: Compilation runs in an isolated CPU-only subprocess (`CUDA_VISIBLE_DEVICES=""`, API keys stripped, default `45 s` timeout via `DEFAULT_COMPILE_TIMEOUT_S`) against frozen Stage-1 playable notes.
 - **Universal**: Works with OpenAI-compatible commercial APIs, Google Gemini native API, local `llama-server` GGUF endpoints, AND directly as a standalone skill (`skills/phigros-choreography-editor/SKILL.md`) in any general coding agent.
 
 ---
@@ -47,7 +47,7 @@ Natural-language choreography editing should **not** invent a rigid 10-enum JSON
 | `src/beatmorph_liner/agent/canvas.py` | `StageCanvas` & chainable `LineHandle` Python API (`add_classic_line`, `add_pivot_rig`, `add_extended_line`, `mute_existing_decor_in_range`, `add_rag_clip`, `add_camera_offset`, `scale_x_for_px`). Enforces RPE v140, `[0, 0, 1]` full coverage, L1 no-`alpha`/`speed`, and bit-identical classic fallback when `enable_extended=False`. |
 | `src/beatmorph_liner/agent/workspace.py` | Jailed `ChoreoWorkspace` (`base_chart.json`, `audio_outline.json`, `rag_catalog.json`, `choreography.py`, `.history/`, `previews/`), strict path jail, automatic numbered backup snapshots & `rollback()`, isolated subprocess `compile_and_check()`, and headless Phira-faithful PNG contact-sheet renderer (`render_preview`). |
 | `src/beatmorph_liner/agent/tools.py` | `ToolResult` & `ChoreoToolRegistry` exporting OpenAI `tools` and Gemini `functionDeclarations` schemas for the 7 primitives (`read_file`, `grep_file`, `edit_file`, `inspect_audio`, `compile_and_check`, `render_preview`, `finish`). |
-| `src/beatmorph_liner/agent/fsm_agent.py` | `ChoreographyFSMAgent`, `AgentState`, `AgentLLMConfig`, deterministic transition table `transition_state()`, provider-agnostic HTTP tool-calling (OpenAI-compat, Gemini native, local GGUF + JSON text fallback), multimodal PNG vision injection, duplicate-call guard, and failure rollback. |
+| `src/beatmorph_liner/agent/fsm_agent.py` | `ChoreographyFSMAgent`, `AgentState`, `AgentLLMConfig`, deterministic transition table `transition_state()`, provider-agnostic HTTP/SSE tool-calling (`deepseek` with SSE streaming & reasoning passback, `openai_compat`, `gemini_native`, `local_gguf` + JSON text fallback), multimodal PNG & `--cover-image` vision injection, duplicate-call guard, and failure rollback. |
 | `skills/phigros-choreography-editor/SKILL.md` | Self-contained portable Phigros choreography skill (RPE physics, playability & peripheral extended laws, `StageCanvas` cookbook, 5-step workflow). |
 
 ---
@@ -96,7 +96,8 @@ python -m beatmorph_liner.cli agent-init \
   --rag-dir outputs/liner_rag_v3 \
   --work-dir outputs/choreo_edit_session
 
-# 2. Run FSM editing loop with DeepSeek vision (`deepseek-flash`, reads $DEEPSEEK_API_KEY)
+# 2. Run FSM editing loop with DeepSeek vision (`deepseek-flash`, SSE streaming + reasoning passback, reads $DEEPSEEK_API_KEY)
+#    Optional flags: --cover-image <img.png> --max-tokens <N> --timeout-s <S> --reasoning-effort <level>
 python -m beatmorph_liner.cli agent-edit \
   --work-dir outputs/choreo_edit_session \
   --instruction "将 45s-65s 替换为 4 线对称 PivotRig 旋转光环，并在 42s 铺垫加左右外围脉冲" \
@@ -120,7 +121,7 @@ python -m beatmorph_liner.cli agent-edit \
 
 1. **Path Jail**: `resolve_jailed_path` rejects absolute paths, `..` traversal, symlink escapes, edits to immutable JSON/meta files (`base_chart.json`, `audio_outline.json`, `rag_catalog.json`, `workspace_meta.json`, `compiled_chart.json`, `chart.json`), and writes into `.history/` or `previews/`.
 2. **Rollback Safety**: Every `edit_file` writes a numbered backup `.history/v{NNN}_choreography.py`. If the FSM fails while `choreography.py` is dirty, it automatically restores the last known-good snapshot (`last_good_choreography.py` or `v000_choreography.py`).
-3. **Subprocess Isolation**: `compile_and_check` executes user/LLM Python in a fresh CPU-only child process (`CUDA_VISIBLE_DEVICES=""`, secret API env vars stripped, timeout `15 s`).
+3. **Subprocess Isolation**: `compile_and_check` executes user/LLM Python in a fresh CPU-only child process (`CUDA_VISIBLE_DEVICES=""`, secret API env vars stripped, default timeout `45 s` via `DEFAULT_COMPILE_TIMEOUT_S`).
 4. **Hard Finish Guard**: `finish()` is rejected whenever `choreography.py` has uncompiled edits or failed any hard invariant (`legal`, `notes_preserved`, `rpe_version >= 140`, `all_tracks_start_at_zero`, `l1_no_alpha_speed`, `father_dag_acyclic`, `extended_classic_fallback_ok`).
 
 ---

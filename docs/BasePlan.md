@@ -1,9 +1,9 @@
 # Phigros 谱面自动生成系统 — 技术选型文档（奠基版）
 
-> **文档版本**：v3.0（RFC-0029 修宪：目标 osu!mania 4K → **Phigros**；生成范式 → **判定线局部系多线标记点过程 + 掩码补全**）
-> **更新日期**：2026-08-05
-> **核心设计哲学**：**自监督理解取代显式标注** —— 模型从社区海量自制谱中自主学习创作规律，人只需提供极简控制信号（难度 + 判定线运动条件 + 可选参考风格）。
-> **权威顺序**：本文件 → [RFC-0029](decisions/RFC-0029-phigros-continuous-chart-generation.md)（本版的完整论证）→ [docs/knowledges/](knowledges/)（格式/单位/数据/文献事实）。
+> **文档版本**：v3.1（在 v3.0 / RFC-0029 奠基范式之上，同步 2026-12-18 前 RFC-0039..0057 v3 音符主干演进、`beatmorph-liner` 判定线路径与谱面表演收尾及 `plugins/phira-preview` 实时预览）
+> **更新日期**：2026-12-18
+> **核心设计哲学**：**自监督理解取代显式标注** —— 模型从社区海量自制谱中自主学习创作规律，人只需提供极简控制信号（难度 + 可选风格/自然语言编排提示或判定线条件）。
+> **阅读导航**：当前纯描述性实现架构见 **[`docs/architecture/`](architecture/README.md)**；范式奠基论证见本文件与 [RFC-0029](decisions/RFC-0029-phigros-continuous-chart-generation.md)；详细工程决策见 [RFC 总表](decisions/README.md)；格式/单位/数据/文献事实见 [docs/knowledges/](knowledges/)。
 
 ---
 
@@ -304,12 +304,12 @@ API 枚举（322 页元数据）→ Range 抓包 → 解压 → info.yml 定位�
 | 语言 | Python 3.11 | |
 | 包管理 | `uv` | 锁文件统一，跨设备可复现 |
 | 深度学习 | PyTorch 2.5+ | bf16 混合精度 |
-| 训练框架 | PyTorch Lightning | 单卡起步，多卡转 FSDP |
-| 配置管理 | Hydra | configs/ 组合式 |
-| 数据存储 | Parquet / JSONL + 外部存储 | 大规模 embedding 按 set 去冗余 |
-| 实验追踪 | TensorBoard（`wandb.entity=null`） | |
-| **训练硬件（推荐）** | 单卡 ≥ 16GB 显存起步 | 上下文是段落级而非全曲，非 LLM 级算力 |
-| **推理硬件（最小）** | 1 × T4 | |
+| 训练框架 | 原生 PyTorch（`beatmorph/infra/train_loop.py`）+ ROCm/Triton 融合热路径 | 支持单卡 CUDA（8 GB）与云端 ROCm（AMD W7900D 48G）；Lightning 仅留可选封装 |
+| 配置管理 | OmegaConf 严格结构化 Schema（`configs/*.yaml`） | 启动期 fail-closed 校验 |
+| 数据存储 | 便携 `v3` 双卷 mmap 窗口缓存（`uint8_chan` 音频 + CSR 计数 + 位压缩合法域） | `BeatMorph-Phira-5.8K-v2`（不入库） |
+| 实验追踪 | TensorBoard + `logs/loss_history.jsonl`（权威记录） | W&B 可选关闭 |
+| **训练硬件（推荐）** | 本地单卡 ≥ 8 GB / 云端单卡 48 GB（如 W7900D） | `6L-256d (18.47M)`，支持 `bf16-mixed` + EMA |
+| **推理硬件（最小）** | 单卡消费级 GPU（`beatmorph-liner` 表演重编纯 CPU `< 2 s`） | 本地原生 `prpr` 预览见 `plugins/phira-preview/` |
 
 > **环境纪律（2026-08-05 教训）**：`.venv` 曾因指向已删除的 conda 环境而整体不可用，导致"唯一能证伪帧率的测试"长期无法运行。**环境可用性本身是质量门禁的一部分**。
 
@@ -330,25 +330,25 @@ API 枚举（322 页元数据）→ Range 抓包 → 解压 → info.yml 定位�
 
 ## 7. 分阶段实施路线图
 
-### Phase 1：地基（当前）
-1. ~~裁定数据合规~~ ✅ **已裁定**（2026-08-05）：风险由决策者承担；**硬约束 = 最终不发布权重**；训练可启动；
-2. 全库预筛：322 页元数据 + 9649 次 Range 抓取 → 补齐全库格式/判定线数/唯一曲目率分布；
-3. **RPEJSON 解析器**（独立实现，只读规范）→ Chart IR + beat→秒换算；
-   - 微缩夹具：`chart/1000`（标准 RPE）+ **`chart/7039`**（伪装成 `.json` 的 PEC，专测后缀陷阱）；
-4. 契约断言落地：`above ∈ {0,1,2}`、`type ∈ {1,2,3,4}`、`|positionX| <= 675`、`1 <= len(eventLayers) <= 5`、帧率派生断言；
-5. MERT 特征离线提取（元数据随缓存落盘并在加载时校验）。
+> **v3.1 当前进展（2026-12-18）**：Phase 1 与 Phase 2 核心链路已全部落地，且**判定线路径与谱面表演子系统（`beatmorph-liner/`）已研究收尾并合入 `main`**，原生 `prpr` 预览插件（`plugins/phira-preview/`）已入库。完整当前实现架构见 [`docs/architecture/`](architecture/README.md)。
 
-### Phase 2：强度场与主线跑通
-6. `field/` 模块：强度场网格化、目标构建、**两条积分路径 + 一致性测试**；
-7. 掩码补全 Encoder-Decoder 骨架 + **门禁全绿（G1/G3/G4；原 G2 已随 RFC-0037 删除）**；
-8. **B1-B6 对照臂**（尤其 B4 自回归上界）；
-9. 解码双路径（`find_peaks` / Ogata thinning）+ 合法性后处理；
-10. 首版可玩 RPEJSON + 内部人评。
+### Phase 1：地基（✅ 已完成）
+1. ✅ **数据合规裁定**（2026-08-05）：风险由决策者承担；硬约束 = 最终不发布权重；
+2. ✅ 全库拉取、内容嗅探、RPEJSON 独立解析与 `prpr` 运行时五层清洗（`CLEANING_VERSION=3`，RFC-0041/0048/0054）；
+3. ✅ 契约常量派生与静态断言体系落地（`core/contracts/` + `infra/derive.py`）；
+4. ✅ MERT-v1-330M 离线特征提取（75 Hz 派生校验）与 `BeatMorph-Phira-5.8K-v2` 双卷 `v3` 便携窗口缓存（`uint8_chan`）。
 
-### Phase 3：对齐与产品化（待重估）
-11. DPO 偏好对齐 / 风格检索（RFC-0029 未涉及，须立 RFC）；
-12. 推理加速（Flow Matching 蒸馏备选）；
-13. API / Demo。
+### Phase 2：强度场主线、表演编排与端到端闭环（✅ 核心主干与表演研究均已落地）
+5. ✅ `field/` beat-aligned `1/48` 拍网格、唯一时间换算与双路径泊松积分；
+6. ✅ `generation/` `6L-256d (18.47M)` 掩码补全主干：Peri-LN + AdaLN-Zero + QK-Norm + 1D-RoPE + 轴向跨线 + 多尺度非对称 Audio-ALiBi + 舞台守恒路由 + 结构化空间通道头 + ROCm Triton 热路径（RFC-0042..0055）；
+7. ✅ 无偏条件测度泊松 NLL（`loss_reduction="measure"`）、$\mathbb{Z}_2$ 水平镜像、四路训推一致性训练（自生成展开 / DF 噪声前缀 / 噪声可见）与双优快照（`best.pt` + `best_blind.pt`，`C6-v3` 盲态 `val/blind_ratio = 0.44745`，RFC-0043/0056/0057 v3）；
+8. ✅ `decoder/` + `io/formats/rpejson/` + `data/phira/export.py`：8 步分层揭示（`holdsafe_counts`）、亚泊松硬核排斥 Ogata + Chord Copula + 耦合 Hold、`1/48` 拍吸附、红线 6 门禁与 `.pez` 导出（RFC-0040/0044/0050/0057 Tier 0）；
+9. ✅ **`beatmorph-liner/` 判定线路径与谱面表演系统收尾合入 `main`**：Route B v3 物理秒级双轨编排、经典/扩展隔离 `ChoreoScene IR`、AST 沙盒与人类母题 RAG、多模态 Omni 导演与秒级 NL 编辑、7 状态 FSM 视觉编排 Agent、低显存 `Q8_0` GGUF LoRA/RLVR 微调管线与 `LinerEval v3.3` 双盲评测；
+10. ✅ `plugins/phira-preview/` 原生 Rust `prpr` 本地实时预览与拾取调试插件。
+
+### Phase 3：联调深化与产品化（进行中 / 后续规划）
+11. ⬜ 统一 `beatmorph-generate` 端到端命令行与服务接口（将 `C6-v3` 与 `beatmorph-liner` Route B v3 封装为单一入口，Plan 08）；
+12. ⬜ 人工盲测反馈驱动的 OOD 键型/难度分布对齐与偏好微调（如 DPO，须立 RFC）。
 
 ## 8. 选型决策矩阵
 
@@ -359,7 +359,7 @@ API 枚举（322 页元数据）→ Range 抓包 → 解压 → info.yml 定位�
 | 生成主干 | **掩码补全 Enc-Dec** | AR（B4 上界）；掩码离散扩散（B5） | 纯逐 token AR 作主线 | 并行 + 双向上下文；事件间强共现 |
 | 目标函数 | **非齐次泊松 NLL** | — | 朴素 BCE / MSE 热图 | 稀疏下不塌；数量可控；合法似然 |
 | 解码 | **Ogata thinning** | `find_peaks`（v0） | 纯阈值 | 从 λ 直接采样的原则性做法 |
-| 判定线运动 | **条件化输入** | 联合生成（未来） | 忽略线运动 | 难度与观感大量来自线运动 |
+| 判定线运动与表演 | **`beatmorph-liner` Route B v3 双轨编排 + FSM 视觉 Agent**（同时兼容外部模板条件输入） | — | 忽略线运动 | 零先验从音频起步且与音符生成解耦，纯 CPU 秒级精修 |
 | 全局规划层 | **取消** | — | 段级密度回归 | 均值池化是结构性信息瓶颈，且不需要 |
 
 ## 9. 工程红线与健全性门禁
@@ -379,8 +379,7 @@ API 枚举（322 页元数据）→ Range 抓包 → 解压 → info.yml 定位�
 > 承担：`val/nll_shuffled_delta`（固定模型、held-out 窗、遮盖内**线内置换**、线数归一）+
 > `val/ratio`（对常数场技能分）+ 条件干预 `cond_*_delta`。**判读红线**：任一 val 点
 > `val/ratio >= 1` 或 `val/nll_shuffled_delta <= 0` ⇒ 该 run 的扩大数据规模结论作废。
-> 同一裁定把训练损失改为**按事件归一**（整式除以 `max(E_total,1)`，argmin 不变；
-> 见 [RFC-0037](decisions/RFC-0037-remove-g2-and-per-event-loss.md)）。
+> **v3.1 演进补充（RFC-0043 / RFC-0048 / RFC-0055..0057）**：生产训练损失已从按事件归一进一步升级为**条件测度无偏归一化**（`loss_reduction="measure"`，消除收缩偏差与空窗梯度尖峰，详见 [RFC-0043](decisions/RFC-0043-unbiased-measure-loss-and-continuous-masking.md) 与 [RFC-0048](decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) R3）；在线验证在 `val/ratio` 与 `val/nll_shuffled_delta` 红线之外，同步以 100% 盲态前向的 **`val/blind_ratio`** 维护独立永久最优快照 `best_blind.pt`。
 
 **评估协议要点**（完整见 RFC-0029 §5）：
 

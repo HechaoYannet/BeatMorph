@@ -1,101 +1,83 @@
 # 术语表
 
-> BeatMorph v3.0（Phigros 范式）术语速查。**每条一句话定义**，附权威出处；与 [`BasePlan.md`](BasePlan.md)（最高技术权威）冲突时以 BasePlan 为准。
-> 编排：先按主题分节，节内先拉丁字母条目（字母序）再中文条目；**已淘汰术语集中在 §5 并标注「（v2.x 已退役）」**。
-> 事实分级沿用 [knowledges/](knowledges/) 的约定：**A** = 参考实现源码 / 官方文档，**B** = 社区 wiki，**C** = 二手。
+> BeatMorph（Phigros 范式）术语速查。**每条一句话定义**，附权威出处；当前架构详解见 [`docs/architecture/`](architecture/README.md)，范式奠基见 [`docs/BasePlan.md`](BasePlan.md)。
+> 事实分级沿用 [`docs/knowledges/`](knowledges/) 约定：**A** = 参考实现源码 / 官方文档，**B** = 社区 wiki，**C** = 二手。
 
 ---
 
 ## 1. 格式与几何（RPEJSON / 坐标系）
 
 | 术语 | 定义（一句） | 权威出处 |
-|------|-------------|---------|
-| **above** | RPEJSON note 的侧别字段：`above == 1` 表示音符从判定线**正面**下落、**其余值**从背面下落 —— 实现必须写 `above == 1 ? FRONT : BACK`，**不得当布尔解析**（实测取值域 `{0,1,2}`，0 与 2 都出现）。 | [phigros-format.md](knowledges/phigros-format.md) §5.1/§5.3；RFC-0029 §8.1 Q3 |
-| **beat 三元组** | RPEJSON 的时间表示 `int[3]`，语义为 `beat = [1]/[2] + [0]`，`秒 = 60/BPM × beat`；多 BPM 段由根级 `BPMList` 分段积分换算（**A** 级 prpr `Triple(i32,u32,u32)`）。 | [phigros-format.md](knowledges/phigros-format.md) §5.1/§7.1；[units](knowledges/phigros-units-and-geometry.md) §6.5 |
-| **eventLayers（事件轨）** | 判定线的事件层级：**4 层普通事件**（每层 5 条轨：`moveXEvents` / `moveYEvents` / `rotateEvents` / `alphaEvents` / `speedEvents`）+ `extended` **第 5 层**；**事件必须跨层求和，不是取最上层**，且事件间隙必须**补洞**。 | [phigros-format.md](knowledges/phigros-format.md) §4.2/§4.3；RFC-0029 §8.1 |
-| **isFake** | RPEJSON note 字段：值为 **1 表示假音符**（无判定、无打击特效与音效、不计分、不计物量），其余值为真音符。 | [phigros-format.md](knowledges/phigros-format.md) §5.4 |
-| **judgeLineList（判定线列表）** | RPEJSON 根级的判定线数组：K 在**单张谱内恒定、跨谱可变**（实测中位 **30** 条，p25=24 / p75=52 / min=2）。 | BasePlan §3.2.3；[survey](knowledges/phira-dataset-survey.md) §7.1 |
-| **lineLength** | Phira `info.yml` 字段：判定线在**局部系**中的**半长**，单位 = 半屏宽（675 RPE-x 单位），默认 **6.0** ⟹ 半长 4050 = 3 倍屏宽；**与 `positionX` 完全无关**（**A** 级 prpr `draw_line(-len,0,len,0)`）。 | [units](knowledges/phigros-units-and-geometry.md) §4 |
-| **note type（tap / drag / hold / flick）** | RPEJSON 的 `type` 数字：**1 Tap / 2 Hold / 3 Flick / 4 Drag**（**A** 级源码确证）；⚠️ **官谱 JSON 的同一数字含义不同**（2=Drag / 3=Hold / 4=Flick，C 级）—— 混用会**静默全员错位**。 | [phigros-format.md](knowledges/phigros-format.md) §5.2；[units](knowledges/phigros-units-and-geometry.md) §6.7 |
-| **PEC** | PhiEditer 的**旧格式（已淘汰）**，**不是**官方格式；Phira 仍可解析但主路径不采用。 | RFC-0029 §8.1 Q3；[phigros-format.md](knowledges/phigros-format.md) §2.1 |
-| **positionX** | note 沿判定线局部 x 轴的落点，单位 = **RPE 舞台系 x 坐标单位**（1 单位 = 舞台宽 1/1350），语义可见范围 **[−675, 675]**，与 `moveX` **同刻度**、**与 `lineLength` 无关**（**A** 级 prpr `position_x / (RPE_WIDTH/2)`）。 | [units](knowledges/phigros-units-and-geometry.md) §3；RFC-0029 §3.1 |
-| **RPEJSON** | Re:PhiEdit 的标准谱面格式，Phira 原生支持（**忽略文件后缀**、须按内容判型），本项目**主路径唯一权威格式**。 | [phigros-format.md](knowledges/phigros-format.md) §2/§3；RFC-0029 §8.1 Q3 |
-| **side** | note 从判定线**哪一侧**落向判定线（局部 +Y 侧 / −Y 侧），格式字段为 `above`；两侧几何上是**关于判定线 X 轴的 Y 镜像**，是**独立于 positionX 的硬自由度**（实测背面仅 **2.4–3.0%** → 评估须单独报背面 recall）。 | [units](knowledges/phigros-units-and-geometry.md) §2.1；BasePlan §3.2.2 |
-| **visibleTime** | note 在被判定前多少**秒**开始显示（淡入提前量）；默认值裁定 **999999.0**（`99999` 判为笔误）。 | [units](knowledges/phigros-units-and-geometry.md) §6.4 |
-| **yOffset** | note 的局部 Y 轴偏移，单位 = RPE-y 坐标单位；**实际偏移 = `yOffset × note.speed`**（speed = 0 时恒为 0），方向随 side 镜像（**A** 级 prpr）。 | [units](knowledges/phigros-units-and-geometry.md) §6.3 |
-| **官谱 JSON（phi / Official）** | Phigros 官方本体的内部格式（**未公开文档化**）：note 分 `notesAbove`/`notesBelow` 两个数组、时间单位为 1/32 拍（`1T = 1.875/bpm` 秒）、每条判定线自带 `bpm` —— **不在本项目主路径**。 | [phigros-format.md](knowledges/phigros-format.md) §1.1/§5.3/§7.1 |
-| **判定线（judge line）** | Phigros 的**一等舞台对象**：拥有独立局部坐标系（锚点为原点、判定线本身为 X 轴、锚点朝向为 +Y 正半轴）与完整 animate 事件轨，且可经 `father` 嵌套（实测 26% 的谱面含嵌套线）。 | [phigros-format.md](knowledges/phigros-format.md) §4/§6.1；RFC-0029 §2.2 |
-| **局部系 / 舞台系 / 屏幕系** | 三套坐标系：**局部系 L**（每线一个，谱面的**原生存储系**）→ **舞台系 S**（RPE，`[−675,675]×[−450,450]`，即 1350×900）→ Phira **世界系 W**（`x∈[−1,1]`、`y∈[−1/ar,1/ar]`）→ **屏幕像素系 P**（`u = 0.5 + x/1350`、`v = 0.5 − y/900`）；**本项目在局部系建模**（红线 1），舞台永远铺满视口，`aspectRatio` 只改像素长宽比、不改谱面语义。 | [units](knowledges/phigros-units-and-geometry.md) §2/§5；CLAUDE.md 红线 1 |
-| **RPE 舞台尺寸** | `RPE_STAGE_WIDTH = 1350`、`RPE_STAGE_HEIGHT = 900`（**A** 级源码常量 `RPE_WIDTH`/`RPE_HEIGHT`），是 `positionX` 网格与速度换算的定义域。 | [units](knowledges/phigros-units-and-geometry.md) §2.2/§7.2 |
+|---|---|---|
+| **above** | RPEJSON note 的侧别字段：`above == 1` 表示正面下落、其余值表示背面下落——实现必须写 `above == 1 ? FRONT : BACK`，不得当布尔解析。 | [phigros-format.md](knowledges/phigros-format.md) §5.1；RFC-0029 §8.1 |
+| **beat 三元组** | RPEJSON 时间表示 `int[3]`，语义为 `beat = [0] + [1]/[2]`，由根级 `BPMList` 分段积分换算为秒（**A** 级 prpr `Triple(i32,u32,u32)`）。 | [phigros-format.md](knowledges/phigros-format.md) §5.1；[units](knowledges/phigros-units-and-geometry.md) §6.5 |
+| **eventLayers（事件轨）** | 判定线的 4 层普通事件（`moveX/moveY/rotate/alpha/speed` 跨层求和并补洞）+ 第 5 层 `extended`（`scaleX/scaleY/color/text/gif/incline`）。 | [phigros-format.md](knowledges/phigros-format.md) §4.2 |
+| **isFake** | RPEJSON note 字段：`1` 表示假音符（无判定、不计分、不计物量），其余值为真音符。 | [phigros-format.md](knowledges/phigros-format.md) §5.4 |
+| **judgeLineList** | RPEJSON 根级判定线数组：单谱固定 `K`，跨谱可变（支持 `father` 刚体嵌套）。 | BasePlan §3.2.3；[survey](knowledges/phira-dataset-survey.md) §7.1 |
+| **note type** | RPEJSON 编号：`1=Tap / 2=Hold / 3=Flick / 4=Drag`（**A** 级源码确证）；注意与官谱 JSON 编号含义不同，严禁混用。 | [phigros-format.md](knowledges/phigros-format.md) §5.2 |
+| **`.pez`** | Phira 根平铺 ZIP 谱面包（含 `info.yml`、`chart.json`、音频与曲绘），由 `beatmorph/data/phira/export.py` 在通过红线 6 门禁后导出。 | [architecture/02](architecture/02-note-generation-model.md) §3.4 |
+| **positionX** | note 沿判定线局部 X 轴落点（RPE 舞台单位，可见范围 `[−675, 675]`），与 `lineLength` 无关；处理中**永不钳位**。 | [units](knowledges/phigros-units-and-geometry.md) §3；CLAUDE.md 红线 3 |
+| **RPEJSON** | Re:PhiEdit 标准谱面格式，Phira 原生支持（按内容嗅探而非后缀），主路径唯一权威格式。 | [phigros-format.md](knowledges/phigros-format.md) §2/§3 |
+| **RPE 舞台尺寸** | `RPE_STAGE_WIDTH = 1350`、`RPE_STAGE_HEIGHT = 900`；空间网格 `N = 128`，派生桶宽 `dx = 1350 / 128 = 10.546875`。 | [units](knowledges/phigros-units-and-geometry.md) §2.2；`core/contracts/phigros.py` |
+| **side** | 音符相对判定线的下落侧（`FRONT = +1` / `BACK = -1`），为独立于 `positionX` 的自由度。 | [units](knowledges/phigros-units-and-geometry.md) §2.1 |
+| **$\tau$（拍相对时间坐标）** | beat-aligned 时间坐标，基本格 `1/48` 拍；秒 ↔ $\tau$ 换算与 Jacobian $J(\tau)=60/\mathrm{BPM}(\tau)$ 仅在 `beatmorph/field/grid.py` 实现。 | [architecture/01](architecture/01-contracts-and-data.md) §3；CLAUDE.md 红线 7 |
+| **局部系 / 舞台系 / 世界系** | 音符在**局部系**建模与存储；判定线经 `move/rotate` 与 `father` 刚体变换映射至 **1350×900 RPE 舞台系**与 Phira 世界系。 | [units](knowledges/phigros-units-and-geometry.md) §2/§5 |
 
-## 2. 建模范式（点过程 / 掩码 / 损失）
+---
+
+## 2. 音符生成建模与训练术语
 
 | 术语 | 定义（一句） | 权威出处 |
-|------|-------------|---------|
-| **Adapter / LoRA** | 冻结主干（MERT）之外附加的**可训练轻量模块**；本项目按 RFC-0003 采用 LoRA，注入 attention 的 q/v。 | BasePlan §3.1；[RFC-0003](decisions/RFC-0003-adapter-lora-vs-mlp.md) |
-| **AR Transformer（对照臂）** | 逐 token 自回归 Transformer；v3.0 **不再是主线**，保留为 **B3（GOCT 配置）** 与 **B4（自回归上界臂）**。 | BasePlan §3.3/§3.2.1；RFC-0029 §5.2 |
-| **B1-B6 对照臂** | 必须全部实现的六个实验臂：**B1** 热图+focal（文献主流，正式消融臂而非稻草人）、**B2** 主线（泊松 NLL + 掩码补全）、**B3** 离散 event token + AR（GOCT 配置）、**B4** 自回归上界臂、**B5** 掩码离散扩散（absorbing）、**B6** 解码策略消融（`find_peaks` vs Ogata thinning）。 | RFC-0029 §5.2 |
-| **MERT-v1-330M** | 音乐自监督预训练音频编码器（**24 层、hidden = 1024、采样率 24000 Hz、全部冻结**），Stage 0 主选，输出帧级表征 `audio_emb [B,T,1024]`。 | BasePlan §3.1 |
-| **Ogata thinning** | Ogata (1981) 的**舍选采样**算法，从强度场 λ **直接采样**事件；是 `find_peaks`+阈值的原则性对照解码器（B6）。 | RFC-0029 §3.4；[literature](knowledges/chart-generation-literature.md) §4.2 |
-| **ChartField（强度场 λ）** | 谱面的连续表征 `λ_k(t, x, s, c) ≥ 0`（k = 1..K 条判定线；x = positionX 网格；s = side；c = 类型通道 tap/drag/hold/flick + hold-end 标记），网格桶宽 **`Δx = RPE_STAGE_WIDTH / N`，默认 N = 128 → 10.546875**（**必须派生，不得硬编码**）。 | RFC-0029 §3.1；BasePlan §3.4 |
-| **累积强度 Λ(t)** | Omi et al. (NeurIPS 2019, arXiv 1905.09690) 的参数化：网络输出**累积强度** Λ(t) 再求导得到 λ，使 `∫λ` 可**精确**计算、免数值积分；`field/` 须与网格积分路径**互校一致**。 | BasePlan §3.4；[literature](knowledges/chart-generation-literature.md) §4.2 |
-| **非齐次泊松 NLL** | 训练目标 `L = −Σ_n log λ_{k(n)}(e_n) + Σ_k ∫∫∫ λ_k dt dx ds`：事件处强度必须高、**全域积分必须低**（惩罚"到处乱亮"以及塌到全 0 的解）。 | RFC-0029 §3.2；BasePlan §3.4 |
-| **标记点过程（marked point process）** | 把一张谱面看成判定线局部系上一次点过程的实现，**标记 = (line_id, positionX, side, type, hold_time, speed, is_fake, ...)**；note 落到哪条线是 K 个强度场**竞争**的自然结果，不需要额外分类损失。 | RFC-0029 §2.3/§2.4-6 |
-| **掩码补全（masked completion）** | 训练时遮盖目标场片段、**只在被遮盖位置**计算损失，推理时**迭代并行**填充；**必须显式提供 mask 通道**（否则分不清"无 note"与"被遮盖"），且**按事件遮盖而非按帧遮盖**。 | BasePlan §3.3；RFC-0029 §3.3 |
-| **吸收态离散扩散（absorbing-state diffusion）** | 以 [MASK] 为**吸收态**的离散扩散；其 NELBO 等价于**按时间步加权的掩码交叉熵**（arXiv 2510.03289 式(10)）→ 与掩码补全的差异在**采样/加权层**，消融必须指明对照层级。 | RFC-0029 §3.3；[literature](knowledges/chart-generation-literature.md) §5.1 |
-| **帧率派生量** | 帧率**不是超参而是派生量**：`MERT_FRAME_RATE_HZ = MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT = 24000 / 320 = 75 Hz`（经验对照：5 s 输入 → **374 帧** = 74.8 Hz）。 | BasePlan §3.1；[POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md) §2.1 |
-| **多判定线（v1 即引入）** | v1 **不限制单条线**：输出层不得硬编码 K，须用**共享权重 + 每条线一个 line embedding（作 query）**；判定线**不可互换**（各有独立事件轨，排序不变性不成立）。 | RFC-0029 §2.4；BasePlan §3.2.3 |
-| **条件化（判定线事件轨）** | Q2 决议：线事件轨作为**条件输入**（编码为舞台上下文，走 cross-attention），**v1 不做联合生成**。 | RFC-0029 §8.2 Q2；BasePlan §3.5 |
+|---|---|---|
+| **Audio-ALiBi** | 多尺度非对称连续秒级跨音频注意力偏置 $b_h(t_q, t_k) = -\gamma_h^+\max(0, t_k-t_q) - \gamma_h^-\max(0, t_q-t_k)$，覆盖 `[50ms, 150ms, 400ms, global]` 视野并由 Triton 零 4D mask 融合实现。 | [RFC-0055](decisions/RFC-0055-audio-rope-and-blind-alignment.md)；[architecture/02](architecture/02-note-generation-model.md) §1.2 |
+| **ChartField（强度场 $\lambda$）** | 多线标记点过程强度场 $\lambda_k(\tau, x, s, c) \ge 0$，张量形状 `(batch, k, t, x, s, c)`，其中 `S=2`、`C=5`（`tap, drag, hold, hold_end, flick`）。 | `core/contracts/field.py`；RFC-0029 §3.1 |
+| **Chord Copula** | 推理期结合多押辅助头 `chord_logits` 与舞台总期望，将高概率多押时间片的并发度向条件多押期望融合的离散解码机制。 | [RFC-0057](decisions/RFC-0057-train-inference-consistency.md) Tier 0；`decoder/thinning.py` |
+| **CLEANING_VERSION=3** | 基于 `prpr` 运行时语义的五层数据清洗版本：含透明叠线宿主重绑，且仅对 `note_alpha_zero` / `visible_time_short` 做局部右删失，确定性舞台外/隐身死区保留为真零以显式训练静默。 | [RFC-0041](decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md)；[RFC-0048](decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md)；[RFC-0054](decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) |
+| **DF 前缀 / 2 步自生成展开** | RFC-0057 Tier 1 训推一致性路由：训练微批按比例混入 Diffusion-Forcing 噪声因果前缀与无孤儿 2 步自生成展开，消除暴露偏差。 | [RFC-0057](decisions/RFC-0057-train-inference-consistency.md)；`generation/rollout_train.py` |
+| **`holdsafe_counts`** | 迭代并行采样回填策略：每步只采样 4 类起手音符，将抽中 `HOLD` 的未来终点写入延迟队列至对应时间片揭示时落盘，根治孤儿 `HOLD_END`。 | [RFC-0057](decisions/RFC-0057-train-inference-consistency.md) Tier 0；`generation/sampling.py` |
+| **`loss_reduction="measure"`** | 条件测度无偏泊松损失归一化：分母 $D_{\text{cond}}$ 仅由难度与有效时长条件构造，消除按事件归一的收缩偏差与空窗梯度尖峰。 | [RFC-0043](decisions/RFC-0043-unbiased-measure-loss-and-continuous-masking.md)；[RFC-0048](decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) R3 |
+| **MERT-v1-330M** | 冻结音乐自监督音频编码器（24 kHz，第 12 层 1024-d，派生帧率 `24000 / 320 = 75.0 Hz`）。 | [architecture/01](architecture/01-contracts-and-data.md) §2 |
+| **stage-centric routing（舞台守恒路由）** | 输出头先预测整舞台时间片总速率 $\Delta\Lambda_{\text{stage}}(\tau)$，再经活跃线 softmax 路由 $p(k\mid\tau)$ 分配至各线，天然表达跨线竞争。 | [RFC-0048](decisions/RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md) R6；`generation/model.py` |
+| **sub-Poisson 硬核排斥解码** | 采用最小方差亚泊松无偏计数 $\lfloor\mu\rfloor+\mathrm{Bern}(\mathrm{frac}(\mu))$、贴图宽度 `177.86 px` 硬核 1D-NMS（豁免同位 `TAP↔DRAG/FLICK`）与纤维耦合 `HOLD_END` 解析的物理可玩解码器。 | [RFC-0050](decisions/RFC-0050-physical-repulsive-subpoisson-and-coupled-hold-decoder.md)；`decoder/thinning.py` |
+| **`valid_domain_mask`** | `(K, T)` 布尔合法积分域掩码，训练期右删失歧义区、推理期按整曲向量化计算以阻断死线/隐线幻觉。 | [RFC-0041](decisions/RFC-0041-phira-runtime-cleaning-and-censored-domain.md)；[RFC-0057](decisions/RFC-0057-train-inference-consistency.md) |
+| **Window Cache v3（`uint8_chan`）** | 离线预切只读 `mmap` 分片缓存（CSR 计数 + 世界轨 + 位压缩合法域 + 按通道仿射 `uint8` 音频），支持 `volumes.json` 双卷挂载（`5.8K-v2` 合计 536,295 活跃训练窗）。 | [RFC-0049](decisions/RFC-0049-portable-compact-window-cache-v3-and-amd-training.md)；[RFC-0054](decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) |
+| **$\mathbb{Z}_2$ 水平镜像** | Phigros 精确左右镜像对称增强，针对 `floor` 装箱八分轨边界（含中心桶 64）使用精确分段查表 `build_exact_z2_x_lut`。 | [RFC-0057](decisions/RFC-0057-train-inference-consistency.md) v3；`generation/rollout_train.py` |
+| **非齐次泊松 NLL** | 训练目标 $\sum \Delta\Lambda - \sum \log\hat\lambda(e)$，在稀疏事件下防止全零塌陷并自然控制事件总数。 | RFC-0029 §3.2；[architecture/02](architecture/02-note-generation-model.md) §2.1 |
 
-## 3. 评估、实验与工程流程
+---
+
+## 3. 判定线路径与表演术语（`beatmorph-liner`）
 
 | 术语 | 定义（一句） | 权威出处 |
-|------|-------------|---------|
-| **G1-G4 门禁** | 四道**范式中立**的健全性门禁（实现在 [`beatmorph/infra/sanity.py`](../beatmorph/infra/sanity.py)）：**G1** 单 batch 过拟合、**G2** 打乱标签对照（loss 必须显著变差）、**G3** 常数基线（`λ = N/\|Ω\|`，**不是 λ=0**，后者 NLL = +∞）、**G4** 契约断言（帧率/形状由 config 派生）；**任何新模型/新范式在扩大数据规模之前必须全绿**，结果写入训练日志。 | BasePlan §9；CLAUDE.md 红线 7；[POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md) §6 |
-| **Phira API** | 唯一可得的万级 Phira 谱面入口 `GET https://api.phira.cn/chart`（实测 `count = 9649`）；三个坑：响应键是 **`results`**、`pageNum` **上限 30**、**无按定数过滤参数**。 | [survey](knowledges/phira-dataset-survey.md) §2/§3 |
-| **Range 预筛** | 谱面包 CDN **支持 HTTP Range**（206），可只抓 zip **中央目录 + 单条目前缀**来判型/定位，**省约 90% 带宽**（全量直抓约 **76 GB**，推断）。 | [survey](knowledges/phira-dataset-survey.md) §2.1.4/§9.2 |
-| **plan** | 各模块实施计划（接口契约 / 里程碑 / 风险 / 测试策略），见 [`docs/plans/`](plans/README.md)；**当前索引仍是 v2.x 旧编号 00-09，待随 v3.0 重写**，目标编号见 [AGENTS.md](../AGENTS.md) §2。 | CLAUDE.md §7；AGENTS.md §2 |
-| **RFC** | Request for Comments：记录技术决策或**偏离 BasePlan** 的议案，见 [`docs/decisions/`](decisions/README.md)；**当前范式权威是 RFC-0029**。 | CLAUDE.md §3 红线 1、§7 |
-| **事件级 F1** | 主判据：**贪心一对一匹配**、**未匹配的生成事件留在分母**、**±20ms（DDC 口径）与 ±50ms（GenéLive! 口径）双报**，并按谱平均与 micro 平均都报。 | RFC-0029 §5.1 |
-| **数据合规（已裁定）** | Phira ToU **未授予机器学习训练权利**且禁止未获授权创建衍生作品，**代码许可证（GPL-3.0 / MIT）不覆盖用户上传内容**。**2026-08-05 裁决：风险由决策者承担**，训练可启动；**硬约束 = 最终不发布模型权重**（裁决成立的前提）、数据可本地落盘但不得入库、脚本留存来源与用途、发布权重前须重新裁定。 | CLAUDE.md 红线 5 附注；RFC-0029 §8.3 Q11b |
-| **红线** | CLAUDE.md §3 的 **7 条不可违背约束**：① 技术选型锁定 v3.0 范式 ② 模块间只经 `core/contracts` 通信 ③ AI 与规则解耦（后处理只做物理/格式钳位）④ 单一目标 Phigros ⑤ 数据/权重不入库 ⑥ 100% 可玩/合法 ⑦ 物理常量必须派生 + 断言、新范式必须过 G1-G4。 | CLAUDE.md §3 |
-| **人评协议（MIREX 2026 三段式）** | 最终金标准：① 算法产出 → ② 约 5 名 mapper 专家评 *musical representation / creativity / gameplay* → ③ **社区混入人类谱盲测**（令玩家指认哪张是人写的）。 | RFC-0029 §5.3 |
-| **R 编号** | BasePlan §6 的风险表条目 **R-1..R-8**（R-1 MERT 表征不足 / **R-2 数据合规** / R-3 数据质量 / R-4 稀疏塌陷 / R-5 多线长尾 / R-6 解码精度 / R-7 物理常量漂移 / R-8 跨线冲突）；**R-2 是唯一可能终止项目的一条**（许可风险，非技术风险）。 | BasePlan §6 |
+|---|---|---|
+| **CameraRig + WorkLine_1..3** | Route B 舞台骨骼：`Line 0` 为不可见 4-DOF 摄像机父线，`Lines 1..3` 为继承其变换的三条常驻工作判定线（单线主导 90–95% + 4 类零射线穿越双线构型）。 | [architecture/03](architecture/03-liner-choreography.md) §2.1 |
+| **ChoreoScene IR** | Route B v3 冻结双轨表演中间表示，物理隔离经典轨（`VisualChannel.CLASSIC`，纯 `line.png`、`<=14` 线）与扩展轨（`VisualChannel.EXTENDED`，`scaleX/scaleY/color`、`<=6` 线），关闭扩展轨时逐位无损回退。 | `beatmorph-liner/src/beatmorph_liner/route_b/scene_ir.py` |
+| **FSM 视觉编排 Agent** | 零框架依赖的 7 状态有限状态机编排 Agent（`agent/fsm_agent.py`），通过 7 个监禁原语工具、45s 隔离编译与无头 PNG 视觉预览直接编写 `StageCanvas` Python 表演脚本。 | [architecture/03](architecture/03-liner-choreography.md) §4；[CHOREO_AGENT.md](../beatmorph-liner/docs/CHOREO_AGENT.md) |
+| **LinerEval v3.3 / ST-JEField** | 编译器无关的 20 Hz 世界空间物理场与双盲评测体系：零加分乘法门控 × 四正交支柱（`s_sync / s_kinematics / s_stage / s_manifold`）× 短板惩罚 + 非惩罚性扩展工艺加分 `[0, +3.0]`。 | [architecture/04](architecture/04-evaluation-and-preview.md) §2；[EVALUATION_STANDARD.md](../beatmorph-liner/docs/EVALUATION_STANDARD.md) |
+| **Q8_0 GGUF LoRA / RLVR** | 面向 8 GB 消费级显卡的本地低显存微调管线（`finetune/`）：直载 `Q8_0` 冻结底座 + `rslora/dora` 适配器、分块 128k 词表 DFT 与无 Critic GSPO/GiGPO RLVR（严格双盲奖励防火墙），直接导出 `.gguf` LoRA。 | [architecture/03](architecture/03-liner-choreography.md) §5 |
+| **Route B v3** | 当前判定线路径与表演生产架构：物理秒级（4 Hz / 20 Hz，`RPEVersion=140`）、音乐稀疏注意力 `RouteBChoreographer`、双轨 `ChoreoScene IR`、AST 沙盒、人类母题 RAG、Omni 导演与 CPU 秒级 NL 局部重编。 | [architecture/03](architecture/03-liner-choreography.md) §2–§3 |
 
-## 4. 度量与数值速查（供写作引用）
+---
 
-| 量 | 值 | 出处 |
-|----|----|------|
-| MERT 帧率 | `24000 / 320 = 75 Hz`（5 s → 374 帧） | BasePlan §3.1；[POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md) |
-| 舞台 / 网格 | 舞台 1350×900；`Δx = 1350 / 128 = 10.546875` | RFC-0029 §3.1；[units](knowledges/phigros-units-and-geometry.md) §7.1 |
-| 速度单位 | 1 速度单位 = **120.23 RPE-y 单位/秒** | [units](knowledges/phigros-units-and-geometry.md) §6.1 |
-| 判定线数量 | 中位 **30** 条 | BasePlan §3.2.3；[survey](knowledges/phira-dataset-survey.md) §7.1 |
-| note 类型分布 | Tap 52–63% / Drag 20–31% / Hold 10–11% / Flick 6–7% | BasePlan §3.2.2；[survey](knowledges/phira-dataset-survey.md) §7.3 |
-| 背面 note 占比 | 2.4–3.0%（`above ≠ 1`） | BasePlan §3.2.2；[survey](knowledges/phira-dataset-survey.md) §7.3 |
-| 最忙判定线占比 | 独占中位 **73%** 的 note（仅中位 58% 的线带 note） | BasePlan §3.2.3；[survey](knowledges/phira-dataset-survey.md) §7.2 |
-| 数据规模 | Phira 全站 **9649** 张；单包中位 6.56 MB；全量约 76 GB（推断） | [survey](knowledges/phira-dataset-survey.md) §3 |
-| 格式分布 | RPE **97.2%** / PEC 2.5% / 官谱 JSON 0%（n=283 抽样） | BasePlan §4.1；[survey](knowledges/phira-dataset-survey.md) §5.2 |
-| 人类落点落在 onset ±100ms 内 | **89.0%**（n=39,136）→ 谱面生成是**诠释**而非转录 | BasePlan §1.3；RFC-0029 §5.1 |
+## 4. 评测、门禁与工程流程
 
-## 5. 已退役 / 非主路径术语
+| 术语 | 定义（一句） | 权威出处 |
+|---|---|---|
+| **G1 / G3 / G4 门禁** | 三道健全性门禁（`beatmorph/infra/sanity.py`）：**G1** 单 batch 过拟合、**G3** 常数基线、**G4** 派生帧率契约断言（原 G2 已随 RFC-0037 废弃删除，改由 held-out `val/nll_shuffled_delta` 承担）。 | BasePlan §9；[RFC-0037](decisions/RFC-0037-remove-g2-and-per-event-loss.md) |
+| **plan** | 各模块实施计划（`00`–`08`），见 [`docs/plans/`](plans/README.md)。 | [docs/plans/](plans/README.md) |
+| **RFC** | 架构决策与偏离 BasePlan 的记录，见 [`docs/decisions/`](decisions/README.md)（现已编至 `RFC-0057`）。 | [docs/decisions/](decisions/README.md) |
+| **`val/ratio` & `val/blind_ratio`** | 固定 512 窗分层验证集上模型 NLL 与同测度常数场之比；前者选 `best.pt`，后者衡量 100% 盲态生成并选 `best_blind.pt`。 | [architecture/04](architecture/04-evaluation-and-preview.md) §1.1 |
+| **事件级 F1** | 离线原始秒域主判据：贪心一对一匹配、未匹配生成事件留在分母、`±20ms` 与 `±50ms` 双容差及 Macro / Micro 双报。 | [architecture/04](architecture/04-evaluation-and-preview.md) §1.2 |
+| **数据合规（已裁定）** | 2026-08-05 裁定：训练可启动，硬约束为**最终不发布模型权重**、数据可本地落盘但不得入库、脚本留存来源用途。 | CLAUDE.md 红线 5 |
+| **红线** | CLAUDE.md §3 的 7 条不可违背工程与合规约束。 | [CLAUDE.md](../CLAUDE.md) §3 |
 
-| 术语 | 状态与一句说明 | 出处 |
-|------|---------------|------|
-| **VQ-VAE（v2.x 已退役）** | 把小节 note 集合量化成离散码本的范式；本质是"小节级最近邻检索重组"，信息损失不可逆。 | BasePlan §3.2.1；RFC-0029 §4.3 |
-| **码本坍缩（Codebook Collapse）（v2.x 已退役）** | VQ 训练中大部分码本索引不被使用的退化现象，随 VQ-VAE 一并退役。 | BasePlan §3.2（v2.x 章节）；RFC-0029 §4.3 |
-| **Stage 1 密度规划 / Section / DensityPlanner（v2.x 已退役）** | 段级（每 4 小节）密度回归层：均值池化是**结构性信息瓶颈**（模型看不到它要预测的 onset），且 Phigros 不需要该层 —— v3.0 **取消**。 | RFC-0029 §4.3；[POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md) §2.6 |
-| **BPE / event tokenizer（v2.x 已退役，存档）** | RFC-0028 的 "POS+NUDGE 无损离散化" 分词器；**保留存档**，其无损离散化思想对 Phigros 的 `positionX` 量化仍适用。 | RFC-0029 §4.3 |
-| **osu!mania 4K / lane（v2.x 已退役）** | 4 条静止离散轨道的旧目标形态（`GameMode.MANIA_4K`、`Note(time,lane,type,duration)`）；旧资产归档 `archive/osu-mania` 分支。 | CLAUDE.md §1/§6；RFC-0029 §1 |
-| **25 Hz 帧率假设（错误值，已修复）** | v2.x 三处硬编码的 MERT 帧率误值（真值 75 Hz，差 3×），在 mock 掩护下存活到万级数据规模 —— **已修复并制度化为 G4 门禁与红线 7**，保留为警示案例。 | [POSTMORTEM](POSTMORTEM-2026-08-05-frame-rate-misalignment.md)；[TRAINING.md](TRAINING.md) §7 |
-| **Pass Rate（v2.x 已退役）** | 玩家通关率，曾作为 DPO 偏好对的数据来源；随 DPO 退出主路径一并退役。 | BasePlan §3.6（v2.x）；CLAUDE.md §2 |
-| **DPO / RAG 风格检索 / Flow Matching（非主路径）** | **未退役但不在 v1 主路径**：RFC-0029 未涉及，列入 Phase 3 待重估（须立 RFC）。 | CLAUDE.md §2/§3.7；BasePlan §3.7 |
-| **Demucs / HTDemucs（非主路径）** | 可选四轨声源分离增强；v3.0 BasePlan 未列入主路径，去留待定。 | [CODE_STRUCTURE.md](CODE_STRUCTURE.md) §3.1 |
-| **`.osu` / `.sm` / `.ma2`（v2.x 已退役）** | 旧格式目标；`.osu` 解析器**保留可复用**（`.osu` 仍是通用格式），但不属主路径。 | RFC-0029 §4.3 |
+---
 
-## 相关文档
+## 5. 已退役 / 历史术语（仅作旧文档查证）
 
-- [BasePlan.md](BasePlan.md) — 技术奠基（最高权威，v3.0）
-- [CLAUDE.md](../CLAUDE.md) — 宪法、模块拓扑与七条红线
-- [decisions/RFC-0029](decisions/RFC-0029-phigros-continuous-chart-generation.md) — 当前范式权威（Phigros + 标记点过程 + 掩码补全）
-- [knowledges/](knowledges/) — 格式 / 单位几何 / 数据集 / 文献四条事实库
-- [CODE_STRUCTURE.md](CODE_STRUCTURE.md) ｜ [TRAINING.md](TRAINING.md)
+| 术语 | 状态说明 |
+|---|---|
+| **G2 打乱标签门禁（已删除）** | 已随 [RFC-0037](decisions/RFC-0037-remove-g2-and-per-event-loss.md) 删除，由在线 `val/nll_shuffled_delta` 替代。 |
+| **VQ-VAE / BPE-event tokenizer / DensityPlanner / osu!mania 4K（v2.x 已退役）** | 旧 4K 范式资产归档在 `archive/osu-mania` 分支，不在主路径维护。 |
+| **25 Hz 帧率假设（已修复事故）** | v2.x 硬编码误值（真值 75 Hz），根因见 [POSTMORTEM-2026-08-05](POSTMORTEM-2026-08-05-frame-rate-misalignment.md)。 |
+| **PEC / `.osu` / `.sm` / `.ma2`（非主路径）** | 已淘汰或归档格式，主路径唯一权威格式为 **RPEJSON**。 |

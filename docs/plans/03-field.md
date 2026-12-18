@@ -1,8 +1,7 @@
 # Plan 03 — 强度场模块（判定线局部系多线标记点过程）
 
-> 状态：🟢 已实施（M1–M12 全部落地并自检通过，2026-09-26；M6/M7 的全库数值与 N 的最终取值待 plan 02 统计回填）｜ 阶段：Phase 2 ｜ 负责：field-agent（强度场组）
-> 实施留痕：`beatmorph/field/*.py`（源码零物理常量字面量，AST 扫描契约测试守住）｜ `tests/unit/field/` + `tests/integration/test_field_pipeline.py` 默认 CI **103 passed / 0 skipped**，全仓默认 CI 403 passed ｜ ruff 0 error、mypy strict 0 error ｜ G1–G4 门禁已实跑全绿（`tests/unit/field/test_sanity_gates.py`，标 slow）
-> 对应代码：`beatmorph/field/` ｜ 对应奠基章节：§1.2 / §2 / §3.2 / §3.4 / §7
+> 状态：✅ 已完成（2026-12-18 同步：M1–M12 落地后已随 RFC-0040 新增 `local_bpm_points` 与 `1/48` 拍格式吸附、RFC-0041 引入右删失 `valid_domain_mask`、RFC-0054 配合稀疏目标热路径；原 G2 门禁已随 RFC-0037 删除，现执行 G1/G3/G4 三道门禁）｜ 阶段：Phase 2 ｜ 负责：field-agent（强度场组）
+> 对应代码：`beatmorph/field/` ｜ 对应奠基章节：§1.2 / §2 / §3.2 / §3.4 / §7；**当前最新场测度与时间网格说明见 [`docs/architecture/01-contracts-and-data.md`](../architecture/01-contracts-and-data.md) §3**。
 
 ## 1. 目标与范围
 
@@ -35,14 +34,14 @@
 | 积分测度 `dt → J(τ)dτ`；`J(τ) = dt/dτ` 由 `BPMList` **精确给出**，不得硬编码 | RFC-0029 §3.1「数学代价」、§7-8、CLAUDE.md 红线 7 | §3.1 / §4.2 / §4.5 / §4.6 |
 | 秒 ↔ τ 换算**只在本模块实现**；下游（generation / decoder / io / eval）不得各自再写一套 | RFC-0029 §3.1/§7-8、CLAUDE.md 红线 7 | §3.1 / §5「时间换算的单向出口」 |
 | 「场网格 ↔ 秒」**往返无损**契约测试（覆盖多 BPM 段） | RFC-0029 §3.1（原文：「否则 beat-aligned 会变成下一个 25 Hz」） | M12 + §8 |
-| `x` = RPE 舞台系 x（非像素、非归一化） | RFC-0029 §3.1、[units §2.4/§3.1](knowledges/phigros-units-and-geometry.md)（A 级：prpr `position_x / (RPE_WIDTH/2)`） | `RPE_STAGE_WIDTH` 派生 |
+| `x` = RPE 舞台系 x（非像素、非归一化） | RFC-0029 §3.1、[units §2.4/§3.1](../knowledges/phigros-units-and-geometry.md)（A 级：prpr `position_x / (RPE_WIDTH/2)`） | `RPE_STAGE_WIDTH` 派生 |
 | 桶宽 `Δx = RPE_STAGE_WIDTH / N`，默认 N=128 | BasePlan §3.2.4、RFC-0029 §8.2 Q8 | §3.1/§4.2 |
 | 多线**共用同一 x 网格**（无 per-line 缩放） | RFC-0029 §2.4-7、units §3.1 | §4.2（不做逐线坐标校正） |
 | `s` = above/below 是**硬自由度**；`above == 1` → 正面，其余 → 背面 | BasePlan §3.2.2、RFC-0029 §8.1 Q3、units §2.1（A 级：下侧整体 Y 镜像） | §4.3 |
 | `c` = tap/drag/hold/flick + hold-end | RFC-0029 §3.1 | §4.3 |
 | 非齐次泊松 NLL + `∫λ` 同网格 | BasePlan §2/§3.4、RFC-0029 §3.2、RFC-0029 §7.4 | §3.3/§4.5 |
 | 两条积分路径必须互相校验 | BasePlan §3.4、RFC-0029 §3.2 | §4.6 + 契约门禁 |
-| G3 常数基线 `λ = N/\|Ω\|`（**不是 0**） | BasePlan §3.4、[literature §6.3](knowledges/chart-generation-literature.md) | §4.5 + M4 |
+| G3 常数基线 `λ = N/\|Ω\|`（**不是 0**） | BasePlan §3.4、[literature §6.3](../knowledges/chart-generation-literature.md) | §4.5 + M4 |
 | 帧率**派生**（24000/320 = 75 Hz） | BasePlan §3.1、RFC-0029 §7.1 | `MERT_SAMPLE_RATE_HZ / MERT_CONV_STRIDE_PRODUCT` |
 | 越界**只统计不钳位**；生成阶段域外 λ 置 0 | BasePlan §3.2.4、units §7.5、红线 3 | §4.4 |
 | N 消融 + 共格碰撞统计 | BasePlan §3.2.4、units §7.3 | M6/M7 |
@@ -155,7 +154,7 @@ def constant_baseline_nll(n_events: float, omega: float) -> float      # N * (1 
 **契约断言**：
 1. `poisson_nll(counts, λ ≡ N/|Ω|)` 必须等于闭式 `N * (1 + log(|Ω|/N))`（相对误差 ≤ 1e-6，float64）。
 2. `λ ≡ 0` 时 NLL **必须**为 `+inf` / 非有限——**禁止**用 `eps` 平滑把它变成有限值（那正是 G3 立论的凭据）。
-3. 桶内计数语义：`n_j = 2` 的格子贡献 `2 · log λ_j`；**禁止对事件去重**（[literature §4.4-4](knowledges/chart-generation-literature.md)）。
+3. 桶内计数语义：`n_j = 2` 的格子贡献 `2 · log λ_j`；**禁止对事件去重**（[literature §4.4-4](../knowledges/chart-generation-literature.md)）。
 4. `binned_poisson_nll - poisson_nll == Σ_j log(n_j!) - Σ_j n_j·log ΔV_j`（相对误差 ≤ 1e-6），即两者只差一个与参数无关的常数——这是「同一测度」的机器可验证表述。**均匀网格下退化为 `Σ_j log(n_j!) - N·log ΔV`；τ 网格非均匀，不得再用后者的写法**（§4.5）。
 
 ### 3.4 积分 API（`beatmorph/field/integrate.py`）

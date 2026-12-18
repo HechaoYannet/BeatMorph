@@ -1,6 +1,6 @@
 # RFC-0054 — 5.8K 增量精选筛法、Ep-12 严匹配热启动、去锐化正则与 ROCm Triton 稀疏热路径
 
-- 状态：**采纳（实施中）** ｜ 提出日期：2026-12-15 ｜ 决定日期：2026-12-15
+- 状态：**采纳（已落地）** ｜ 提出日期：2026-12-15 ｜ 决定日期：2026-12-15
 - 提出者：主会话 & 决策者（依据 3K 生产 `Ep 12→15` 反弹消融 `val_ablation_ep12.json`、3 曲 E2E 审计与 `83696` 3,823 帧 `prpr` 逐帧核查）
 - 影响模块：`beatmorph/data/cleaning.py`、`beatmorph/data/window_cache.py`、`beatmorph/data/dataset.py`、`beatmorph/data/plan.py`、`beatmorph/generation/kernels.py`、`beatmorph/generation/batch.py`、`beatmorph/generation/losses.py`、`beatmorph/generation/masks.py`、`beatmorph/generation/model.py`、`beatmorph/infra/config/schema.py`、`beatmorph/infra/checkpoint.py`、`beatmorph/infra/train_loop.py`、`scripts/curate_phira_5800_v2.py`、`scripts/build_v3_binary_patch.py`、`scripts/apply_v3_binary_patch.py`、`scripts/build_ext2800_cache.py`、`configs/phigros_masked_5800_amd.yaml`
 - 关联前置：[RFC-0048](RFC-0048-stage-centric-cleaning-routing-and-epoch-stationarity.md)、[RFC-0049](RFC-0049-portable-compact-window-cache-v3-and-amd-training.md)、[RFC-0051](RFC-0051-spatially-aware-channel-head-and-controllable-style-conditioning.md)、[RFC-0052](RFC-0052-rocm-hotpath-and-token-collapsed-sparse-poisson-training.md)、[RFC-0053](RFC-0053-epoch-indexed-dynamic-remasking-and-fork-warmup.md)

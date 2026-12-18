@@ -1,14 +1,14 @@
 [project]
 name = "beatmorph"
 version = "0.1.0"
-description = "BeatMorph — 音游谱面端到端自动生成系统（音频→MERT→VQ-VAE→RAG→DPO→.osu）"
+description = "BeatMorph — Phigros 谱面端到端自动生成系统（音频→MERT→多线强度场掩码补全→泊松 NLL→RPEJSON）"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 authors = [
     { name = "BeatMorph Team" },
 ]
 license = { text = "Apache-2.0" }
-keywords = ["rhythm-game", "chart-generation", "MERT", "VQ-VAE", "music-ai"]
+keywords = ["rhythm-game", "phigros", "rpejson", "chart-generation", "MERT", "point-process", "music-ai"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Science/Research",
@@ -78,16 +78,16 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/BeatMorph/BeatMorph"
-Documentation = "https://github.com/BeatMorph/BeatMorph/tree/main/docs"
-Repository = "https://github.com/BeatMorph/BeatMorph"
+Homepage = "https://github.com/HechaoYannet/BeatMorph"
+Documentation = "https://github.com/HechaoYannet/BeatMorph/tree/main/docs"
+Repository = "https://github.com/HechaoYannet/BeatMorph"
 
-# ── 命令行入口（Plan 09，随模块实现启用）──
+# ── 命令行入口（Plan 08，随模块实现启用）──
 [project.scripts]
 beatmorph-train = "beatmorph.cli.train:main"
 #: Phira 谱面包导出：只吃一张 RPEJSON + 音频（无权重、无 GPU），产出可导入的 .pez
 beatmorph-export-phira = "beatmorph.cli.export_phira:main"
-# beatmorph-generate = "beatmorph.cli.generate:main"  # Plan 07/09 末（Phase 2）
+# beatmorph-generate = "beatmorph.cli.generate:main"  # Plan 08（Phase 3）
 
 [build-system]
 requires = ["hatchling"]
@@ -176,7 +176,7 @@ ignore = [
     "ANN102",    # 不强制 cls 标注（同 ANN101）
     "PLR0913",   # 允许较多函数参数（ML 代码常见）
     "PLR0917",   # 同 PLR0913，允许较多位置参数（ML 构造器/forward 常见）
-    "PLR2004",   # 允许张量秩/维度魔法值（如 !=3 / ==2 / 768/25/16），ML 代码惯例，常量化反成噪声
+    "PLR2004",   # 允许张量秩/维度魔法值（如 !=3 / ==2 / 1024/128/16），ML 代码惯例，常量化反成噪声
     "N812",      # 允许 `import torch.nn.functional as F`（PyTorch 社区约定俗成的非小写别名）
     "PLW0603",   # 日志单例初始化用 global（core/logging.py 有意为之）
     "PLC0415",   # 允许函数内局部 import（惰性加载重依赖，如 logging 的 json）

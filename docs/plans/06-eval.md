@@ -1,5 +1,5 @@
-> 状态：🔵 实施中（M6.1–M6.6 代码与默认 CI 测试已落地：事件级指标 / 贪心匹配与两栏报告 / 时间组与难度分解 / 校准隔离 / corruption 准入；M6.7–M6.8 待建） ｜ 阶段：Phase 2（人评为 Phase 3）｜ 负责：评估组
-> 对应代码：`beatmorph/eval/` ｜ 对应奠基章节：§1.3、§3.2.2、§9（评估协议），RFC-0029 §5
+> 状态：🔵 实施中（2026-12-18 同步：M6.1–M6.6 离线秒域事件指标库 + 报告落盘接线 + `val_metrics.py` 在线验证 `val/ratio` / `val/blind_ratio` / `oracle_style_delta` 已全部落地并运行于生产训练；大规模人评留待 Phase 3；判定线双盲评测由 `beatmorph-liner` 的 `LinerEval v3.3` 独立提供） ｜ 阶段：Phase 2（人评为 Phase 3）｜ 负责：评估组
+> 对应代码：`beatmorph/eval/` ｜ 对应奠基章节：§1.3、§3.2.2、§9（评估协议），RFC-0029 §5；**当前评测体系说明见 [`docs/architecture/04-evaluation-and-preview.md`](../architecture/04-evaluation-and-preview.md)**。
 
 # Plan 06 — 评估与实验设计（指标 / 协议 / B1-B6 对照臂 / 人评）
 
@@ -62,7 +62,7 @@ EvalConfig:
 
 - **一切时间量以秒为单位**，字段名以 `_s` 结尾；**公共接口不得出现帧索引，也不得出现 τ 格索引**——场网格是 τ（beat-aligned，1/48 拍，Q15），评估在本模块**一律在秒域**进行，任何与拍/秒有关的换算经 `field/` 的权威接口（RFC-0029 §7-5/§7-8、POSTMORTEM §7-5）。
 - `pred` 必须是**已通过合法性校验**的谱（否则评估的是「非法谱的质量」，结论不可用）；非法率由 Plan 05 的 `LegalityReport` 单独报告。
-- 契约类型以 `beatmorph/core/contracts` 为准（红线 2）。现有 `beatmorph/core/eval.py` 的 `measure_reconstruction_accuracy` 是 v2.x 的 **lane 精确匹配**实现，不适用于 Phigros 标记空间，本 plan 的实现与之并存、不复用其匹配语义。
+- 契约类型以 `beatmorph/core/contracts` 为准（红线 2）；原 v2.x 的 `beatmorph/core/eval.py` 已删除退役，本模块是全仓唯一的音符评测实现。
 
 ### 3.2 输出
 

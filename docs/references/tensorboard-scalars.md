@@ -1,11 +1,10 @@
-# TensorBoard 标量参考（训练 + 门禁）
+# TensorBoard 标量参考（训练 + 验证 + E2E + 门禁）
 
-> 本文是**读图手册**：TensorBoard 里每一条曲线的**定义、单位、来源、怎么读、什么时候该警惕**。
-> 权威记录是 `logs/loss_history.jsonl`（TB 只是它的人力监控视图），其次是 `gates.txt`。
-> 键名 → TB 标签的映射**只有一处**：`beatmorph/infra/train_loop.py` 的 `SCALAR_TAGS`。改曲线名只改那一处。
+> 本文是**读图手册**：TensorBoard 里每一条曲线的定义、单位、来源与判读要点。
+> 权威记录是 `logs/loss_history.jsonl`（TB 只是可视化视图），门禁权威记录是 `gates.txt`。
+> 键名 → TB 标签映射唯一定义在 [`beatmorph/infra/train_loop.py`](../../beatmorph/infra/train_loop.py) 的 `SCALAR_TAGS`。
 >
-> 覆盖版本：RFC-0037 落地后（per-event 归一损失、门禁 G1/G3/G4、val held-out 对照）。
-> 相关：`docs/TRAINING.md` §7.5、`docs/plans/07-infra-training.md` §9-42/§9-46/§9-47/§9-51/§9-57/§9-59。
+> 同步版本：2026-12-18（覆盖 RFC-0037..0057 v3：`loss_reduction="measure"`、`val/blind_ratio`、梯度分层遥测、风格对照与 `e2e/*` 指标）。
 
 ---
 
@@ -13,251 +12,144 @@
 
 | 项 | 值 |
 |---|---|
-| 启动 | `uv run tensorboard --logdir runs/phigros_masked` |
+| 启动 | `uv run tensorboard --logdir runs` |
 | event 文件 | `runs/<experiment>/<时间戳>/logs/events.out.tfevents.*` |
 | 权威记录 | `runs/<experiment>/<时间戳>/logs/loss_history.jsonl`（每 `run.log_every` 步一行） |
-| 门禁记录 | `runs/<experiment>/<时间戳>/gates.txt`（TB 的 `gate/*` 只是它的视图） |
+| 门禁记录 | `runs/<experiment>/<时间戳>/gates.txt`（TB 的 `gate/*` 为 0/1 视图） |
 | 写入代码 | 训练：`train_loop._flush_scalars()`；门禁：`gates.write_tb_scalars()` |
-| 刷新频率 | 每 `run.log_every`（默认 **50**）步 flush 一次；`val/*` 与 `cond/*` **只在 val 步**出现 |
+| 刷新频率 | 每 `run.log_every`（默认 **50**）步 flush；`val/*`、`cond/*` 仅在 `val_every` 步写入；`e2e/*` 仅在 `e2e_every` 步写入 |
 
-### 读图前必须知道的四条规则
+### 读图四原则
 
-1. **TB 会丢非有限值。** `±inf` / `NaN` **只留在 jsonl 里，不进 TB**（图上一条 ±inf 会把整条曲线压平）。
-   所以「TB 没有这条线」≠「这一步没这个量」——缺数去 jsonl 找。
-2. **缺失 ≠ 0。** 分层损失、`integral_per_event`、`val_*` 等在**无定义的步上直接不出现**，
-   曲线是**断的**，不是掉到 0。把断点当 0 会读出假趋势。
-3. **TB 不是权威。** 曲线给人看，判据与归档一律以 `loss_history.jsonl` / `gates.txt` 为准。
-4. **`train/loss` 已换口径（RFC-0037）。** 它与本次变更**之前**的 run **不可比**；
-   要跨变更对照，用 `train/loss_sum_raw`。
+1. **非有限值不进 TB**：`±inf` / `NaN` 仅保留在 `loss_history.jsonl` 中，避免压平曲线。
+2. **断点 ≠ 0**：无定义的步（如无事件窗的 `integral_per_event`）直接省略，不补 0。
+3. **跨口径不可直接混比**：`loss_reduction="measure"`（RFC-0043/0048）与早期 `per-event` / `sum` 口径不同；跨口径对比请参考 `train/loss_sum_raw` 或同测度验证集 `val/ratio`。
+4. **TB 只是视图**：自动化判定与归档一律以 `loss_history.jsonl`、`val_composition.json` 与 `gates.txt` 为准。
 
 ---
 
 ## 1. 命名空间总表
 
-| 前缀 | 条数 | 什么时候有值 | 一句话 |
-|---|---|---|---|
-| `train/` | 14 | 每个记录步 | 训练损失及其分解、步时拆分、lr、梯度 |
-| `perf/` | 1 | 每个记录步 | 数据侧占步时的比例（供给健康度） |
-| `sys/` | 2 | 每个记录步 | 显存 **torch 分配器口径** 与「保留但空闲」量 |
-| `coverage/` | 3 | 每个记录步 | 数据覆盖（防采样器饱和那类**静默失效**） |
-| `val/` | 16 | **仅 val 步** | 固定验证集读数（主判据 `val/ratio`） |
-| `cond/` | 3 | **仅 val 步** | 条件干预三元组（音频 / 线轨有没有被用上） |
-| `gate/` | 3 | **step 0 一次** | G1 / G3 / G4 的 PASS(1) / FAIL(0) |
+| 前缀 | 条数 | 写入时机 | 职责 |
+|---|---:|---|---|
+| `train/` | 18 | 每个记录步 | 训练损失及分层分解、梯度层级范数、非有限跳过计数、步时拆分、学习率 |
+| `perf/` | 1 | 每个记录步 | 数据供给占步时比例 |
+| `sys/` | 2 | 每个记录步 | PyTorch 分配器高水位与空闲保留显存 |
+| `coverage/` | 3 | 每个记录步 | 当前 Epoch 进度与窗口/谱面覆盖率 |
+| `val/` | 20 | **仅 val 步** | 512 窗固定验证集读数（主判据 `val/ratio` 与盲态主判据 `val/blind_ratio`） |
+| `cond/` | 3 | **仅 val 步** | 条件干预三元组（音频置零/置换、事件轨置零） |
+| `e2e/` | 5 | **仅 e2e 步** | 周期性整曲推理耗时、音符数、合法性与失败标记 |
+| `gate/` | 3 | **step 0 一次** | G1 / G3 / G4 门禁 PASS(1) / FAIL(0) |
 
 ---
 
-## 2. `train/*` —— 训练损失与它的分解
+## 2. `train/*` —— 训练损失、梯度与步时
 
-训练损失的权威定义（RFC-0037 §2.1）是**按事件归一**：
+当前生产训练损失采用**条件测度无偏归一化（`loss_reduction="measure"`，RFC-0043 / RFC-0048 R3）**，在合法遮盖域 $\Omega_{\text{occ}}$ 上 1:1 评估精确泊松 NLL 并除以仅依赖条件输入的 $D_{\text{cond}}$（生产配置叠加多押辅助头 CE `chord_aux_weight = 0.15`）。
 
-```
-L = [ Σ_有效线 ( (1/r) · Σ_被遮盖格 ( −n·log λ + ∫λ dV ) ) ] / max(E_total, 1)
-```
-
-其中 `r` = 被遮盖格占比（重标定系数）、`E_total` = 批内**有效线**上的事件总数。
-`max(E_total, 1)` 让空批退化为**积分项本身**（与旧行为一致）。
-
-### 2.1 主曲线
-
-| TB 标签 | 定义 | 单位 | 怎么读 |
-|---|---|---|---|
-| `train/loss` | 上式，当前口径的训练损失 | nats/事件量级 | **不是**主趋势曲线（见下） |
-| `train/loss_nonempty_per_event` | 非空窗的**每事件**归一损失 | 同左 | ✅ **主趋势曲线**（跨步可比） |
-| `train/loss_sum_raw` | `train/loss × max(E_total,1)` = 旧 sum 口径 | 原始和 | 只用于**跨 RFC-0037 对照** |
-
-⚠️ `train/loss` 的分布是**双峰**的：空窗中位约 `6.5e-4`、非空窗中位约 `96`，相差五个数量级
-（plan 07 §9-46 实测）。一个把两个总体混在一起的数字**不携带趋势信息**——本项目曾因此让
-`best.pt` 选中一个 `events=0, K=1` 的空窗步。**看趋势请用分层曲线。**
-
-### 2.2 分层（把双峰拆开）
-
-| TB 标签 | 定义 | 出现条件 |
-|---|---|---|
-| `train/loss_empty` | 空窗的**逐窗求和**损失 | 本步存在空窗 |
-| `train/loss_nonempty` | 非空窗的**逐窗求和**损失（`batch_size=1` 时等于 `loss_sum_raw`） | 本步存在非空窗 |
-| `train/loss_nonempty_per_event` | `loss_nonempty / E`（主趋势曲线） | 同上 |
-| `train/empty_share` | 本步批内空窗占比 | 总是 |
-| `train/nonempty_share` | `1 − empty_share` | 总是 |
-
-**关键恒等式**：空窗的损失**恒等于积分项** `∫λdV`（事件项为空）——所以 `loss_empty` 下降
-只说明模型把 `λ` 压小，**不**说明它学会了放事件。这是本项目最容易误读的一条曲线。
-
-### 2.3 其他训练读数
+### 2.1 损失与分层
 
 | TB 标签 | 定义 | 怎么读 |
 |---|---|---|
-| `train/integral_per_event` | `Σ∫λdV / Σn`（有事件时才出现） | 预期事件数 / 真实事件数，见 `val/pred_over_true` |
-| `train/clip_active` | 该步**是否**触发梯度裁剪（0/1） | 旧 run 56.4% 的步触发；RFC-0037 后实测非空步仍 **100%** |
-| `train/grad_norm` | **裁剪前**的梯度 L2 范数（仅有限值写入） | 与 `clip_active` 一起看：`grad_norm` 长期远大于 `grad_clip_norm` 说明实际更新近似归一化梯度 |
-| `train/lr` | 学习率 | 当前是常数 `3e-4`；曲线用于确认它**没有**被意外改动 |
+| `train/loss` | 当前配置优化的实际总损失（`measure` 口径） | 生产主优化目标 |
+| `train/loss_nonempty_per_event` | 非空窗的每事件平均 NLL | 辅助观察事件侧拟合趋势 |
+| `train/loss_sum_raw` | 未归一化原始泊松 NLL 总和 | 仅用于跨归一化口径的历史对照 |
+| `train/loss_empty` | 批内空窗的逐窗总损失（恒等于积分项） | 下降仅表示空窗 $\lambda$ 压低，不代表学会放点 |
+| `train/loss_nonempty` | 批内非空窗的逐窗总损失 | 非空窗总体 NLL |
+| `train/empty_share` / `train/nonempty_share` | 批内空窗 / 非空窗占比 | 诊断批次分布平稳性 |
+| `train/integral_per_event` | $\sum\int\lambda\,\mathrm{d}V / \sum n$ | 训练期计数校准度（期望接近 1.0） |
 
-### 2.4 步时拆分（plan 07 §9-42）
+### 2.2 梯度、稳定性与学习率
+
+| TB 标签 | 定义 | 怎么读 |
+|---|---|---|
+| `train/lr` | 主参数组当前学习率 | 确认预热（300 步）与余弦退火曲线正常 |
+| `train/grad_norm` | 裁剪前全局梯度 L2 范数 | 结合 `clip_active` 观察数值稳定性 |
+| `train/clip_active` | 本步是否触发梯度裁剪（`0/1`） | 持续 1.0 且范数发散时需检查学习率或精度 |
+| `train/grad_norm_trunk` | 主干层参数梯度范数 | 与 `grad_norm_head` 对比，防主干梯度消失 |
+| `train/grad_norm_head` | `FieldHead` 输出头梯度范数 | 定位头/干梯度失衡 |
+| `train/grad_norm_l0_to_last` | 首层与末层梯度范数比 | 监控深层残差梯度传导健康度 |
+| `train/skipped_nonfinite` | 非有限梯度/损失保护跳过的**累计步数** | **核心死锁告警**：若持续增长说明训练已失稳但未报错退出 |
+
+### 2.3 步时拆分
 
 | TB 标签 | 定义 |
 |---|---|
-| `train/step_time_s` | 一个优化步的**全部墙钟**（**含**取批） |
-| `train/data_time_s` | 取批耗时（builder / DataLoader 等待） |
-| `train/compute_time_s` | 前向 + 反传 + 优化器 |
-
-恒等式：`step_time_s = data_time_s + compute_time_s`（差值是记账之外的固定开销）。
-计时起点在**取批之前**，所以数据构建时间一直混在步时里，这正是要拆开它的原因。
+| `train/step_time_s` | 完整优化步墙钟耗时（含取批） |
+| `train/data_time_s` | DataLoader / 取批等待耗时 |
+| `train/compute_time_s` | 前向 + 反向 + 优化器（含 L2-SP / EMA）耗时 |
 
 ---
 
-## 3. `perf/*` —— 供给健康度
+## 3. `perf/*`、`sys/*` 与 `coverage/*`
+
+| TB 标签 | 定义 | 判读要点 |
+|---|---|---|
+| `perf/data_share` | `data_time_s / (data_time_s + compute_time_s)` | **看均值而非中位**；启用 `v3` 窗口缓存后正常应远低于 20% |
+| `sys/peak_vram_gib` | `torch.cuda.max_memory_allocated()` 高水位（GiB） | 仅是分配器口径；排查显存墙须以 `nvidia-smi` / `rocm-smi` 为准 |
+| `sys/vram_reserved_gib` | 分配器保留但空闲的显存量（GiB） | 验证显存回收卫生是否正常 |
+| `coverage/epoch` | 当前单调递增的分数 Epoch | 确认多轮推进节奏 |
+| `coverage/windows_seen` | 本 Epoch 已消费窗口占比（`0–1`，每轮归零） | 锯齿形态；平滞说明供给异常 |
+| `coverage/charts_seen` | 本 Epoch 去重谱面覆盖率（`0–1`，每轮归零） | 分层抖动发牌下应平稳爬升至 `1.0` |
+
+---
+
+## 4. `val/*` —— 512 窗固定验证集读数（仅 val 步）
+
+固定验证集默认由 **512 个密度分层窗口**构成（4 个非空层 + 空窗层，固定遮盖与 `permute_lines=False`，集合指纹落盘于 `logs/val_composition.json`），所有读数按有效线数加权归约。
+
+### 4.1 核心判据与选模指标
 
 | TB 标签 | 定义 | 怎么读 |
 |---|---|---|
-| `perf/data_share` | `data_time_s / (data_time_s + compute_time_s)` | **看均值，不看中位** |
+| **`val/ratio`** | `val/nll / val/nll_masked_constant` | ✅ **综合主判据**（`< 1.0` 优于常数场）；**`best.pt` 选模依据** |
+| **`val/blind_ratio`** | `val/nll_full_event / val/nll_full_constant`（100% 全盲前向） | ✅ **盲态生成核心判据**（零额外 GPU 前向）；**`best_blind.pt` 选模依据** |
+| **`val/nll_shuffled_delta`** | `val/nll_shuffled − val/nll`（遮盖内线内置换） | ✅ **防零信息红线**：必须严格 **`> 0`** |
 
-⚠️ 这条分布**极端重尾**：实测中位 **5.0%** 与均值 **45.0%** 可以**同时为真**（前 10% 的步吃掉
-77.4% 的数据时间），而决定吞吐的是**均值**。第九轮曾只看中位、得出「数据侧已不是瓶颈」
-的相反结论，第十轮用三把量具（jsonl / `nvidia-smi` 采样 / `py-spy dump`）才纠正。
-**判据（RFC-0034）**：`data_share` 均值 **< 20%** 为达标。
+> **判读红线（RFC-0037 R1）**：任一 val 点满足 `val/ratio >= 1` 或 `val/nll_shuffled_delta <= 0` ⇒ 该 run 的扩规模结论作废。
+
+### 4.2 其余 `val/*` 明细
+
+| TB 标签 | 定义 | 说明 |
+|---|---|---|
+| `val/nll` / `val/nll_masked_constant` | 遮盖测度下模型 NLL / 同测度闭式最优常数场 NLL | `val/ratio` 分子与分母 |
+| `val/nll_full_event` / `val/nll_full_constant` | 100% 盲态全事件口径模型 NLL / 全盲最优常数场 NLL | `val/blind_ratio` 分子与分母；勿与遮盖测度 `val/nll` 直接比 |
+| `val/nll_shuffled` | 遮盖内线内置换后的 NLL | `val/nll_shuffled_delta` 基线 |
+| `val/nll_oracle_style` / `val/nll_oracle_style_delta` | 注入真实整谱风格条件时的 NLL 及相对无风格基线的增益 | 衡量键型风格条件的可控性与信息量（RFC-0051） |
+| `val/nll_empty` / `val/nll_nonempty` | 空窗 / 非空窗分层验证 NLL | 定位空窗误报或非空窗拟合问题 |
+| `val/integral` / `val/events` / `val/pred_over_true` | 预测总积分、真实事件数及其比值 | `pred_over_true ≈ 1.0` 表示计数校准良好 |
+| `val/windows` / `val/lines` / `val/empty_share` / `val/r0_share` / `val/time_s` | 验证集构成、有效线数、空窗比、退化比与耗时 | 诊断验证集一致性与墙钟开销 |
 
 ---
 
-## 4. `sys/*` —— 显存（**torch 分配器口径，不是驱动口径**）
+## 5. `cond/*`、`e2e/*` 与 `gate/*`
 
-| TB 标签 | 定义 | 陷阱 |
+### 5.1 条件干预三元组（`cond/*`，仅 val 步）
+
+同批、同权重前向差分 $\Delta = \text{NLL}(\text{干预}) - \text{NLL}(\text{基线})$；$\Delta > 0$ 说明该条件确实降低了损失：
+
+| TB 标签 | 干预方式 | 意义 |
 |---|---|---|
-| `sys/peak_vram_gib` | `torch.cuda.max_memory_allocated() / 2^30`，**全局高水位**（单调不减） | ⚠️ **不含** CUDA 上下文 / cuBLAS·cuDNN workspace / 分配器碎片 / 驱动预留 |
-| `sys/vram_reserved_gib` | `memory_reserved() − memory_allocated()` = **保留但空闲** | 与 `peak_vram_gib` 之差即「空闲占位」，事故的直接机制 |
+| `cond/audio_zero_delta` | 音频特征置零 | 音频模态总边际价值 |
+| `cond/audio_perm_delta` | 音频时间轴置换（分布内破坏对齐） | 音频**时间对齐**被真实利用的直接证据 |
+| `cond/track_zero_delta` | 判定线事件轨置零 | 舞台轨道条件的边际价值 |
 
-**这条是全篇最重要的警告**：判显存墙**必须**用驱动侧读数
-（`nvidia-smi --query-gpu=memory.used`），不是 `sys/peak_vram_gib`。
-实测（plan 07 §9-57）：K=128 的批 torch 峰值 5.23 GiB，而驱动侧到 **7874 / 8151 MiB**，
-下一步就滑进共享显存并卡死。
+### 5.2 周期性端到端产物遥测（`e2e/*`，仅 e2e 步）
 
-**回收是否生效**：看 `vram_reserved_gib` 是否**不随历史峰值累积**（`optim.vram_hygiene_gib`
-每步在「保留量远超实际分配」时 `empty_cache()`）。
+由 `beatmorph/infra/e2e.py` 在每 `run.e2e_every` 步记录（非门禁，失败不中断训练）：
 
-⚠️ **`val` 段没有任何独立显存遥测**（见 §10）——val 跨墙在 TB 里**完全看不见**。
-
----
-
-## 5. `coverage/*` —— 数据覆盖（防静默失效）
-
-没有这三条曲线，**采样器饱和**这类失效在 loss 上完全看不出来（它只是反复拟合同一小撮样本）。
-
-| TB 标签 | 定义 | 形态 |
-|---|---|---|
-| `coverage/epoch` | 当前 epoch 序号 + 本 epoch 已消费窗口占比 | **单调递增**的分数 epoch |
-| `coverage/windows_seen` | 本 epoch 内已消费窗口 / 总窗口（0–1） | **锯齿**（每个 epoch 归零） |
-| `coverage/charts_seen` | 本 epoch 前缀里的**去重谱面**数 / 谱面总数 | **锯齿**（每个 epoch 归零） |
-
-- **一个 epoch = 走遍全库、每个窗口恰好一次** = train split **634 952 步**（本机约 88 h @0.5 s/步 ⇒ **跑不完一个 epoch**）。
-- 判据：`max_steps=20000` 时约 **91% 谱面覆盖**（约 3.15% window-epoch）。
-- ⚠️ `windows_seen` / `charts_seen` 是**逐 epoch 前缀的纯函数**（RFC-0034 起），**不是累计量**；
-  「覆盖率只增不减」是 RFC-0033 时代的旧描述，**不再成立**。
-- 若 `charts_seen` **平掉**（长时间不涨）⇒ 采样器又饱和了，立刻停并查
-  `tests/unit/infra/test_sampler_coverage.py`，**不要**靠加步数掩盖。
-
----
-
-## 6. `val/*` —— 固定验证集读数（**仅 val 步**）
-
-**同一测度才可比**：常数基线在与 val **完全相同的遮盖测度下重算**，因此模型读数与基线
-只差「谁给 λ」（测度 / 归约 / 分母逐位一致）。归约**按有效线数**（`Σ损失 / Σ有效线`），
-所以 K 变化不会让读数跳动。
-
-### 6.1 主判据
-
-| TB 标签 | 定义 | 怎么读 |
-|---|---|---|
-| `val/nll` | 模型在遮盖测度下的 NLL = `Σ损失 / Σ有效线` | 越低越好 |
-| `val/nll_masked_constant` | 常数场**在同一测度下**的最优值（闭式 `c* = s·N_sup / 域体积`） | 基线 |
-| `val/ratio` | `val_nll / val_nll_masked_constant` | ✅ **主判据；小于 1 表示优于常数场** |
-
-> ⚠️ **`val/nll` 与 `gates.txt` 里的 G3 数字不可比**：门禁路径 `initial_head_bias=20`、
-> 训练路径 `bias=0`，两者不是同一初值下的读数。
-
-### 6.2 判读红线（RFC-0037 R1）
-
-> **任一 val 点满足 `val/ratio >= 1` 或 `val/nll_shuffled_delta <= 0`**
-> ⇒ 该 run 的**扩规模结论作废**。`best.pt` 按 `val/ratio` 选。
-
-### 6.3 对照与分解
-
-| TB 标签 | 定义 | 怎么读 |
-|---|---|---|
-| `val/nll_shuffled` | **线内置换**遮盖标签后的 NLL（每线事件数不变） | 模型应**显著优于**它 |
-| `val/nll_shuffled_delta` | `val_nll_shuffled − val_nll` | ✅ **红线：必须大于 0** |
-| `val/nll_empty` | 空窗的分层 NLL（按空窗有效线加权） | 只看积分项 |
-| `val/nll_nonempty` | 非空窗的分层 NLL | 事件项的好坏主要看它 |
-| `val/nll_full_event` | **全事件口径** NLL（走离线 `beatmorph-eval` 同一入口） | ⚠️ **不可与 `val/nll` / `val/nll_masked_constant` 直接比**（不同测度） |
-| `val/pred_over_true` | `val_integral / val_events` = 预期事件数 / 真实事件数 | 1 约等于计数校准；**远小于 1 = 强度场塌缩、严重欠计数** |
-
-### 6.4 构成与成本（诊断用）
-
-| TB 标签 | 定义 | 备注 |
-|---|---|---|
-| `val/windows` | 本次 val 的窗口数（默认 128） | 构成**未收敛**（空窗占比随窗口数漂，plan 07 §9-51 ⑤） |
-| `val/lines` | Σ有效判定线数 | 归约的分母 |
-| `val/events` | Σ真实事件数 | |
-| `val/integral` | Σ∫λdV（全 val 批） | 与 `val/events` 一起看校准 |
-| `val/empty_share` | val 批内空窗占比 | 指标水平受它影响 |
-| `val/r0_share` | **遮盖退化**窗口占比（有事件但无可遮盖格，`r==0`） | 这些窗口不携带对照信息 |
-| `val/time_s` | 一次 val 的**真实墙钟**（秒） | ⚠️ 单次约 **100–170 s**（推导值 33 s，**miss 3×**，且跨墙，见 plan 07 §9-59） |
-
----
-
-## 7. `cond/*` —— 条件干预三元组（**仅 val 步**）
-
-**同批、同权重**的前向差分：`Δ = NLL(干预) − NLL(基线)`。
-
-> `Δ > 0` ⇒ 该条件**降低了**损失（**被用上了**）；`Δ ≈ 0` ⇒ 模型没在看它；
-> `Δ < 0` ⇒ 该条件在**帮倒忙**。
-
-| TB 标签 | 干预 | 含义 |
-|---|---|---|
-| `cond/audio_zero_delta` | 音频特征**置零** | 模型只能靠事件轨与遮盖几何 |
-| `cond/audio_perm_delta` | 音频**时间轴**置换（分布内，破坏时间对齐） | 比置零更狠；约等于 0 说明音频**时间对齐**没被用到 |
-| `cond/track_zero_delta` | 判定线事件轨置零 | 模型只能靠音频 |
-
-⚠️ 这是「音频条件有没有被用上」在本项目里的**唯一**证据通道（此前所有比较都是
-「条件在场 vs 条件在场」）。但它目前**没有基线**：Δ 多大才算「用上了」**未标定**。
-
----
-
-## 8. `gate/*` —— 门禁（step 0 写入一次）
-
-| TB 标签 | 门禁 | =1 表示 |
-|---|---|---|
-| `gate/G1_pass` | G1 单 batch 过拟合 | 300 步内 loss 降到初值的 10% 且不超过 0.05 |
-| `gate/G3_pass` | G3 常数基线 | 模型优于常数场（按 `max(E,1)` 归一后比较） |
-| `gate/G4_pass` | G4 帧率契约 | 音频帧数 × 派生帧率 = 时长（容差 2 帧） |
-
-- 原 **G2（打乱标签对照）已随 RFC-0037 整体删除**（判别力未被证明）；其命题改由
-  `val/nll_shuffled_delta` + `val/ratio` 承担。
-- **`gates.txt` 是权威**（含阈值与上下文）；TB 上的 `gate/*` 只是 0/1 视图。
-- 门禁未全绿 ⇒ 训练 **fail-closed 不启动**，所以正常 run 的这三条都应为 1。
-
----
-
-## 9. 常见误读清单
-
-| 误读 | 事实 |
+| TB 标签 | 含义 |
 |---|---|
-| 「`train/loss` 在降 = 训练在变好」 | 双峰混合，空窗步把曲线拉到底；看 `loss_nonempty_per_event` |
-| 「`loss_empty` 降 = 学会了放事件」 | 空窗损失**恒等于积分项**，它降只说明 λ 被压小 |
-| 「TB 上这条线断了 = 0」 | 缺失 ≠ 0；无定义的量不写 |
-| 「`sys/peak_vram_gib` 没爆 = 显存安全」 | 它是**分配器口径**；必须看 `nvidia-smi memory.used` |
-| 「`perf/data_share` 中位很低 = 数据不是瓶颈」 | 分布重尾；**只看均值** |
-| 「`val/nll` 和 G3 的数字能比」 | 初值不同（bias 20 vs 0），只能各自内部比较 |
-| 「`val/nll_full_event` 比 `val/nll` 差 = 模型变差」 | 两者**测度不同**，不可直接比 |
-| 「加步数能提高覆盖率」 | 采样器饱和时曲线会平掉，加步数无效 |
+| `e2e/time_s` | 整曲推理与导出耗时（秒） |
+| `e2e/failed` | 是否执行异常（`0` 正常 / `1` 失败） |
+| `e2e/notes` | 最终合法导出谱面的总音符数 |
+| `e2e/legal` | 红线 6 合法性校验结果（`1` 合法 / `0` 违规） |
+| `e2e/windows` | 整曲切分的推理窗口总数 |
 
----
+### 5.3 健全性门禁（`gate/*`，step 0 写入一次）
 
-## 10. 缺口与存疑（已知的「看不见」）
-
-| 缺口 | 影响 | 出处 |
+| TB 标签 | 门禁 | 通过条件（`= 1`） |
 |---|---|---|
-| **val 段无独立显存遥测** | val 跨墙（共享显存峰值 5.6 GB）在 TB / jsonl 里**不可见**，只能靠外部 `nvidia-smi` 读数 | plan 07 §9-59 |
-| **val 批级计时未落盘** | 单次 val 墙钟的波动（100.52 / 167.58 / 120.81 s）无法归因到「哪一批、哪个桶」 | plan 07 §9-59 |
-| **条件干预的 Δ 无基线** | `cond/*_delta` 是确定性数字，但「多大算用上了」未标定 | plan 07 §9-51 ④ |
-| **`val_windows=128` 的构成未收敛** | 空窗占比随窗口数漂（51.6% → 59.0%），指标**水平**会跟着偏 | plan 07 §9-51 ⑤ |
-| **`val/ratio` 回答不了「架构对不对」** | NLL 好 ≠ 谱面可玩；难度条件是否被用上需要**难度置换**对照（未实现） | plan 07 §9-47 H |
-| **门禁 `gate/*` 不落 jsonl** | 门禁读数只在 `gates.txt` 与 TB，不在 `loss_history.jsonl` | 代码事实 |
-| **`sys/peak_vram_gib` 是全局高水位** | 无法回答「哪一步把显存顶上去的」（除非逐段 reset，当前没有） | `train_loop._peak_vram_gib` |
+| `gate/G1_pass` | G1 单 batch 过拟合 | 有界步数内将单批 loss 压至阈值以下 |
+| `gate/G3_pass` | G3 常数基线 | 模型在 fp32 全事件批上显著优于闭式最优常数场 |
+| `gate/G4_pass` | G4 帧率契约 | 音频帧数与派生帧率（75 Hz）匹配 |

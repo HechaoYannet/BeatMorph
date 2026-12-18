@@ -1,5 +1,7 @@
 # Step 1 真实 Phira RPE 语料空间对称群与反编译勘探报告
 
+> **阶段存档说明**：本报告为早期 Step 1 语料勘探记录；当前收尾生产架构见 [`../README.md`](../README.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
 > 勘探日期：2026-12-15
 > 抽样来源：`D:\otherProject\BeatMorph\data\processed\charts_clean_3000_v1.jsonl`（`seed=42`）
 

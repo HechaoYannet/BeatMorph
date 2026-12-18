@@ -1,6 +1,7 @@
 # Phira / Phigros 社区谱面数据集与获取途径调研
 
-> 状态：信息准备 B（数据源侧）｜ 编制日期：2026-09-26 ｜ 适用：RFC-0029（Phigros 多判定线标记点过程）
+> 状态：信息准备 B（数据源侧，2026-09-26 调研快照）｜ 适用：RFC-0029（Phigros 多判定线标记点过程）
+> 后续生产精选：`BeatMorph-Phira-3K-v1`（见 [phira-3000-curated-dataset-card.md](phira-3000-curated-dataset-card.md)）已进一步增量扩展为当前生产数据集 **`BeatMorph-Phira-5.8K-v2`**（5,400 Train / 200 Val / 200 Test，见 [RFC-0054](../decisions/RFC-0054-incremental-5800-sieve-warmstart-and-triton-hotpath.md) 与 [docs/architecture/01-contracts-and-data.md](../architecture/01-contracts-and-data.md)）。
 > 关联：[phigros-format.md](phigros-format.md)（RPEJSON 逐字段规范）｜ [RFC-0029](../decisions/RFC-0029-phigros-continuous-chart-generation.md)
 > **本文只记录已查证的事实**；每条事实标注来源 URL 与可信度分级；推断一律显式标注「【推断】」并给出依据；查不到的写「未查证」。
 

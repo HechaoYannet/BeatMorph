@@ -1,5 +1,7 @@
 # BeatMorph-Liner 运动与群对称 DSL 规范（v0.1）
 
+> **阶段存档说明**：本规范描述早期 Step 1 节拍域 DSL 基线（`beatmorph_liner.dsl`）；当前收尾生产架构已升级为 Route B v3 物理秒级双轨 `ChoreoScene IR` 与 `StageCanvas` Python API，详见 [`../README.md`](../README.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
 本文档定义 `beatmorph_liner.dsl` 的坐标系、事件层映射规则与群对称宏原语的数学展开语义。
 
 ---

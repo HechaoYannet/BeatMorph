@@ -1,9 +1,11 @@
 # BeatMorph-Liner 路线乙实证研究与架构定型报告
 
+> **阶段存档说明**：本报告为 Route B 立项前的实证定型研究；正式实现已落在 `route_b/`，且后续合入的 `agent/` 与 `finetune/`（低显存 `Q8_0` GGUF LoRA/RLVR）进一步补齐了多模态视觉编排与本地微调能力，当前架构请查阅 [`../README.md`](../README.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
 > **研究日期**：2026-12-16（Asia/Shanghai）
 > **硬件环境**：NVIDIA GeForce RTX 5070 Laptop GPU（8,151 MiB VRAM）＋ 本地 `llama.cpp b13335` Vulkan 运行时
-> **核心定位**：**绝对不微调 `LFM3-Omni-2B-GGUF`（训练成本 = 0）＋ 100% 全曲无截断稀疏注意力本地微网络（`5.08M`，本地 8 GB 约 `15 min` 完训）＋ OpenAI 同构协议可热切换商业全模态 API**
-> **原始实验产物目录**：[outputs/liner_route_b_study/](../../outputs/liner_route_b_study/)
+> **核心定位**：**零训练成本冻结 `LFM3-Omni-2B-GGUF` 导演原型 ＋ 100% 全曲无截断稀疏注意力本地微网络（`5.08M`，本地 8 GB 约 `15 min` 完训）＋ OpenAI 同构协议可热切换商业全模态 API**
+> **原始实验产物目录**：`outputs/liner_route_b_study/`（本地输出，不入库）
 
 ---
 
@@ -47,7 +49,7 @@ flowchart LR
 
 ### Experiment A：200 谱跨时间轴对称性与音频 SSM 耦合勘探（CPU）
 
-脚本：[exp_a_temporal_symmetry.py](file:///C:/Users/UnSultan/.gemini/antigravity/brain/ab00f833-b74e-4544-b815-ba5012c557c2/scratch/exp_a_temporal_symmetry.py) ｜ 原始数据：[exp_a_temporal_symmetry.json](../../outputs/liner_route_b_study/exp_a_temporal_symmetry.json)
+脚本：[exp_a_temporal_symmetry.py](file:///C:/Users/UnSultan/.gemini/antigravity/brain/ab00f833-b74e-4544-b815-ba5012c557c2/scratch/exp_a_temporal_symmetry.py) ｜ 原始数据：`exp_a_temporal_symmetry.json`
 
 从 `pairs_5800_v2.json["train"]` 随机抽样 `200` 张有效谱面（`>= 4` 个 16 拍乐句，共 `5,301` 个乐句，其中 `4,254` 个为动态乐句，`197` 谱含非邻近动态乐句对，耗时 `61.55 s`）：
 
@@ -64,7 +66,7 @@ flowchart LR
 
 ### Experiment B：`LFM3-Omni-2B-GGUF` 全曲音频长度缩放与三模态联测（Vulkan）
 
-运行时：`llama-server.exe`（`b13335` Vulkan1，`LFM3-Omni-2B-Q8_0.gguf` + `mmproj-LFM3-Omni-2B-Q8_0.gguf`，加载空载显存 `3,504 MiB`） ｜ 原始数据：[exp_b_fullsong_scaling.json](../../outputs/liner_route_b_study/exp_b_fullsong_scaling.json)
+运行时：`llama-server.exe`（`b13335` Vulkan1，`LFM3-Omni-2B-Q8_0.gguf` + `mmproj-LFM3-Omni-2B-Q8_0.gguf`，加载空载显存 `3,504 MiB`） ｜ 原始数据：`exp_b_fullsong_scaling.json`
 
 对《赴大荒》逐级切长（`15s → 214.315s`）并附加三模态单次请求（`214.315s` WAV + `512×512` PNG + 文本导演指令）：
 
@@ -86,7 +88,7 @@ flowchart LR
 
 ### Experiment C：零训练全曲盲测区分度、负对照、视觉引导与指令服从度（Vulkan）
 
-原始数据：[exp_c_omni_controllability.json](../../outputs/liner_route_b_study/exp_c_omni_controllability.json)
+原始数据：`exp_c_omni_controllability.json`
 
 1. **12 首未见 `test` 曲目全曲盲测 + 负对照**：
    - **格式与多样性**：`12/12` 合法 JSON，产出 **`11/12` 个唯一 JSON**；覆盖 `2` 类情绪（`uplifting`, `tense`）、`2` 类运动风格（`flowing`, `aggressive`）、`3` 类宏族（`wave`, `lattice`, `cyclic`）、`4` 类衔接关系（`none / exact_repeat / retrograde_return / chirality_flip / intensify`）；
@@ -103,7 +105,7 @@ flowchart LR
 
 ### Experiment D：本地 RTX 5070 全曲稀疏注意力网络训练门禁与《赴大荒》闭环（CUDA）
 
-脚本：[exp_d_sparse_fullsong_probe.py](file:///C:/Users/UnSultan/.gemini/antigravity/brain/ab00f833-b74e-4544-b815-ba5012c557c2/scratch/exp_d_sparse_fullsong_probe.py) ｜ 原始数据：[exp_d_sparse_fullsong.json](../../outputs/liner_route_b_study/exp_d_sparse_fullsong.json)
+脚本：[exp_d_sparse_fullsong_probe.py](file:///C:/Users/UnSultan/.gemini/antigravity/brain/ab00f833-b74e-4544-b815-ba5012c557c2/scratch/exp_d_sparse_fullsong_probe.py) ｜ 原始数据：`exp_d_sparse_fullsong.json`
 
 #### D.1 无截断全曲数据集留存（`max_seq_len=2048, max_audio_len=1024, subdiv=2`）
 
@@ -126,7 +128,7 @@ flowchart LR
 
 #### D.3 《赴大荒》全曲（`214.31s`, `589.37` 拍）路线乙端到端闭环 vs 现有基准臂
 
-> ⚠️ **评测口径勘误与 `LinerEval v2` 复核（2026-12-16 更新）**：下表保留了历史记录中 [exp_d_sparse_fullsong.json](../../outputs/liner_route_b_study/exp_d_sparse_fullsong.json) 的原始 `v1` 读数，并同步列出按 [LinerEval v2](EVALUATION_STANDARD.md)（实测于 [benchmark_report.json](../../outputs/liner_benchmark_12songs/benchmark_report.json)）的客观得分。因 `141` 谱原型输出的工作线均坍缩为静止单线（`working_line_count=1, hit_angular_vel_p95=0.0, section_motion_contrast~1.00`），仅靠 Stage-1 出谱 + 后置 `vibration.py` + 规则粘贴宏在 `v1` 下虚高为 `77.60–83.99`，在防作弊 `LinerEval v2` 下已现形为 **`24.89–31.69`**（`s_kinematics <= 0.15, s_structure = 0.00`）。
+> ⚠️ **评测口径勘误与 `LinerEval v2` 复核（2026-12-16 更新）**：下表保留了历史记录中 `exp_d_sparse_fullsong.json` 的原始 `v1` 读数，并同步列出按 [LinerEval v2](EVALUATION_STANDARD.md)（实测于 `benchmark_report.json`）的客观得分。因 `141` 谱原型输出的工作线均坍缩为静止单线（`working_line_count=1, hit_angular_vel_p95=0.0, section_motion_contrast~1.00`），仅靠 Stage-1 出谱 + 后置 `vibration.py` + 规则粘贴宏在 `v1` 下虚高为 `77.60–83.99`，在防作弊 `LinerEval v2` 下已现形为 **`24.89–31.69`**（`s_kinematics <= 0.15, s_structure = 0.00`）。
 
 | 实验臂（《赴大荒》全曲） | 有效音符数 | **50ms F1** | 活跃工作线 | 装饰线数 | `v1` 旧分 *(已废除)* | **`LinerEval v2` 诚实分** |
 | :--- | --: | --: | --: | --: | --: | --: |

@@ -1,5 +1,7 @@
 # 3K Checkpoint 零先验端到端制谱实测报告（《赴大荒》 v0.1 → v0.3）
 
+> **阶段存档说明**：本报告记录早期 HFSM-v0.3 基线与旧版评测实测，后续已被双盲 [`LinerEval v3.3`](EVALUATION_STANDARD.md) 与 Route B v3 架构取代；当前架构见 [`../README.md`](../README.md) 与 [`../../docs/architecture/03-liner-choreography.md`](../../docs/architecture/03-liner-choreography.md)。
+
 > 实测日期：2026-12-15 ｜ 脚本：[evaluate_liner_benchmark.py](../scripts/evaluate_liner_benchmark.py) ｜ 单曲脚本：[benchmark_3k_e2e.py](../scripts/benchmark_3k_e2e.py)
 > 权重：`D:\otherProject\BeatMorph\runs\phigros_masked_3k_20ep\20261213-remask-ep7\checkpoints\best.pt`（`step=102,324`）
 > 测试曲：`D:\otherProject\BeatMorph\tests\e2e-val`（《赴大荒》，`duration=214.31s`，`difficulty=15.3`，真值音符 `1,284` 枚、真值 `BPM=164.0`；推理时**完全屏蔽原谱面与原 BPM**）

@@ -105,8 +105,6 @@ data/index/
 # 但保留示例 / 小型测试夹具
 !data/fixtures/**
 !data/examples/**
-# dev_sample：小型开发样本（charts.parquet 走 LFS，供 VQ-VAE/AR 冒烟，见 docs/TRAINING.md）
-!data/dev_sample/**
 
 # ── 音频文件（版权敏感，禁止入库）──
 *.wav
@@ -171,6 +169,7 @@ scripts/local_*
 # ── 运行时与测试临时目录 ──
 .tensorboard-info/
 pytest-of-*/
+torchinductor_*/
 
 # ── DSH 插件（plugins/phira-preview）──
 # 放行插件自有 JS 模块与 prpr 启动必需的音频资源（覆盖上方 Python lib/ 与全局 *.wav/*.ogg）

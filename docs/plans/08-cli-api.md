@@ -1,5 +1,5 @@
-> 状态：🟡 草案 ｜ 阶段：Phase 2（CLI）/ Phase 3（服务接口）｜ 负责：基础设施组
-> 对应代码：`beatmorph/cli/`、`beatmorph/api/` ｜ 对应奠基章节：§2、§3.6、§7（Phase 3）
+> 状态：🔵 实施中（2026-12-18 同步：主仓已落地 `beatmorph-train`、`beatmorph-export-phira` 与 `python -m beatmorph.cli.build_windows`；判定线路径与表演编排子包已落地 `python -m beatmorph_liner.cli {route-b-direct,route-b-edit,agent-init,agent-edit,generate,decompile}`；本地原生 `prpr` 预览插件 `plugins/phira-preview/` 已入库；统一的 `beatmorph-generate` 单命令入口与 Web API 留待 Phase 3）｜ 阶段：Phase 2（CLI）/ Phase 3（服务接口）｜ 负责：基础设施组
+> 对应代码：`beatmorph/cli/`、`beatmorph/api/`、`beatmorph-liner/src/beatmorph_liner/cli.py`、`plugins/phira-preview/` ｜ 对应奠基章节：§2、§3.6、§7；**当前 CLI 与脚本总览见 [`docs/architecture/05-operations-and-interfaces.md`](../architecture/05-operations-and-interfaces.md)**。
 
 # Plan 08 — CLI / API / 端到端入口
 

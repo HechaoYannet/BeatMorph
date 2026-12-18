@@ -109,22 +109,25 @@ assert cfg.allow_parametric_expr is False  # 自动锁定 Tier-1 + RAG 紧凑预
 
 ## 4. CLI 快速上手
 
+在仓库根目录执行（需将仓库根与 `beatmorph-liner/src` 加入 `PYTHONPATH`）：
+
 ```powershell
-# 1. 生成 Route B v3 导演方案（离线 MERT+RAG）
+# 1. 生成 Route B v3 导演方案（离线 MERT+RAG；可选 --rag-dir 指定外部 RAG 索引目录）
 $env:CUDA_VISIBLE_DEVICES = ""
-beatmorph-liner route-b-direct `
+$env:PYTHONPATH = "$PWD;$PWD\beatmorph-liner\src"
+uv run python -m beatmorph_liner.cli route-b-direct `
   --feature path/to/song_mert.npz `
   --out-plan outputs/plan.json `
   --prompt "古风史诗感，副歌后留白用冷青余光呼应"
 
 # 2. 纯经典模式（屏蔽扩展轨）
-beatmorph-liner route-b-direct `
+uv run python -m beatmorph_liner.cli route-b-direct `
   --feature path/to/song_mert.npz `
   --out-plan outputs/plan_classic.json `
   --no-extended
 
 # 3. 对接本地 LFM3-Omni-2B-GGUF
-beatmorph-liner route-b-direct `
+uv run python -m beatmorph_liner.cli route-b-direct `
   --feature path/to/song_mert.npz `
   --audio path/to/song.wav `
   --provider local_gguf `
@@ -133,7 +136,7 @@ beatmorph-liner route-b-direct `
   --out-plan outputs/plan_omni.json
 
 # 4. 交互式自然语言编辑（输出 diff 与 requires_stage1_redecode 标记）
-beatmorph-liner route-b-edit `
+uv run python -m beatmorph_liner.cli route-b-edit `
   --plan outputs/plan.json `
   --instruction "在 0:50~1:05 加多米诺瀑布，并把扩展轨改成暖金配色" `
   --out-plan outputs/plan_v2.json
@@ -146,4 +149,4 @@ beatmorph-liner route-b-edit `
 1. **未实测真实在线音频推理端点**：所有商业 `OPENAI_COMPAT`（`gpt-4o-audio-preview`）、`GEMINI_NATIVE`（`gemini-2.5-flash`）及本地 `llama-server`（`LFM3-Omni-2B-GGUF` / `Qwen2.5-Omni`）协议均已通过 mock transport 严格校验请求结构、鉴权头、Base64 音频封装与 JSON 重试，但**未在真实云端 API 或本地 `llama-server` 进程上实测**，部分供应商对 `response_format={"type": "json_object"}` 与 `input_audio` 同时开启的兼容性需实跑确认（若某端点报错可将 `supports_json_mode=False`）。
 2. **超预算 MP3 截断精度**：在零第三方解码库约束下，超过 `max_audio_mb` 的 `.wav` 支持精确多段代表性 PCM 重采样封装，而超过上限的 `.mp3` 目前按字节前缀截断以保持帧头合法，**无法在纯标准库下做多段 MP3 精准拼接**；长曲多段原生音频理解建议传入 `.wav` 或确保 `.mp3 <= max_audio_mb`。
 3. **中英文乐段索引歧义**：离线规则解析器采用「中文 `第N段` 1-based / 英文 `section N` 0-based」约定，若用户混用中文语境但参照 JSON 里的 0-based `section_id`（如 `第0段` 会安全夹到 `0`），可能与预期偏移 1 段；建议生产交互优先使用 `MM:SS~MM:SS` 或直接展示带时间戳的乐段列表。
-4. **`route-b-direct` CLI 尚未直连 Track 1 的实时 RAG 索引库**：本轨道严格不触碰 `rag_library.py` 与 `pipeline.py`，`direct_choreography_plan(..., rag_matches=...)` 已完整支持注入 `RagMotifMatch` 列表，待 Track 1 合入后由主协调器在端到端流水线及 CLI 中串联 `--rag-index` 参数。
+4. ✅ ~~`route-b-direct` CLI 尚未直连实时 RAG 索引库~~（**已解决**）：`cli.py` 已接入 `--rag-dir` 与 `--rag-top-k` 参数，自动加载 `HumanMotifRagIndex` 并在缺省时回退至 `default_builtin_rag_index()`。

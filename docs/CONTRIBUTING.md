@@ -1,82 +1,66 @@
 # 贡献指南
 
-感谢参与 BeatMorph！本文件说明如何在本仓库高效协作。技术权威为 [`BasePlan.md`](BasePlan.md)，AI 协作准则见 [`../CLAUDE.md`](../CLAUDE.md)。
+感谢参与 BeatMorph！开始开发前请先阅读 **[当前系统架构文档簇](architecture/README.md)**、[`BasePlan.md`](BasePlan.md) 与 [`../CLAUDE.md`](../CLAUDE.md)。
 
-## 1. 首次环境搭建
+## 1. 环境搭建
 
-需要 Python 3.11 与 [`uv`](https://docs.astral.sh/uv/)（奠基文档 §5 指定）。
+需要 Python 3.11 与 [`uv`](https://docs.astral.sh/uv/)。
 
 ```bash
-# 安装 uv（任选其一）
-pip install uv
-# 或 winget install astral-sh.uv
-
-# 克隆并同步环境（含 dev 依赖）
-git clone <repo-url> BeatMorph && cd BeatMorph
+git clone https://github.com/HechaoYannet/BeatMorph.git BeatMorph && cd BeatMorph
 uv sync --group dev
-
-# 安装 pre-commit 钩子
 uv run pre-commit install
-
-# 冒烟验证
-make test-fast
+uv run pytest -m "not slow and not gpu and not e2e" -p no:cacheprovider
 ```
 
-> Windows 用户：建议在 PowerShell 直接用 `uv` 原生命令；`Makefile` 供类 Unix 环境。
+> Windows 用户推荐在 PowerShell 中直接使用 `uv run ...`；`Makefile` 供类 Unix 环境使用。
 
-可选依赖组：`--extra audio`（MERT/Demucs）、`--extra train`（Lightning/W&B）、`--extra rag`（FAISS）。
-GPU 训练需自行安装匹配 CUDA 的 PyTorch（见 [PyTorch 官网](https://pytorch.org/)）。
+可选依赖组：`--extra audio`（MERT）、`--extra train`（训练/TensorBoard）、`--extra data`（Phira 拉取与清单元数据）、`--extra viz`（强度场可视化）。
 
 ## 2. 开发工作流
 
-1. **认领模块**：按 [`AGENTS.md`](../AGENTS.md) 表或 issue 选择模块，读对应 [`plans/0X-*.md`](plans/README.md)。
-2. **建分支**：`git checkout -b feat/<module>-<topic>`（默认分支 `main` 受保护）。
-3. **实现 + 测试**：先补单元测试（参考 `tests/unit/core/test_contracts.py`），再实现。
+1. **确认归属与架构**：按 [`../AGENTS.md`](../AGENTS.md) §2 确认模块归属，先读 [`architecture/`](architecture/README.md) 与对应 [`plans/0X-*.md`](plans/README.md)。
+2. **新建分支**：`git checkout -b feat/<module>-<topic>`（默认分支 `main`）。
+3. **测试先行**：补充纯 CPU 契约与单元测试（参考 `tests/unit/core/test_phigros_contracts.py`、`tests/unit/core/test_derived_constants.py` 或 `beatmorph-liner/tests/`），不得依赖权重或 GPU，且 mock 不得固化物理常量。
 4. **本地自检**：
    ```bash
-   make lint          # ruff check
-   make format        # ruff format + fix
-   make typecheck     # mypy
-   make test-fast     # 跳过 slow/gpu/e2e
+   uv run ruff check .
+   uv run ruff format --check .
+   uv run mypy beatmorph
+   uv run pytest -m "not slow and not gpu and not e2e" -p no:cacheprovider
+   uv run python scripts/_check_text.py
    ```
-5. **提交**：Conventional Commits（commitizen 强制）：
+   若修改 `beatmorph-liner/`，同步运行其独立纯 CPU 测试套件：
+   ```bash
+   uv run ruff check --no-cache beatmorph-liner
+   uv run ruff format --check --no-cache beatmorph-liner
+   PYTHONPATH=".;beatmorph-liner/src" uv run pytest -p no:cacheprovider -o addopts="" --import-mode=importlib beatmorph-liner/tests
    ```
-   feat(tokenizer): 实现 VQ-VAE encode 骨架 #plan-02
-   fix(decoder): 修正同手间隔判定 #R-5
-   docs(plans): 补充 04 开放问题
+5. **提交**：遵循 Conventional Commits（pre-commit commitizen 强制）：
+   ```text
+   feat(generation): 新增音频瞬态旁路正则开关 (RFC-0056)
+   fix(decoder): 修复同纤维 Hold 端点截断边界
+   docs(architecture): 更新 Route B v3 双轨编排文档
    ```
-6. **PR**：描述改动模块、对应 plan 里程碑、测试结果；请求至少一人评审。
 
-## 3. 代码规范
+## 3. 代码与合规规范
 
-- **类型标注强制**：公共函数/方法必须标注（`mypy --strict`）。
-- **日志**：`from beatmorph.core.logging import get_logger`，禁裸 `print`。
-- **契约优先**：跨模块数据用 `beatmorph.core.contracts` 类型，不私造平行结构。
-- **命名**：模块/类 ruff `N` 规则；张量维度用 einops 语义命名。
-- **大文件禁入库**：权重/音频/parquet 走外部存储或 Git LFS（`.gitignore` 已拦）。
+- **类型标注**：主仓 `beatmorph/` 公共接口强制通过 `mypy --strict`。
+- **日志**：统一使用 `from beatmorph.core.logging import get_logger`，禁止裸 `print` 进生产库路径。
+- **契约与派生常量**：跨模块通信只走 `beatmorph.core.contracts`；所有物理常量必须写成派生式，且秒 ↔ $\tau$ 时间换算仅允许在 `beatmorph/field/grid.py` 实现。
+- **子包与许可证隔离**：`beatmorph-liner/` 对主仓 `beatmorph/` 保持零侵入只读消费；`plugins/phira-preview/` 为独立 **GPL-3.0-only** 插件，严禁将其代码引入 Apache-2.0 主包。
+- **数据与权重不入库**：原始谱面、音频、窗口缓存、训练日志与权重文件严禁提交（见 `.gitignore` 与 `CLAUDE.md` 红线 5）。
 
-## 4. 文档与决策
+## 4. 架构决策与文档同步
 
-- 实质偏离 BasePlan → 先在 [`decisions/`](decisions/README.md) 开 RFC，状态变「采纳」后再改代码。
-- 新增/变更跨模块契约 → 同步更新 [`plans/00-core-contracts.md`](plans/00-core-contracts.md) 与本文件相关处。
-- 完成里程碑 → 更新对应 plan 状态图例（🟡→✅）。
+- 实质偏离 `BasePlan.md` 或变更跨模块契约 → 先在 [`decisions/`](decisions/README.md) 立案 RFC 并更新总表。
+- 完成模块变更 → 同步更新 [`architecture/`](architecture/README.md) 对应章节与相关 [`plans/`](plans/README.md)。
+- 跨会话交接 → 按 [`../AGENTS.md`](../AGENTS.md) §6 整节重写 [`../README.md`](../README.md) 的「当前状态与下一步」。
 
-## 5. 测试要求
+## 5. 当前可参与方向
 
-- 每个模块至少覆盖：契约边界值、关键算法形状正确性。
-- GPU/慢测试打 `@pytest.mark.gpu` / `@pytest.mark.slow`，CI 默认跳过。
-- 端到端测试 `@pytest.mark.e2e`，需真实音频，跑在专属环境。
-
-## 6. 分阶段参与（对应 BasePlan §7）
-
-| Phase | 重点 | 可贡献模块 |
-|-------|------|-----------|
-| 1（0-3 月） | 数据流水线 + MERT 离线提取 + VQ-VAE + Stage1 | data/audio/tokenizer/planner |
-| 2（3-8 月） | AR 生成 + RAG + 首版可玩 .osu | generation/rag/decoder/io |
-| 3（8-12 月） | DPO + Flow Matching 蒸馏 + API/Demo | alignment/generation/infra/api |
-| 4（12+ 月） | 多模式 + 个人风格 LoRA | io/formats 扩展 |
-
-## 7. 行为准则
-
-- 尊重所有贡献者；使用中性人称（they/them）指代未明确代词的人。
-- 讨论技术分歧对事不对人；重大分歧走 RFC 流程而非 PR 评论僵局。
+| 领域 | 代码目录 | 重点内容 |
+|---|---|---|
+| **音符生成主干与解码** | `beatmorph/{data,field,generation,decoder,eval,infra}/` | 盲态 `val/blind_ratio` 进一步突破、OOD 键型分布对齐、人工盲测与消融评测 |
+| **判定线与谱面表演** | `beatmorph-liner/` | 对接最新 `C6-v3` 权重的一键生成 CLI、人类母题 RAG 扩充、多模态编排 Agent 提示词与本地 Q8 微调 |
+| **端到端入口与预览** | `beatmorph/cli/`、`beatmorph/api/`、`plugins/phira-preview/` | 统一 `beatmorph-generate` 入口、预览目录自动扫描扩展与 Web/API 封装 |

@@ -1,6 +1,6 @@
 # Route B v3 二期架构设计规范（Creative Performance + RAG + Multimodal Omni + NL Editing）
 
-> **状态**：契约冻结，双线并行 + 双盲评测同步演进（基线：一期提交 `7c837bc`）
+> **状态**：✅ **已完成并合入 `main`（`6e69244`）**（基线：`7c837bc`；三轨道全部落地并通过 81 项纯 CPU 单测；后续同分支新增 `agent/` 极简 FSM 视觉编排 Agent 与 `finetune/` 低显存 Q8 LoRA/RLVR 管线，详见 [`CHOREO_AGENT.md`](CHOREO_AGENT.md) 与 [`../README.md`](../README.md)）
 
 ---
 

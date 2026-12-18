@@ -1,16 +1,28 @@
 # BeatMorph-Liner
 
-> **Phigros 判定线编排、五维量化评测与舞台表演合成子工程** —— 为零基础用户提供纯音频起步的判定线舞台条件，直连主仓 3K / 6kv2 Stage 1 注入物理微振动与群对称视觉演出，同时内置编排小语言模型全栈微调基建。
+> **Phigros 判定线路径编排、双轨舞台表演合成、极简 FSM 视觉编排 Agent、低显存 Q8 LoRA/RLVR 微调与双盲评测子包**
+>
+> **状态**：✅ **研究已收尾并合入 `main`**（对主仓 `beatmorph/` 零侵入）。完整架构总览见 [`docs/architecture/03-liner-choreography.md`](../docs/architecture/03-liner-choreography.md) 与 [`docs/architecture/04-evaluation-and-preview.md`](../docs/architecture/04-evaluation-and-preview.md)。
 
 ---
 
-## 核心三层架构
+## 核心能力与当前架构
 
-BeatMorph-Liner 将判定线问题拆解为因果清晰的三层，对主仓 `beatmorph/` 零侵入：
+`beatmorph-liner` 作为独立子包，以只读方式复用主仓 `beatmorph` 的物理契约、时间网格、Stage 1 音符生成器与 RPEJSON / `.pez` 导出管线，完整交付五大核心模块：
 
-1. **Layer 1A — 工作线宏观编排（Note 前置，`eventLayers[0]`）**：结合波形+MERT 两阶段精测速（`bpm, offset_s`）与 75Hz MERT 曲式分割，生成 2–4 条满足人体工学流速（`speed ~ 10.0`）与可读性的工作判定线，供主仓 Stage 1 强度场模型作为条件模板。
-2. **Layer 1B — 音符触发物理微振动（Note 后置，`eventLayers[1]`）**：利用主干训练 `track_dropout = 0.4` 的解耦性质，在 Stage 1 解码离散 Note 后，按落点精确叠加多押/Flick 法向冲击回弹与长空载出音预警微颤，100% 卡拍且末尾严格归零。
-3. **Layer 2 — 群对称空线视觉表演（独立旁路合并）**：通过循环群 $C_m$、二面体群 $D_m$、对称菱形晶格与相位波宏原语展开，经**区间图贪心槽位池化（`reuse_line_slots=True`）**复用空闲槽位，并结合音符密度自动避让（Ducking）。
+1. **Route B v3 物理秒级双轨舞台编排（`route_b/`）**：
+   - 物理秒锁定（`4.0 Hz` 宏观 / `20.0 Hz` 瞬态子帧、`RPEVersion=140`、`offset_s=0`）、~5.02M 音乐稀疏注意力 `RouteBChoreographer`、4-DOF `CameraRig`（`Line 0`）+ 3 条常驻 `WorkLine_1..3`（单线主导 90–95% + 4 类零射线穿越高对比双线布局 + 隐身接力 `SOLO_HANDOFF`）。
+   - 冻结双轨 `ChoreoScene IR` 物理隔离 **经典轨（`VisualChannel.CLASSIC`，纯 `line.png`，`<=14` 线）** 与 **扩展轨（`VisualChannel.EXTENDED`，`scaleX/scaleY/color`，`<=6` 线）**，支持 `enable_extended=False` 逐位无损经典回退，内置零 `eval/exec` AST 数学公式沙盒（`expr_sandbox.py`）与高分人类谱母题混合 RAG（`rag_library.py`）。
+2. **多模态 Omni 导演与 CPU 秒级双语 NL 编辑（`route_b/{omni_client,omni_director,nl_editor}.py`）**：
+   - 零第三方 HTTP 依赖统一适配 `openai_compat`、`gemini_native`、`local_gguf` 与 `offline`（MERT-SSM + RAG）四种后端；
+   - 支持 10 种原子 `PatchOpKind` 与可撤销 `ChoreoEditSession`；除工作线拓扑与乐段原型变更外，所有装饰/扩展/色板/镜头修改在纯 CPU 下 `< 2 s` 重编，Stage 1 可玩音符 100% 冻结。
+3. **极简 7 状态 FSM 视觉编排 Agent（`agent/` + `skills/phigros-choreography-editor/SKILL.md`）**：
+   - 零第三方 Agent 框架，基于 `StageCanvas` / `LineHandle` Python API、7 个路径监禁原语工具、独立 CPU 子进程编译校验（45s 超时、密钥剥离、自动快照回滚）与无头 `matplotlib` Phira 风格多帧 PNG 预览；
+   - 支持 `deepseek`（默认 `deepseek-flash`，SSE 思考链回传 + `--cover-image`）、`openai_compat`、`gemini_native`、`local_gguf` 及作为独立 `SKILL.md` 载入通用编码 Agent。
+4. **低显存 `Q8_0` GGUF LoRA / RLVR 微调管线（`finetune/`）**：
+   - 面向 8 GB 消费级显卡直载 `Q8_0` GGUF + `mmproj`（~2.4 GiB 静态显存，零量化差），支持 `rslora/lora/dora` + `LoRA+`、活跃 token 分块 128k 词表 DFT、无 Critic 的 GSPO/Dr.GRPO/GiGPO RLVR（严格双盲奖励防火墙），并直接导出可由 `llama-server --lora` 热加载的 `.gguf` LoRA。
+5. **编译器无关双盲评测体系（`LinerEval v3.3`：`st_jefield.py` / `eval.py` / `assets/eval_v3_reference.json`）**：
+   - 20 Hz `ST-JEField` 世界空间物理场 + 零加分乘法可行性门控 × 四正交核心支柱（`s_sync / s_kinematics / s_stage / s_manifold`，463 首真实谱 4-Center Diag-PPCA-GMM 流形）× 短板耦合 + 非惩罚性扩展工艺加分 `[0.0, +3.0]`。
 
 ---
 
@@ -18,76 +30,92 @@ BeatMorph-Liner 将判定线问题拆解为因果清晰的三层，对主仓 `be
 
 ```text
 beatmorph-liner/
-├── README.md                              # 本文件
-├── pyproject.toml                         # 独立子包配置（依赖主仓 beatmorph）
+├── README.md                                  # 本文件
+├── pyproject.toml                             # 独立子包配置（依赖主仓 beatmorph）
+├── skills/
+│   └── phigros-choreography-editor/SKILL.md   # 独立便携 Phigros 编排 Agent 技能文件
 ├── docs/
-│   ├── ROADMAP.md                         # 三步演进路线图与架构决策记录
-│   ├── DSL_SPEC.md                        # 归一化坐标系、DSL 原语与群对称展开规范
-│   ├── STEP1_CORPUS_SURVEY.md             # 200 谱时空对称群勘探与 50 谱反编译基准
-│   ├── BENCHMARK_3K_E2E.md                # 3K Checkpoint《赴大荒》v0.1 -> v0.3 实测演进
-│   ├── EVALUATION_STANDARD.md             # 五维量化制线评判标准与 12 曲留出六臂消融
-│   └── LLM_INFRA.md                       # 编排小语言模型全栈基建与 CUDA SFT 先导报告
+│   ├── ROADMAP.md                             # 研究演进路线与收尾总结
+│   ├── ROUTE_B_V3_DESIGN.md                   # Route B v3 双轨表演架构与双盲规范
+│   ├── OMNI_AND_NL_EDITING.md                 # 多模态 Omni 导演与双语 NL 编辑手册
+│   ├── CHOREO_AGENT.md                        # 极简 FSM 视觉编排 Agent 设计与安全边界
+│   ├── EVALUATION_STANDARD.md                 # LinerEval v3.3 编译器无关双盲评测规范
+│   ├── CHOREOGRAPHY_EXPERT_AND_ML_STUDY.md    # 专家编排机理与 ML 路线综合研究
+│   └── (ROUTE_B_V2_PROTOTYPE / ROUTE_B_OMNI_SPARSE_REPORT / DSL_SPEC / STEP1_CORPUS_SURVEY / BENCHMARK_3K_E2E / LLM_INFRA).md  # 阶段研究与基准存档
 ├── src/beatmorph_liner/
-│   ├── dsl.py                             # ChoreographyProgram 与群宏 Pydantic Schema
-│   ├── compiler.py                        # DSL -> JudgeLine 编译器（含槽位池化）
-│   ├── vibration.py                       # Layer 1B 音符触发零漂移微振动器
-│   ├── audio_tokens.py                    # 零先验两阶段测速与拍同步 SSM 词元提取
-│   ├── hfsm.py                            # 曲式分割与 v0.3 定标 HFSM 编排器
-│   ├── serializer.py                      # 紧凑 DSL 行式文本双向序列化器
-│   ├── decompiler.py                      # Layer 1A 向量化+阶跃切分曲线反编译器
-│   ├── symmetry.py                        # 时空对称群检测器 v2（含相位波与滑窗）
-│   ├── eval.py                            # 五维量化制线评判指标与基准聚合器
-│   ├── pipeline.py                        # 两阶段流水线与 NPB 避让组装
-│   ├── inference.py                       # 3K Checkpoint 零先验推理与 Phira .pez 打包
-│   ├── cli.py                             # 统一命令行入口（generate / decompile）
-│   └── llm/                               # 编排小 LLM 全栈基建
-│       ├── vocab.py                       # 871 词元结构化词表与容错状态机解码
-│       ├── dataset.py                     # 多进程 SFT 分片构建与音画同步裁剪
-│       ├── model.py                       # AudioChoreographyLM + HF PEFT LoRA 桥接器
-│       ├── gates.py                       # G1 / G3 / G4 门禁与听觉零消融校验
-│       └── train.py                       # SFT 余弦训练循环与门禁闭环
-├── scripts/
-│   ├── inspect_corpus_symmetry.py         # 200 谱时空对称群离线抽样勘探
-│   ├── benchmark_decompiler.py            # 50 谱工作线曲线反编译压缩率与误差基准
-│   ├── benchmark_3k_e2e.py                # 3K Checkpoint《赴大荒》单曲对比脚本
-│   ├── run_llm_pilot.py                   # 真实语料 CUDA SFT 先导训练与门禁脚本
-│   └── evaluate_liner_benchmark.py        # 全曲《赴大荒》+ 12 首留出谱 6 臂五维评测
-└── tests/                                 # 18 项纯 CPU 单元测试
+│   ├── route_b/                               # ★ Route B v3 舞台骨骼、双轨 IR、表演引擎、AST 沙盒、RAG、Omni 导演与 NL 编辑
+│   │   ├── schema.py / scene_ir.py / expr_sandbox.py / rag_library.py
+│   │   ├── decor_engine.py / compiler.py / model.py / targets.py / pipeline.py
+│   │   └── omni_client.py / omni_director.py / nl_editor.py
+│   ├── agent/                                 # ★ 极简 FSM 视觉编排 Agent（canvas / workspace / tools / fsm_agent）
+│   ├── finetune/                              # ★ 低显存 Q8_0 GGUF LoRA + DFT/GSPO/GiGPO RLVR 与 GGUF 导出
+│   ├── st_jefield.py / eval.py                # ★ LinerEval v3.3（配 assets/eval_v3_reference.json）
+│   ├── audio_tokens.py                        # 零先验两阶段测速与 75Hz MERT 新颖度通量
+│   ├── cli.py                                 # 统一 CLI（6 个子命令）
+│   └── (dsl / compiler / decompiler / vibration / hfsm / serializer / symmetry / pipeline / inference / llm/)  # 兼容基线与语料分析工具
+├── scripts/                                   # 10 个评测、展示、语料分析与 LFM3-Omni 微调脚本
+└── tests/                                     # 15 个测试文件，共 81 项纯 CPU 单元测试
 ```
 
 ---
 
-## 命令行快速使用
+## CLI 快速开始
 
-### 1. 纯音频/MERT 零先验生成完整 `.pez` 谱面
+在仓库根目录执行（PowerShell 请先设置 `$env:PYTHONPATH = "$PWD;$PWD\beatmorph-liner\src"`，类 Unix 使用 `PYTHONPATH=".:beatmorph-liner/src"`）：
 
-```powershell
-$env:PYTHONPATH = "$PWD;$PWD\beatmorph-liner\src;D:\otherProject\BeatMorph\.venv\Lib\site-packages"
-& "C:\Users\UnSultan\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe" `
-    -m beatmorph_liner.cli generate `
-    --feature D:\otherProject\BeatMorph\tests\e2e-val\feature\fudahuang.npz `
-    --feature-meta D:\otherProject\BeatMorph\tests\e2e-val\feature\fudahaung.json `
-    --audio D:\otherProject\BeatMorph\tests\e2e-val\audio\fudahuang.mp3 `
-    --difficulty 15.3 --name "赴大荒" --composer "Unknown" `
-    --out-dir outputs/liner_3k_fudahuang_v03
+### 1. Route B v3 多模态导演规划与双语 NL 局部编辑
+
+```bash
+# 生成 Route B v3 导演方案（离线 MERT+RAG；可加 --provider openai_compat/gemini_native/local_gguf）
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli route-b-direct \
+  --feature path/to/song_mert.npz \
+  --audio path/to/song.wav \
+  --out-plan outputs/plan.json \
+  --prompt "古风史诗感，高潮爆发，副歌后留白加冷青余光呼应"
+
+# 双语自然语言局部编辑（输出 diff 与 requires_stage1_redecode）
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli route-b-edit \
+  --plan outputs/plan.json \
+  --instruction "在 0:50~1:05 加多米诺瀑布，并把扩展轨改成暖金配色" \
+  --out-plan outputs/plan_v2.json
 ```
 
-### 2. 运行 SFT 小语言模型先导实验与五维基准评测
+### 2. 极简 FSM 视觉编排 Agent（支持曲绘视觉输入与预览自查）
 
-```powershell
-& $PY beatmorph-liner/scripts/run_llm_pilot.py --train-limit 240 --val-limit 40 --epochs 18
-& $PY beatmorph-liner/scripts/evaluate_liner_benchmark.py --per-band 4 --clip-s 40.0
+```bash
+# 初始化监禁工作区
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli agent-init \
+  --chart path/to/chart.json \
+  --director-plan outputs/plan.json \
+  --work-dir outputs/choreo_session
+
+# 运行多模态 FSM 视觉编排循环（DeepSeek SSE 思考回传 + 可选 --cover-image）
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli agent-edit \
+  --work-dir outputs/choreo_session \
+  --instruction "将 45s-65s 替换为 4 线对称 PivotRig 旋转光环，并在 42s 铺垫加左右外围脉冲" \
+  --provider deepseek --model deepseek-flash --max-steps 12
+```
+
+### 3. 基础零先验 `.pez` 生成与曲线反编译
+
+```bash
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli generate \
+  --feature tests/e2e-val/feature/fudahuang.npz \
+  --feature-meta tests/e2e-val/feature/fudahaung.json \
+  --audio tests/e2e-val/audio/fudahuang.mp3 \
+  --difficulty 15.3 --name "赴大荒" --composer "Unknown" \
+  --out-dir outputs/liner_demo
+
+PYTHONPATH=".:beatmorph-liner/src" uv run python -m beatmorph_liner.cli decompile \
+  --chart path/to/chart.json --out-dsl outputs/chart.dsl
 ```
 
 ---
 
 ## 本地自检命令
 
-```powershell
-& "D:\otherProject\BeatMorph\.venv\Scripts\ruff.exe" check --no-cache beatmorph-liner
-& "D:\otherProject\BeatMorph\.venv\Scripts\ruff.exe" format --check --no-cache beatmorph-liner
-
-$env:PYTHONPATH = "$PWD;$PWD\beatmorph-liner\src;D:\otherProject\BeatMorph\.venv\Lib\site-packages"
-& "C:\Users\UnSultan\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe" -m mypy --strict --cache-dir=outputs/.mypy_cache beatmorph-liner/src beatmorph-liner/tests beatmorph-liner/scripts
-& "C:\Users\UnSultan\AppData\Roaming\uv\python\cpython-3.11-windows-x86_64-none\python.exe" -m pytest -p no:cacheprovider -o addopts="" beatmorph-liner/tests -v
+```bash
+uv run ruff check --no-cache beatmorph-liner
+uv run ruff format --check --no-cache beatmorph-liner
+PYTHONPATH=".:beatmorph-liner/src" uv run pytest -p no:cacheprovider -o addopts="" --import-mode=importlib beatmorph-liner/tests -v
 ```

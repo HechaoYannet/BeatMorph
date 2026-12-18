@@ -2,7 +2,8 @@
 
 > 日期：2026-08-05 ｜ 严重级别：**P0（静默数据损坏，全链路下游不可信）**
 > 结论一句话：**MERT-v1-330M 的真实输出帧率是 75 Hz，而代码在三个地方硬编码 25 Hz，且提取路径不做任何降采样，导致"秒→帧"映射整体错 3×，段特征与段标签系统性错位。**
-> 关联：RFC-0028（tokenizer 范式）、RFC-0026（phase 对齐）、`docs/TRAINING_LOG_2026-08-03.md`（首次训练记录）、待立 **RFC-0029**（Phigros + 点过程范式）
+> 关联：RFC-0028（tokenizer 范式）、RFC-0026（phase 对齐）、`docs/TRAINING_LOG_2026-08-03.md`（首次训练记录）、[RFC-0029](decisions/RFC-0029-phigros-continuous-chart-generation.md)（已采纳）
+> **历史复盘注记（2026-12-18）**：本文保留 2026-08-05 事故原貌；文中门禁原为 G1–G4，其中 G2 后续经 [RFC-0037](decisions/RFC-0037-remove-g2-and-per-event-loss.md) 正式退役，由在线 held-out `val/nll_shuffled_delta` 承担。当前架构与门禁规范见 [`docs/architecture/`](architecture/README.md)。
 
 ---
 

@@ -8,7 +8,7 @@ help: ## 显示帮助
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
 install: ## 通过 uv 安装项目（含运行时依赖）
-	uv sync --extra audio --extra train --extra rag
+	uv sync --extra audio --extra train --extra data --extra viz
 
 dev: ## 安装开发环境（含 dev 依赖）
 	uv sync --group dev
@@ -32,7 +32,7 @@ test-fast: ## 仅快测试（跳过 slow/gpu/e2e）
 env-doctor: ## 环境自检 E1-E5（退出码 0/1/2 = 全 PASS / 有 FAIL / 有 UNKNOWN，如未装 train extra）
 	uv run python -m beatmorph.infra.env_doctor
 
-gates-smoke: ## 门禁冒烟：合成数据跑通 G1-G4 并把六件套写进 runs/（无权重/无网络/无 GPU）
+gates-smoke: ## 门禁冒烟：合成数据跑通 G1/G3/G4 并把六件套写进 runs/（无权重/无网络/无 GPU）
 	uv run beatmorph-train --config-name smoke --gates-only
 
 clean: ## 清理产物
